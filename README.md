@@ -1,4 +1,4 @@
-# MiSTer Ruffle
+# MiSTer Flash
 
 Flash (SWF) player for MiSTer FPGA: [Ruffle](https://github.com/ruffle-rs/ruffle) runs on the ARM
 side of a MiSTer Frontier hybrid core, and the FPGA outputs video and audio with the

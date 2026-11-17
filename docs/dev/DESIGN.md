@@ -1,4 +1,4 @@
-# MiSTer Ruffle (Flash) - design
+# MiSTer Flash - design
 
 Hybrid MiSTer Frontier core: Ruffle (Flash Player emulator, Rust, MIT/Apache-2.0)
 runs on the ARM; the FPGA outputs video and audio with the **MiSTer SNES core's
