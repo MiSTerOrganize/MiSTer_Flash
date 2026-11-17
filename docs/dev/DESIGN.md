@@ -1,0 +1,109 @@
+# MiSTer Ruffle (Flash) - design
+
+Hybrid MiSTer Frontier core: Ruffle (Flash Player emulator, Rust, MIT/Apache-2.0)
+runs on the ARM; the FPGA outputs video and audio with the **MiSTer SNES core's
+exact timing and paths**.
+
+Decisions (owner, 2026-11-16):
+- Renderer: a **new CPU render backend** for Ruffle (tiny-skia based). Ruffle has
+  only wgpu / WebGL / canvas / null backends - none can run without a GPU, and the
+  DE10-Nano ARM side has none.
+- Output width: **512x224, SNES hires mode** (same line and frame timing as SNES
+  256 mode, dot clock doubled).
+
+Sources read: MiSTer-devel/SNES_MiSTer HEAD (SNES.sv, rtl/PPU.vhd, rtl/PPU_PKG.vhd,
+rtl/DSP.vhd, rtl/DSP_PKG.vhd, rtl/pll/pll_0002.v); ruffle-rs/ruffle `35881ef6`.
+
+## 1. SNES video timing (NTSC) - to reproduce exactly
+
+| Item | SNES core value | Where |
+|---|---|---|
+| clk_sys (MCLK) | 21.477270 MHz | pll outclk_2 |
+| CLK_VIDEO | 42.954540 MHz | pll outclk_1 |
+| clk_mem (DDR/SDRAM) | 85.909080 MHz | pll outclk_0 |
+| Dot | 4 MCLK (dots 323 and 327 are 6 MCLK: "long dots") | PPU.vhd:323 |
+| Dots per line | H_CNT 0..339 (DOT_NUM 340) = 1364 MCLK | PPU_PKG |
+| Line rate | 21477270 / 1364 = 15,745.8 Hz | |
+| Lines per frame | 262 (LINE_NUM_NTSC) | PPU_PKG |
+| Short line | one line per frame 4 MCLK shorter on alternate (non-interlace) frames - LAST_DOT DOT_NUM-1 vs DOT_NUM | PPU.vhd:804-818 |
+| Frame rate | ~60.099 Hz | |
+| Horizontal active (HDE) | H_CNT 19..275 = 256 dots | PPU.vhd:876-877 |
+| HSYNC | H_CNT 296, 24 dots wide | PPU_PKG HSYNC_START, PPU.vhd:879-880 |
+| Vertical active | 224 lines (LAST_VIS_LINE 0xE0; 239 with overscan) | PPU.vhd:823 |
+| VSYNC | line 236, 3 lines | PPU_PKG, PPU.vhd:887-888 |
+| ce_pix | every 8 CLK_VIDEO in 256 mode (5.369 MHz), every 4 in hires (10.739 MHz); re-phased to DOTCLK at each active dot | SNES.sv:935-957 |
+| Hires 512 | same counters, two pixels per dot (frame_hres) | SNES.sv:941-954 |
+| video_mixer | LINE_LENGTH 520, GAMMA 1 | SNES.sv:966 |
+| video_freak AR | V224: ARX 64 / ARY 49 (else 2048/1673) | SNES.sv:58-59 |
+
+**Hybrid adaptation.** The PPU is replaced by a DDR3 frame reader, but the
+timing generator is the PPU's counter logic copied verbatim (dot counter,
+long dots, alternate-frame short line, HDE/HSYNC/VSYNC positions, 224-line
+VDE), driving DOTCLK / HBlank / VBlank / HSYNC / VSYNC into the same
+ce_pix / frame_hres / video_mixer / video_freak block taken from SNES.sv.
+The reader is permanently in hires (frame_hres = 1) and supplies two pixels
+per dot from a 512x224 RGB888 (or RGB565) buffer.
+
+**No hires-off option (owner, 2026-11-16).** SNES.sv has an OSD switch
+(status[42]) that clears frame_hres. The port is hires on purpose and has no
+256-wide picture to fall back to, so that option is left out of CONF_STR and
+frame_hres is tied to 1 at both 15 kHz and 31 kHz (scandoubler) output.
+
+**CRT.** Hires keeps SNES line and frame timing (15.7 kHz / 60.10 Hz) with a
+10.74 MHz dot clock. The SNES core already drives 15 kHz CRTs at this rate for
+every game, since frame_hres is forced on whenever the scandoubler is off.
+
+## 2. SNES audio path - to reproduce exactly
+
+| Item | SNES core value |
+|---|---|
+| Sample clock | CEGen MCLK 21,477,270 -> ACLK 4,104,960 Hz ("real", default) or 4,096,000 ("typical", status[30]) |
+| Samples | one per 128 CE (32 steps x 4 substeps) = **32,070 Hz** real / 32,000 Hz typical |
+| Format | signed 16-bit stereo, AUDIO_S = 1 |
+| Output | registered AUDIO_L/R updated on SND_RDY, held between samples |
+| Mix | saturating 17-bit add with MSU-1 audio (SNES.sv:1376-1384) |
+| AUDIO_MIX | status[20:19] |
+| Framework | sys/audio_out filters and resamples to 48 kHz as for every core |
+
+**Hybrid adaptation.** Ruffle's mixer is asked for 32,070 Hz stereo s16. The
+ARM writes samples into a DDR3 ring; the FPGA reads one stereo sample per
+CEGen(21,477,270 -> 4,104,960)/128 enable on clk_sys and holds it on
+AUDIO_L/R, exactly like SND_RDY. There is no DSP and no MSU, so the mix
+stage reduces to the ring sample (the saturating adder is kept with a zero
+second input so the path is identical). The "Typical" 32,000 Hz option is
+kept as in SNES (status bit), with Ruffle reconfigured to match.
+
+This differs from the Frontier default (48 kHz ARM ring) on purpose: the
+owner asked for the SNES audio path.
+
+## 3. ARM side
+
+- Ruffle core + `ruffle_render_tinyskia` (new) + audio backend writing the
+  DDR3 ring + input from DDR3 joystick/keyboard/mouse words.
+- Stage size from the SWF header; content letterboxed into 512x224 with
+  Flash's scale rules (showAll), drawn directly at output size so no
+  downscale pass is needed.
+- Rust, `armv7-unknown-linux-gnueabihf`, built in CI in
+  arm32v7/debian:bullseye-slim (glibc 2.31), `-C target-cpu=cortex-a9`,
+  NEON. No GPU, no winit, no cpal.
+- Frontier standard pieces: `_handler.sh`, Master_Daemon dispatch, `.s0`
+  content mount (SWF), keepalive thread, pause menu, recorder, logs under
+  /media/fat/logs/Ruffle/.
+
+## 4. CPU renderer scope (first pass)
+
+`RenderBackend` methods needed: register_shape (tessellate-free: keep
+DistilledShape paths for tiny-skia), register_bitmap / update_texture,
+submit_frame executing RenderBitmap, RenderShape, DrawRect, DrawLine,
+DrawLineRect, RenderAlphaMask, Blend. Deferred: filters, render_offscreen
+(BitmapData.draw), Context3D/Stage3D, Pixel Bender - each reports
+unsupported, as the null backend does.
+
+## 5. Order of work
+
+1. CPU renderer on the PC: render SWFs headless to PNG, compare against
+   Ruffle desktop (wgpu) screenshots.
+2. ARM cross-build in Docker, run on the MiSTer headless, measure fps.
+3. FPGA: Template_MiSTer + SNES timing generator + DDR3 reader + SNES
+   audio path. Simulate against SNES PPU counter output before Quartus.
+4. Frontier integration (handler, DB, pause menu, recorder, CI workflows).
