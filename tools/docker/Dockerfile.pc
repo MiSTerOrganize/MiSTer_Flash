@@ -1,0 +1,7 @@
+# PC (x86-64) build image for the Ruffle harness tools.
+# ruffle_core's build script compiles the AVM2 playerglobal library with a
+# Java-based ActionScript compiler, so a JRE is required.
+FROM rust:1.100-bookworm
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends default-jre-headless \
+ && rm -rf /var/lib/apt/lists/*

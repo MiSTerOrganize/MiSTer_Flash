@@ -1,0 +1,1008 @@
+//! CPU render backend for Ruffle, drawing with tiny-skia.
+//!
+//! Ruffle ships only GPU (wgpu), WebGL and browser-canvas renderers. The
+//! MiSTer's ARM side has no GPU, so this backend rasterises on the CPU.
+//! Its structure follows Ruffle's canvas backend (render/canvas), which
+//! targets the same 2D model: paths, gradients, bitmap patterns, clipping.
+//! Where tiny-skia can do better than canvas it does (arbitrary gradient
+//! transforms, clamped bitmap fills, real layers for blend modes, alpha
+//! masks).
+//!
+//! The output size can differ from the logical viewport Ruffle lays the
+//! stage out in. The MiSTer core shows 512x224 hires pixels at the SNES
+//! display aspect (64:49), so Ruffle is given a square-pixel viewport of
+//! 293x224 and every draw is stretched horizontally onto the 512-wide
+//! output by `base`.
+//!
+//! Not supported yet (reported as unsupported, as the null backend does):
+//! filters, render_offscreen (BitmapData.draw), Stage3D, Pixel Bender,
+//! cached-as-bitmap entries (drawn directly instead).
+
+use std::any::Any;
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+
+use ruffle_render::backend::{
+    BitmapCacheEntry, Context3D, Context3DProfile, PixelBenderOutput, PixelBenderTarget,
+    RenderBackend, ShapeHandle, ShapeHandleImpl, ViewportDimensions,
+};
+use ruffle_render::bitmap::{
+    Bitmap, BitmapHandle, BitmapHandleImpl, BitmapSource, PixelRegion, PixelSnapping, RgbaBufRead,
+    SyncHandle,
+};
+use ruffle_render::commands::{CommandHandler, CommandList, RenderBlendMode};
+use ruffle_render::error::Error;
+use ruffle_render::matrix::Matrix;
+use ruffle_render::pixel_bender::{PixelBenderShader, PixelBenderShaderHandle};
+use ruffle_render::pixel_bender_support::PixelBenderShaderArgument;
+use ruffle_render::quality::StageQuality;
+use ruffle_render::shape_utils::{
+    DistilledShape, DrawCommand, DrawPath, FillRule as RuffleFillRule, LineScaleMode, LineScales,
+};
+use ruffle_render::transform::Transform as RuffleTransform;
+use swf::{BlendMode, Color, ColorTransform, Twips};
+use tiny_skia as sk;
+
+/// Gradient space is -16384..16384 twips on the gradient's own x axis.
+const GRADIENT_EXTENT: f32 = 16384.0;
+
+// ---------------------------------------------------------------------------
+// Handles
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct BitmapData {
+    pixmap: RefCell<sk::Pixmap>,
+}
+
+impl BitmapHandleImpl for BitmapData {}
+
+fn as_bitmap_data(handle: &BitmapHandle) -> &BitmapData {
+    <dyn Any>::downcast_ref(&*handle.0).expect("bitmap handle must be a tiny-skia BitmapData")
+}
+
+#[derive(Debug, Clone)]
+enum Paint {
+    Color(Color),
+    Linear(swf::Gradient),
+    Radial(swf::Gradient, f32),
+    Bitmap {
+        handle: BitmapHandle,
+        matrix: swf::Matrix,
+        smoothed: bool,
+        repeating: bool,
+    },
+}
+
+#[derive(Debug)]
+enum ShapeCommand {
+    Fill {
+        path: sk::Path,
+        rule: sk::FillRule,
+        paint: Paint,
+    },
+    Stroke {
+        path: sk::Path,
+        width: f32,
+        cap: sk::LineCap,
+        join: sk::LineJoin,
+        miter_limit: f32,
+        scale_mode: LineScaleMode,
+        paint: Paint,
+    },
+}
+
+#[derive(Debug)]
+struct ShapeData(Vec<ShapeCommand>);
+
+impl ShapeHandleImpl for ShapeData {}
+
+fn as_shape_data(handle: &ShapeHandle) -> &ShapeData {
+    <dyn Any>::downcast_ref(&*handle.0).expect("shape handle must be a tiny-skia ShapeData")
+}
+
+// ---------------------------------------------------------------------------
+// Backend
+// ---------------------------------------------------------------------------
+
+enum MaskState {
+    DrawContent,
+    DrawMask(sk::Mask),
+    ClearMask,
+}
+
+pub struct TinySkiaRenderBackend {
+    out_width: u32,
+    out_height: u32,
+    viewport: ViewportDimensions,
+    /// Logical viewport -> output pixels.
+    base: sk::Transform,
+    /// layers[0] is the frame; Blend and alpha masks push temporary layers.
+    layers: Vec<sk::Pixmap>,
+    /// Active stencil masks; the last one is the current clip
+    /// (already intersected with the ones below it).
+    masks: Vec<sk::Mask>,
+    mask_state: MaskState,
+    anti_alias: bool,
+}
+
+impl TinySkiaRenderBackend {
+    /// `out_*` is the size of the frame this backend produces; `logical_*`
+    /// is the square-pixel viewport reported to Ruffle.
+    pub fn new(out_width: u32, out_height: u32, logical_width: u32, logical_height: u32) -> Self {
+        let frame = sk::Pixmap::new(out_width.max(1), out_height.max(1))
+            .expect("output size must be non-zero");
+        let mut backend = Self {
+            out_width: out_width.max(1),
+            out_height: out_height.max(1),
+            viewport: ViewportDimensions {
+                width: logical_width,
+                height: logical_height,
+                scale_factor: 1.0,
+            },
+            base: sk::Transform::identity(),
+            layers: vec![frame],
+            masks: Vec::new(),
+            mask_state: MaskState::DrawContent,
+            anti_alias: true,
+        };
+        backend.update_base();
+        backend
+    }
+
+    /// The last submitted frame: premultiplied RGBA, `out_width` x `out_height`.
+    pub fn frame(&self) -> &sk::Pixmap {
+        &self.layers[0]
+    }
+
+    fn update_base(&mut self) {
+        let sx = self.out_width as f32 / self.viewport.width.max(1) as f32;
+        let sy = self.out_height as f32 / self.viewport.height.max(1) as f32;
+        self.base = sk::Transform::from_scale(sx, sy);
+    }
+
+    fn new_layer(&self) -> sk::Pixmap {
+        sk::Pixmap::new(self.out_width, self.out_height).expect("layer size must be non-zero")
+    }
+
+    fn begin_frame(&mut self, clear: Color) {
+        self.layers.truncate(1);
+        self.masks.clear();
+        self.mask_state = MaskState::DrawContent;
+        let c = if clear.a > 0 {
+            sk::Color::from_rgba8(clear.r, clear.g, clear.b, clear.a)
+        } else {
+            sk::Color::TRANSPARENT
+        };
+        self.layers[0].fill(c);
+    }
+
+    /// Run `commands` into a fresh transparent layer and return it.
+    fn render_to_layer(&mut self, commands: CommandList) -> sk::Pixmap {
+        let layer = self.new_layer();
+        self.layers.push(layer);
+        commands.execute(self);
+        self.layers.pop().expect("layer stack underflow")
+    }
+
+    fn device(&self, matrix: &Matrix) -> sk::Transform {
+        self.base.pre_concat(to_sk(matrix))
+    }
+
+    /// Fill `path` (already in logical space after `ts`) on the current target,
+    /// or add it to the mask being built.
+    fn fill(&mut self, path: &sk::Path, paint: &sk::Paint, rule: sk::FillRule, ts: sk::Transform) {
+        let Self { layers, masks, .. } = self;
+        let target = layers.last_mut().expect("no target layer");
+        target.fill_path(path, paint, rule, ts, masks.last());
+    }
+
+    fn stroke(&mut self, path: &sk::Path, paint: &sk::Paint, stroke: &sk::Stroke, ts: sk::Transform) {
+        let Self { layers, masks, .. } = self;
+        let target = layers.last_mut().expect("no target layer");
+        target.stroke_path(path, paint, stroke, ts, masks.last());
+    }
+
+    fn add_to_mask(&mut self, path: &sk::Path, ts: sk::Transform) {
+        if let MaskState::DrawMask(mask) = &mut self.mask_state {
+            // Flash unions mask shapes; non-zero winding gives that for
+            // overlapping layers (same choice as Ruffle's canvas backend).
+            mask.fill_path(path, sk::FillRule::Winding, self.anti_alias, ts);
+        }
+    }
+
+    fn draw_lines(&mut self, color: Color, mut matrix: Matrix, closed: bool) {
+        matrix.tx += Twips::HALF_PX;
+        matrix.ty += Twips::HALF_PX;
+        let path = unit_line(closed);
+        match self.mask_state {
+            MaskState::ClearMask => {}
+            MaskState::DrawMask(_) => {
+                let ts = self.device(&matrix);
+                self.add_to_mask(&path, ts);
+            }
+            MaskState::DrawContent => {
+                // Transform the path, not the stroke, so the line stays 1px wide.
+                let Some(path) = path.transform(to_sk(&matrix)) else {
+                    return;
+                };
+                let mut paint = sk::Paint::default();
+                paint.anti_alias = self.anti_alias;
+                paint.set_color(sk_color(color));
+                let stroke = sk::Stroke {
+                    width: 1.0,
+                    line_cap: sk::LineCap::Butt,
+                    line_join: sk::LineJoin::Miter,
+                    ..Default::default()
+                };
+                let base = self.base;
+                self.stroke(&path, &paint, &stroke, base);
+            }
+        }
+    }
+
+    fn composite(&mut self, layer: &sk::Pixmap, mode: &RenderBlendMode) {
+        let target = self.layers.last_mut().expect("no target layer");
+        let builtin = match mode {
+            RenderBlendMode::Builtin(m) => *m,
+            RenderBlendMode::Shader(_) => {
+                log::warn!("BlendMode.SHADER is not supported; drawing as normal");
+                BlendMode::Normal
+            }
+        };
+        let sk_mode = match builtin {
+            BlendMode::Normal | BlendMode::Layer => sk::BlendMode::SourceOver,
+            BlendMode::Multiply => sk::BlendMode::Multiply,
+            BlendMode::Screen => sk::BlendMode::Screen,
+            BlendMode::Lighten => sk::BlendMode::Lighten,
+            BlendMode::Darken => sk::BlendMode::Darken,
+            BlendMode::Difference => sk::BlendMode::Difference,
+            BlendMode::Add => sk::BlendMode::Plus,
+            BlendMode::Overlay => sk::BlendMode::Overlay,
+            BlendMode::HardLight => sk::BlendMode::HardLight,
+            BlendMode::Alpha => sk::BlendMode::DestinationIn,
+            BlendMode::Erase => sk::BlendMode::DestinationOut,
+            BlendMode::Subtract => {
+                blend_subtract(target, layer);
+                return;
+            }
+            BlendMode::Invert => {
+                blend_invert(target, layer);
+                return;
+            }
+        };
+        let paint = sk::PixmapPaint {
+            opacity: 1.0,
+            blend_mode: sk_mode,
+            quality: sk::FilterQuality::Nearest,
+        };
+        target.draw_pixmap(0, 0, layer.as_ref(), &paint, sk::Transform::identity(), None);
+    }
+
+    fn render_shape_content(&mut self, shape: &ShapeData, transform: &RuffleTransform) {
+        let object = to_sk(&transform.matrix);
+        let device = self.base.pre_concat(object);
+        let mut line_scales = LineScales::new(&transform.matrix);
+        let ct = &transform.color_transform;
+        for command in &shape.0 {
+            match command {
+                ShapeCommand::Fill { path, rule, paint } => {
+                    // Shader transform is in shape space; fill_path applies `device` to it too.
+                    with_sk_paint(paint, ct, sk::Transform::identity(), self.anti_alias, |p| {
+                        self.fill(path, p, *rule, device);
+                    });
+                }
+                ShapeCommand::Stroke {
+                    path,
+                    width,
+                    cap,
+                    join,
+                    miter_limit,
+                    scale_mode,
+                    paint,
+                } => {
+                    // Like canvas: transform the geometry, then stroke with an
+                    // untransformed width so joins and caps are not distorted.
+                    let Some(logical_path) = path.clone().transform(object) else {
+                        continue;
+                    };
+                    let stroke = sk::Stroke {
+                        width: line_scales.transform_width(*width, *scale_mode),
+                        line_cap: *cap,
+                        line_join: *join,
+                        miter_limit: *miter_limit,
+                        dash: None,
+                    };
+                    let base = self.base;
+                    with_sk_paint(paint, ct, object, self.anti_alias, |p| {
+                        self.stroke(&logical_path, p, &stroke, base);
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl RenderBackend for TinySkiaRenderBackend {
+    fn viewport_dimensions(&self) -> ViewportDimensions {
+        self.viewport
+    }
+
+    fn set_viewport_dimensions(&mut self, dimensions: ViewportDimensions) {
+        self.viewport = dimensions;
+        self.update_base();
+    }
+
+    fn register_shape(&mut self, shape: DistilledShape, bitmap_source: &dyn BitmapSource) -> ShapeHandle {
+        let commands = convert_shape(&shape, bitmap_source, self);
+        ShapeHandle(Arc::new(ShapeData(commands)))
+    }
+
+    fn render_offscreen(
+        &mut self,
+        _handle: BitmapHandle,
+        _commands: CommandList,
+        _quality: StageQuality,
+        _bounds: PixelRegion,
+    ) -> Option<Box<dyn SyncHandle>> {
+        None
+    }
+
+    fn submit_frame(&mut self, clear: Color, commands: CommandList, cache_entries: Vec<BitmapCacheEntry>) {
+        if !cache_entries.is_empty() {
+            // Cached-as-bitmap content is still drawn directly in `commands`.
+            log::trace!("ignoring {} bitmap cache entries", cache_entries.len());
+        }
+        self.begin_frame(clear);
+        commands.execute(self);
+    }
+
+    fn create_empty_texture(&mut self, width: NonZeroU32, height: NonZeroU32) -> Result<BitmapHandle, Error> {
+        let pixmap = sk::Pixmap::new(width.get(), height.get())
+            .ok_or_else(|| Error::Unimplemented("texture too large".into()))?;
+        Ok(BitmapHandle(Arc::new(BitmapData {
+            pixmap: RefCell::new(pixmap),
+        })))
+    }
+
+    fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, Error> {
+        let pixmap = bitmap_to_pixmap(bitmap);
+        Ok(BitmapHandle(Arc::new(BitmapData {
+            pixmap: RefCell::new(pixmap),
+        })))
+    }
+
+    fn update_texture(&mut self, handle: &BitmapHandle, bitmap: Bitmap<'_>, region: PixelRegion) -> Result<(), Error> {
+        let data = as_bitmap_data(handle);
+        let src = bitmap_to_pixmap(bitmap);
+        let mut dst = data.pixmap.borrow_mut();
+        if dst.width() != src.width() || dst.height() != src.height() {
+            *dst = src;
+            return Ok(());
+        }
+        let w = dst.width() as usize;
+        let x0 = (region.x_min as usize).min(w);
+        let x1 = (region.x_max as usize).min(w);
+        let y1 = (region.y_max as usize).min(dst.height() as usize);
+        for y in region.y_min as usize..y1 {
+            let a = (y * w + x0) * 4;
+            let b = (y * w + x1) * 4;
+            dst.data_mut()[a..b].copy_from_slice(&src.data()[a..b]);
+        }
+        Ok(())
+    }
+
+    fn create_context3d(&mut self, _profile: Context3DProfile) -> Result<Box<dyn Context3D>, Error> {
+        Err(Error::Unimplemented("createContext3D".into()))
+    }
+
+    fn debug_info(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Renderer: tiny-skia (CPU)")
+    }
+
+    fn name(&self) -> &'static str {
+        "tinyskia"
+    }
+
+    fn set_quality(&mut self, quality: StageQuality) {
+        self.anti_alias = quality != StageQuality::Low;
+    }
+
+    fn compile_pixelbender_shader(&mut self, _shader: PixelBenderShader) -> Result<PixelBenderShaderHandle, Error> {
+        Err(Error::Unimplemented("Pixel Bender shader compilation".into()))
+    }
+
+    fn run_pixelbender_shader(
+        &mut self,
+        _handle: PixelBenderShaderHandle,
+        _arguments: &[PixelBenderShaderArgument],
+        _target: &PixelBenderTarget,
+    ) -> Result<PixelBenderOutput, Error> {
+        Err(Error::Unimplemented("Pixel Bender shader".into()))
+    }
+
+    fn resolve_sync_handle(&mut self, _handle: Box<dyn SyncHandle>, _with_rgba: RgbaBufRead) -> Result<(), Error> {
+        Err(Error::Unimplemented("sync handle resolution".into()))
+    }
+}
+
+impl CommandHandler for TinySkiaRenderBackend {
+    fn render_bitmap(
+        &mut self,
+        bitmap: BitmapHandle,
+        transform: RuffleTransform,
+        smoothing: bool,
+        pixel_snapping: PixelSnapping,
+        region: PixelRegion,
+    ) {
+        if matches!(self.mask_state, MaskState::ClearMask) {
+            return;
+        }
+        let mut matrix = transform.matrix;
+        pixel_snapping.apply(&mut matrix);
+        let device = self.device(&matrix);
+        let Some(rect) = sk::Rect::from_xywh(0.0, 0.0, region.width() as f32, region.height() as f32) else {
+            return;
+        };
+        if matches!(self.mask_state, MaskState::DrawMask(_)) {
+            let path = sk::PathBuilder::from_rect(rect);
+            self.add_to_mask(&path, device);
+            return;
+        }
+        let data = as_bitmap_data(&bitmap);
+        let pixmap = data.pixmap.borrow();
+        let quality = if smoothing {
+            sk::FilterQuality::Bilinear
+        } else {
+            sk::FilterQuality::Nearest
+        };
+        let shift = sk::Transform::from_translate(-(region.x_min as f32), -(region.y_min as f32));
+        let anti_alias = self.anti_alias;
+        with_color_transformed(&pixmap, &transform.color_transform, |src, opacity| {
+            let mut paint = sk::Paint::default();
+            paint.anti_alias = anti_alias;
+            paint.shader = sk::Pattern::new(src, sk::SpreadMode::Pad, quality, opacity, shift);
+            let Self { layers, masks, .. } = &mut *self;
+            let target = layers.last_mut().expect("no target layer");
+            target.fill_rect(rect, &paint, device, masks.last());
+        });
+    }
+
+    fn render_stage3d(&mut self, _bitmap: BitmapHandle, _transform: RuffleTransform) {
+        log::warn!("Stage3D is not supported by the tiny-skia backend");
+    }
+
+    fn render_shape(&mut self, shape: ShapeHandle, transform: RuffleTransform) {
+        let shape = as_shape_data(&shape);
+        match self.mask_state {
+            MaskState::ClearMask => {}
+            MaskState::DrawMask(_) => {
+                // Strokes do not contribute to masks in Flash.
+                let device = self.device(&transform.matrix);
+                for command in &shape.0 {
+                    if let ShapeCommand::Fill { path, .. } = command {
+                        self.add_to_mask(path, device);
+                    }
+                }
+            }
+            MaskState::DrawContent => self.render_shape_content(shape, &transform),
+        }
+    }
+
+    fn render_alpha_mask(&mut self, maskee_commands: CommandList, mask_commands: CommandList) {
+        if !matches!(self.mask_state, MaskState::DrawContent) {
+            return;
+        }
+        let mut maskee = self.render_to_layer(maskee_commands);
+        let mask = self.render_to_layer(mask_commands);
+        let paint = sk::PixmapPaint {
+            opacity: 1.0,
+            blend_mode: sk::BlendMode::DestinationIn,
+            quality: sk::FilterQuality::Nearest,
+        };
+        maskee.draw_pixmap(0, 0, mask.as_ref(), &paint, sk::Transform::identity(), None);
+        self.composite(&maskee, &RenderBlendMode::Builtin(BlendMode::Normal));
+    }
+
+    fn draw_rect(&mut self, color: Color, matrix: Matrix) {
+        let Some(rect) = sk::Rect::from_xywh(0.0, 0.0, 1.0, 1.0) else {
+            return;
+        };
+        let device = self.device(&matrix);
+        match self.mask_state {
+            MaskState::ClearMask => {}
+            MaskState::DrawMask(_) => {
+                let path = sk::PathBuilder::from_rect(rect);
+                self.add_to_mask(&path, device);
+            }
+            MaskState::DrawContent => {
+                let mut paint = sk::Paint::default();
+                paint.anti_alias = self.anti_alias;
+                paint.set_color(sk_color(color));
+                let Self { layers, masks, .. } = self;
+                let target = layers.last_mut().expect("no target layer");
+                target.fill_rect(rect, &paint, device, masks.last());
+            }
+        }
+    }
+
+    fn draw_line(&mut self, color: Color, matrix: Matrix) {
+        self.draw_lines(color, matrix, false);
+    }
+
+    fn draw_line_rect(&mut self, color: Color, matrix: Matrix) {
+        self.draw_lines(color, matrix, true);
+    }
+
+    fn push_mask(&mut self) {
+        if matches!(self.mask_state, MaskState::DrawContent) {
+            let mask = sk::Mask::new(self.out_width, self.out_height).expect("mask size must be non-zero");
+            self.mask_state = MaskState::DrawMask(mask);
+        }
+    }
+
+    fn activate_mask(&mut self) {
+        if let MaskState::DrawMask(_) = self.mask_state {
+            let MaskState::DrawMask(mut mask) =
+                std::mem::replace(&mut self.mask_state, MaskState::DrawContent)
+            else {
+                unreachable!()
+            };
+            if let Some(parent) = self.masks.last() {
+                // Nested masks intersect.
+                for (m, p) in mask.data_mut().iter_mut().zip(parent.data()) {
+                    *m = ((*m as u16 * *p as u16 + 127) / 255) as u8;
+                }
+            }
+            self.masks.push(mask);
+        }
+    }
+
+    fn deactivate_mask(&mut self) {
+        if matches!(self.mask_state, MaskState::DrawContent) {
+            self.mask_state = MaskState::ClearMask;
+        }
+    }
+
+    fn pop_mask(&mut self) {
+        if matches!(self.mask_state, MaskState::ClearMask) {
+            self.masks.pop();
+            self.mask_state = MaskState::DrawContent;
+        }
+    }
+
+    fn blend(&mut self, commands: CommandList, blend_mode: RenderBlendMode) {
+        if matches!(blend_mode, RenderBlendMode::Builtin(BlendMode::Normal))
+            || !matches!(self.mask_state, MaskState::DrawContent)
+        {
+            commands.execute(self);
+            return;
+        }
+        // Flash blends a display object as a whole group, so render it to a
+        // layer first (canvas draws children directly; this is the correct form).
+        let layer = self.render_to_layer(commands);
+        self.composite(&layer, &blend_mode);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shape conversion
+// ---------------------------------------------------------------------------
+
+fn convert_shape(
+    shape: &DistilledShape,
+    bitmap_source: &dyn BitmapSource,
+    backend: &mut TinySkiaRenderBackend,
+) -> Vec<ShapeCommand> {
+    use swf::{LineCapStyle, LineJoinStyle};
+
+    let mut out = Vec::new();
+    for path in &shape.paths {
+        match path {
+            DrawPath::Fill {
+                style,
+                commands,
+                winding_rule,
+            } => {
+                let Some(sk_path) = build_path(commands, false) else {
+                    continue;
+                };
+                let Some(paint) = convert_fill_style(style, bitmap_source, backend) else {
+                    continue;
+                };
+                let rule = match winding_rule {
+                    RuffleFillRule::EvenOdd => sk::FillRule::EvenOdd,
+                    RuffleFillRule::NonZero => sk::FillRule::Winding,
+                };
+                out.push(ShapeCommand::Fill {
+                    path: sk_path,
+                    rule,
+                    paint,
+                });
+            }
+            DrawPath::Stroke {
+                style,
+                is_closed,
+                commands,
+            } => {
+                let Some(sk_path) = build_path(commands, *is_closed) else {
+                    continue;
+                };
+                let Some(paint) = convert_fill_style(style.fill_style(), bitmap_source, backend) else {
+                    continue;
+                };
+                let cap = match style.start_cap() {
+                    LineCapStyle::None => sk::LineCap::Butt,
+                    LineCapStyle::Round => sk::LineCap::Round,
+                    LineCapStyle::Square => sk::LineCap::Square,
+                };
+                let (join, miter_limit) = match style.join_style() {
+                    LineJoinStyle::Round => (sk::LineJoin::Round, 4.0),
+                    LineJoinStyle::Bevel => (sk::LineJoin::Bevel, 4.0),
+                    LineJoinStyle::Miter(limit) => (sk::LineJoin::Miter, limit.to_f32().max(1.0)),
+                };
+                let scale_mode = match (style.allow_scale_x(), style.allow_scale_y()) {
+                    (false, false) => LineScaleMode::None,
+                    (true, false) => LineScaleMode::Horizontal,
+                    (false, true) => LineScaleMode::Vertical,
+                    (true, true) => LineScaleMode::Both,
+                };
+                out.push(ShapeCommand::Stroke {
+                    path: sk_path,
+                    width: style.width().to_pixels() as f32,
+                    cap,
+                    join,
+                    miter_limit,
+                    scale_mode,
+                    paint,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn convert_fill_style(
+    style: &swf::FillStyle,
+    bitmap_source: &dyn BitmapSource,
+    backend: &mut TinySkiaRenderBackend,
+) -> Option<Paint> {
+    use swf::FillStyle;
+    Some(match style {
+        FillStyle::Color(color) => Paint::Color(*color),
+        FillStyle::LinearGradient(g) => Paint::Linear(g.clone()),
+        FillStyle::RadialGradient(g) => Paint::Radial(g.clone(), 0.0),
+        FillStyle::FocalGradient { gradient, focal_point } => {
+            Paint::Radial(gradient.clone(), focal_point.to_f32().clamp(-0.98, 0.98))
+        }
+        FillStyle::Bitmap {
+            id,
+            matrix,
+            is_smoothed,
+            is_repeating,
+        } => {
+            let Some(handle) = bitmap_source.bitmap_handle(*id, backend) else {
+                log::warn!("shape fill uses unknown bitmap {id}");
+                return None;
+            };
+            Paint::Bitmap {
+                handle,
+                matrix: *matrix,
+                smoothed: *is_smoothed,
+                repeating: *is_repeating,
+            }
+        }
+    })
+}
+
+/// Build a tiny-skia path in pixel units (twips / 20).
+///
+/// A path of pen moves only (the drawing API emits these, e.g. a lone
+/// `MoveTo` after `lineStyle`) draws nothing in Flash. Closing one would make
+/// tiny-skia draw a round-cap dot, so such paths are dropped.
+fn build_path(commands: &[DrawCommand], close: bool) -> Option<sk::Path> {
+    if commands.iter().all(|c| matches!(c, DrawCommand::MoveTo(_))) {
+        return None;
+    }
+    let px = |t: Twips| t.to_pixels() as f32;
+    let mut pb = sk::PathBuilder::new();
+    for command in commands {
+        match command {
+            DrawCommand::MoveTo(p) => pb.move_to(px(p.x), px(p.y)),
+            DrawCommand::LineTo(p) => pb.line_to(px(p.x), px(p.y)),
+            DrawCommand::QuadraticCurveTo { control, anchor } => {
+                pb.quad_to(px(control.x), px(control.y), px(anchor.x), px(anchor.y))
+            }
+            DrawCommand::CubicCurveTo {
+                control_a,
+                control_b,
+                anchor,
+            } => pb.cubic_to(
+                px(control_a.x),
+                px(control_a.y),
+                px(control_b.x),
+                px(control_b.y),
+                px(anchor.x),
+                px(anchor.y),
+            ),
+        }
+    }
+    if close {
+        pb.close();
+    }
+    pb.finish()
+}
+
+fn unit_line(closed: bool) -> sk::Path {
+    let mut pb = sk::PathBuilder::new();
+    pb.move_to(0.0, 0.0);
+    pb.line_to(1.0, 0.0);
+    if closed {
+        pb.line_to(1.0, 1.0);
+        pb.line_to(0.0, 1.0);
+        pb.close();
+    }
+    pb.finish().expect("unit line is a valid path")
+}
+
+// ---------------------------------------------------------------------------
+// Paint
+// ---------------------------------------------------------------------------
+
+/// Build a tiny-skia paint for `paint` and call `f` with it. `outer` is
+/// prepended to the paint's own shape-space transform (identity for fills,
+/// the object matrix for strokes whose geometry was pre-transformed).
+fn with_sk_paint(
+    paint: &Paint,
+    ct: &ColorTransform,
+    outer: sk::Transform,
+    anti_alias: bool,
+    f: impl FnOnce(&sk::Paint),
+) {
+    let mut p = sk::Paint::default();
+    p.anti_alias = anti_alias;
+    match paint {
+        Paint::Color(color) => {
+            p.set_color(sk_color(ct * *color));
+            f(&p);
+        }
+        Paint::Linear(g) => {
+            p.shader = gradient_shader(g, None, ct, outer);
+            f(&p);
+        }
+        Paint::Radial(g, focal) => {
+            p.shader = gradient_shader(g, Some(*focal), ct, outer);
+            f(&p);
+        }
+        Paint::Bitmap {
+            handle,
+            matrix,
+            smoothed,
+            repeating,
+        } => {
+            let data = as_bitmap_data(handle);
+            let pixmap = data.pixmap.borrow();
+            let quality = if *smoothed {
+                sk::FilterQuality::Bilinear
+            } else {
+                sk::FilterQuality::Nearest
+            };
+            // Flash clamps non-repeating bitmap fills (canvas cannot; tiny-skia can).
+            let spread = if *repeating {
+                sk::SpreadMode::Repeat
+            } else {
+                sk::SpreadMode::Pad
+            };
+            let ts = outer.pre_concat(swf_to_sk(matrix));
+            with_color_transformed(&pixmap, ct, |src, opacity| {
+                let mut bp = sk::Paint::default();
+                bp.anti_alias = anti_alias;
+                bp.shader = sk::Pattern::new(src, spread, quality, opacity, ts);
+                f(&bp);
+            });
+        }
+    }
+}
+
+fn gradient_shader(
+    g: &swf::Gradient,
+    focal: Option<f32>,
+    ct: &ColorTransform,
+    outer: sk::Transform,
+) -> sk::Shader<'static> {
+    let colors: Vec<(f32, Color)> = g
+        .records
+        .iter()
+        .map(|r| (f32::from(r.ratio) / 255.0, ct * r.color))
+        .collect();
+    let fallback = colors
+        .last()
+        .map(|(_, c)| sk::Shader::SolidColor(sk_color(*c)))
+        .unwrap_or(sk::Shader::SolidColor(sk::Color::TRANSPARENT));
+    let stops = match g.interpolation {
+        swf::GradientInterpolation::Rgb => colors
+            .iter()
+            .map(|(pos, c)| sk::GradientStop::new(*pos, sk_color(*c)))
+            .collect(),
+        swf::GradientInterpolation::LinearRgb => linear_rgb_stops(&colors),
+    };
+    let mode = match g.spread {
+        swf::GradientSpread::Pad => sk::SpreadMode::Pad,
+        swf::GradientSpread::Reflect => sk::SpreadMode::Reflect,
+        swf::GradientSpread::Repeat => sk::SpreadMode::Repeat,
+    };
+    let ts = outer.pre_concat(swf_to_sk(&g.matrix));
+    let shader = match focal {
+        None => sk::LinearGradient::new(
+            sk::Point::from_xy(-GRADIENT_EXTENT, 0.0),
+            sk::Point::from_xy(GRADIENT_EXTENT, 0.0),
+            stops,
+            mode,
+            ts,
+        ),
+        Some(f) => sk::RadialGradient::new(
+            sk::Point::from_xy(f * GRADIENT_EXTENT, 0.0),
+            sk::Point::from_xy(0.0, 0.0),
+            GRADIENT_EXTENT,
+            stops,
+            mode,
+            ts,
+        ),
+    };
+    // A degenerate gradient matrix (zero scale) shows the final colour, as Flash does.
+    shader.unwrap_or(fallback)
+}
+
+/// tiny-skia interpolates gradient stops in sRGB. Flash's "linearRGB" mode
+/// blends in linear light, so each span between two records is split into
+/// short sub-spans whose colours are computed in linear light and converted
+/// back. 16 sub-spans per span keeps the error under one 8-bit step.
+fn linear_rgb_stops(colors: &[(f32, Color)]) -> Vec<sk::GradientStop> {
+    const STEPS: usize = 16;
+    fn to_lin(c: u8) -> f32 {
+        let c = c as f32 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    }
+    fn to_srgb(l: f32) -> f32 {
+        let l = l.clamp(0.0, 1.0);
+        if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
+    }
+    let mut stops = Vec::with_capacity(colors.len() * STEPS + 1);
+    for (i, (pos, c)) in colors.iter().enumerate() {
+        let Some((next_pos, next)) = colors.get(i + 1) else {
+            stops.push(sk::GradientStop::new(*pos, sk_color(*c)));
+            break;
+        };
+        let a = [to_lin(c.r), to_lin(c.g), to_lin(c.b)];
+        let b = [to_lin(next.r), to_lin(next.g), to_lin(next.b)];
+        for s in 0..STEPS {
+            let t = s as f32 / STEPS as f32;
+            let mix = |x: f32, y: f32| to_srgb(x + (y - x) * t);
+            let alpha = (c.a as f32 + (next.a as f32 - c.a as f32) * t) / 255.0;
+            let color = sk::Color::from_rgba(mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2]), alpha)
+                .unwrap_or(sk::Color::TRANSPARENT);
+            stops.push(sk::GradientStop::new(pos + (next_pos - pos) * t, color));
+        }
+    }
+    stops
+}
+
+/// Call `f` with `pixmap` after applying a colour transform: identity draws
+/// the bitmap as is, alpha-only uses the pattern opacity, anything else works
+/// on a transformed copy.
+fn with_color_transformed(pixmap: &sk::Pixmap, ct: &ColorTransform, f: impl FnOnce(sk::PixmapRef, f32)) {
+    if *ct == ColorTransform::IDENTITY {
+        f(pixmap.as_ref(), 1.0);
+    } else if is_alpha_only(ct) {
+        f(pixmap.as_ref(), ct.a_multiply.to_f32().clamp(0.0, 1.0));
+    } else {
+        let copy = apply_color_transform(pixmap, ct);
+        f(copy.as_ref(), 1.0);
+    }
+}
+
+fn is_alpha_only(ct: &ColorTransform) -> bool {
+    ct.r_multiply.is_one()
+        && ct.g_multiply.is_one()
+        && ct.b_multiply.is_one()
+        && ct.r_add == 0
+        && ct.g_add == 0
+        && ct.b_add == 0
+        && ct.a_add == 0
+}
+
+fn apply_color_transform(src: &sk::Pixmap, ct: &ColorTransform) -> sk::Pixmap {
+    let mult = ct.mult_rgba_normalized();
+    let add = ct.add_rgba_normalized();
+    let mut out = src.clone();
+    for px in out.data_mut().chunks_exact_mut(4) {
+        let a = px[3] as f32;
+        let un = |c: u8| if a > 0.0 { c as f32 * 255.0 / a } else { 0.0 };
+        let r = (un(px[0]) * mult[0] + add[0] * 255.0).clamp(0.0, 255.0);
+        let g = (un(px[1]) * mult[1] + add[1] * 255.0).clamp(0.0, 255.0);
+        let b = (un(px[2]) * mult[2] + add[2] * 255.0).clamp(0.0, 255.0);
+        let na = (a * mult[3] + add[3] * 255.0).clamp(0.0, 255.0);
+        let k = na / 255.0;
+        px[0] = (r * k + 0.5) as u8;
+        px[1] = (g * k + 0.5) as u8;
+        px[2] = (b * k + 0.5) as u8;
+        px[3] = (na + 0.5) as u8;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Blend modes tiny-skia does not have
+// ---------------------------------------------------------------------------
+
+/// BlendMode.SUBTRACT: destination colour minus source colour.
+fn blend_subtract(dst: &mut sk::Pixmap, src: &sk::Pixmap) {
+    for (d, s) in dst.data_mut().chunks_exact_mut(4).zip(src.data().chunks_exact(4)) {
+        if s[3] == 0 {
+            continue;
+        }
+        for i in 0..3 {
+            d[i] = d[i].saturating_sub(s[i]);
+        }
+        d[3] = d[3].max(s[3]).max(d[0]).max(d[1]).max(d[2]);
+    }
+}
+
+/// BlendMode.INVERT: invert the destination where the source is opaque.
+fn blend_invert(dst: &mut sk::Pixmap, src: &sk::Pixmap) {
+    for (d, s) in dst.data_mut().chunks_exact_mut(4).zip(src.data().chunks_exact(4)) {
+        let sa = s[3] as u16;
+        if sa == 0 {
+            continue;
+        }
+        let da = d[3] as u16;
+        for i in 0..3 {
+            let c = d[i] as u16;
+            let inv = da.saturating_sub(c);
+            d[i] = ((c * (255 - sa) + inv * sa + 127) / 255) as u8;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conversions
+// ---------------------------------------------------------------------------
+
+fn to_sk(m: &Matrix) -> sk::Transform {
+    sk::Transform::from_row(m.a, m.b, m.c, m.d, m.tx.to_pixels() as f32, m.ty.to_pixels() as f32)
+}
+
+/// SWF fill/gradient matrices map twips to twips; in pixel units the linear
+/// part is divided by 20 (as Ruffle's canvas `to_dom_matrix` does).
+fn swf_to_sk(m: &swf::Matrix) -> sk::Transform {
+    sk::Transform::from_row(
+        m.a.to_f32() / 20.0,
+        m.b.to_f32() / 20.0,
+        m.c.to_f32() / 20.0,
+        m.d.to_f32() / 20.0,
+        m.tx.to_pixels() as f32,
+        m.ty.to_pixels() as f32,
+    )
+}
+
+fn sk_color(c: Color) -> sk::Color {
+    sk::Color::from_rgba8(c.r, c.g, c.b, c.a)
+}
+
+fn bitmap_to_pixmap(bitmap: Bitmap<'_>) -> sk::Pixmap {
+    let (w, h) = (bitmap.width(), bitmap.height());
+    let Some(mut pixmap) = sk::Pixmap::new(w.max(1), h.max(1)) else {
+        return sk::Pixmap::new(1, 1).expect("1x1 pixmap");
+    };
+    if w == 0 || h == 0 {
+        return pixmap;
+    }
+    // Ruffle RGBA is premultiplied, the same as tiny-skia.
+    let rgba = bitmap.to_rgba();
+    let data = rgba.data();
+    let n = pixmap.data().len().min(data.len());
+    pixmap.data_mut()[..n].copy_from_slice(&data[..n]);
+    pixmap
+}

@@ -1,0 +1,14 @@
+[package]
+name = "swf2png"
+description = "Headless Ruffle runner: renders SWF frames to PNG with the tiny-skia backend"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+ruffle_core = { workspace = true }
+ruffle_render = { workspace = true }
+ruffle_render_tinyskia = { path = "../../render_tinyskia" }
+tiny-skia = { workspace = true }
+log = { workspace = true }
+env_logger = "0.11"
