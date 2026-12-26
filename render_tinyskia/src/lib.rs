@@ -18,9 +18,12 @@
 //! Not supported yet (reported as unsupported, as the null backend does):
 //! Stage3D.
 
+mod agal;
+mod context3d;
 mod filters;
 mod pixel_bender;
 mod raster;
+mod texture3d;
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -546,8 +549,8 @@ impl RenderBackend for TinySkiaRenderBackend {
         Ok(())
     }
 
-    fn create_context3d(&mut self, _profile: Context3DProfile) -> Result<Box<dyn Context3D>, Error> {
-        Err(Error::Unimplemented("createContext3D".into()))
+    fn create_context3d(&mut self, profile: Context3DProfile) -> Result<Box<dyn Context3D>, Error> {
+        Ok(Box::new(context3d::CpuContext3D::new(profile)))
     }
 
     fn debug_info(&self) -> Cow<'static, str> {
@@ -654,8 +657,12 @@ impl CommandHandler for TinySkiaRenderBackend {
         }
     }
 
-    fn render_stage3d(&mut self, _bitmap: BitmapHandle, _transform: RuffleTransform) {
-        log::warn!("Stage3D is not supported by the tiny-skia backend");
+    fn render_stage3d(&mut self, bitmap: BitmapHandle, transform: RuffleTransform) {
+        let region = {
+            let pixmap = as_bitmap_data(&bitmap).pixmap.borrow();
+            PixelRegion::for_whole_size(pixmap.width(), pixmap.height())
+        };
+        self.render_bitmap(bitmap, transform, false, PixelSnapping::Never, region);
     }
 
     fn render_shape(&mut self, shape: ShapeHandle, transform: RuffleTransform) {

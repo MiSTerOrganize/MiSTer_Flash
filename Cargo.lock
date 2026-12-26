@@ -2258,6 +2258,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "log",
+ "naga-agal",
  "ruffle_render",
  "swf 0.4.0 (git+https://github.com/ruffle-rs/ruffle?rev=35881ef6ec73295f598d041e5e3f0678799e84d5)",
  "tiny-skia",
