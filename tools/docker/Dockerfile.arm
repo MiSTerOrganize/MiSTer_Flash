@@ -1,0 +1,24 @@
+# ARM (MiSTer, Cortex-A9) cross-build image.
+# Debian 11's cross toolchain links against glibc 2.31, which is what the
+# MiSTer runs, so the binaries load there. Debian 11 has left LTS, so apt uses
+# the snapshot archive the base image already names in its sources file.
+FROM rust:1.100-bookworm AS rust
+RUN rustup target add armv7-unknown-linux-gnueabihf
+
+FROM debian:bullseye
+RUN sed -i -e '/^deb /d' -e 's/^# deb /deb /' /etc/apt/sources.list \
+ && printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "5";\n' > /etc/apt/apt.conf.d/99snapshot \
+ && cat /etc/apt/sources.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates git gcc g++ libc6-dev \
+      gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf libc6-dev-armhf-cross default-jre-headless \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=rust /usr/local/rustup /usr/local/rustup
+COPY --from=rust /usr/local/cargo/bin /usr/local/cargo/bin
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH \
+    CARGO_BUILD_TARGET=armv7-unknown-linux-gnueabihf \
+    CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc \
+    CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc \
+    CXX_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-g++ \
+    CFLAGS_armv7_unknown_linux_gnueabihf="-mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard" \
+    CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS="-C target-cpu=cortex-a9 -C target-feature=+neon"

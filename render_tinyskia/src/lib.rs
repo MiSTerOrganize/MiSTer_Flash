@@ -15,8 +15,10 @@
 //! output by `base`.
 //!
 //! Not supported yet (reported as unsupported, as the null backend does):
-//! filters, render_offscreen (BitmapData.draw), Stage3D, Pixel Bender,
-//! cached-as-bitmap entries (drawn directly instead).
+//! Stage3D.
+
+mod filters;
+mod pixel_bender;
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -34,9 +36,10 @@ use ruffle_render::bitmap::{
 };
 use ruffle_render::commands::{CommandHandler, CommandList, RenderBlendMode};
 use ruffle_render::error::Error;
+use ruffle_render::filters::Filter;
 use ruffle_render::matrix::Matrix;
 use ruffle_render::pixel_bender::{PixelBenderShader, PixelBenderShaderHandle};
-use ruffle_render::pixel_bender_support::PixelBenderShaderArgument;
+use ruffle_render::pixel_bender_support::{ImageInputTexture, PixelBenderShaderArgument};
 use ruffle_render::quality::StageQuality;
 use ruffle_render::shape_utils::{
     DistilledShape, DrawCommand, DrawPath, FillRule as RuffleFillRule, LineScaleMode, LineScales,
@@ -58,6 +61,16 @@ struct BitmapData {
 }
 
 impl BitmapHandleImpl for BitmapData {}
+
+/// Drawing finishes before the call returns, so a sync handle only remembers
+/// which pixels the caller may read back.
+#[derive(Debug)]
+struct ReadBack {
+    handle: BitmapHandle,
+    region: PixelRegion,
+}
+
+impl SyncHandle for ReadBack {}
 
 fn as_bitmap_data(handle: &BitmapHandle) -> &BitmapData {
     <dyn Any>::downcast_ref(&*handle.0).expect("bitmap handle must be a tiny-skia BitmapData")
@@ -179,6 +192,52 @@ impl TinySkiaRenderBackend {
         self.layers[0].fill(c);
     }
 
+    /// Draw `commands` onto `target`, one pixel per logical pixel, leaving the
+    /// main frame's state untouched.
+    fn render_onto(&mut self, target: sk::Pixmap, commands: CommandList, anti_alias: bool) -> sk::Pixmap {
+        let (width, height) = (target.width(), target.height());
+        let saved = (
+            std::mem::replace(&mut self.out_width, width),
+            std::mem::replace(&mut self.out_height, height),
+            std::mem::replace(&mut self.base, sk::Transform::identity()),
+            std::mem::replace(&mut self.layers, vec![target]),
+            std::mem::take(&mut self.masks),
+            std::mem::replace(&mut self.mask_state, MaskState::DrawContent),
+            std::mem::replace(&mut self.anti_alias, anti_alias),
+        );
+        commands.execute(self);
+        self.layers.truncate(1);
+        let target = self.layers.pop().expect("offscreen target");
+        (
+            self.out_width,
+            self.out_height,
+            self.base,
+            self.layers,
+            self.masks,
+            self.mask_state,
+            self.anti_alias,
+        ) = saved;
+        target
+    }
+
+    /// Redraw one cached-as-bitmap object and run its filters.
+    fn update_cache_entry(&mut self, entry: BitmapCacheEntry) {
+        let data = as_bitmap_data(&entry.handle);
+        // The old contents are not needed: the entry starts from a clear.
+        let mut target = {
+            let old = data.pixmap.borrow();
+            sk::Pixmap::new(old.width(), old.height()).expect("cache bitmap size")
+        };
+        if entry.clear.a > 0 {
+            target.fill(sk_color(entry.clear));
+        }
+        let mut result = self.render_onto(target, entry.commands, self.anti_alias);
+        for filter in &entry.filters {
+            result = apply_filter_to(filters::Source::whole(&result), filter);
+        }
+        *data.pixmap.borrow_mut() = result;
+    }
+
     /// Run `commands` into a fresh transparent layer and return it.
     fn render_to_layer(&mut self, commands: CommandList) -> sk::Pixmap {
         let layer = self.new_layer();
@@ -247,9 +306,9 @@ impl TinySkiaRenderBackend {
         let target = self.layers.last_mut().expect("no target layer");
         let builtin = match mode {
             RenderBlendMode::Builtin(m) => *m,
-            RenderBlendMode::Shader(_) => {
-                log::warn!("BlendMode.SHADER is not supported; drawing as normal");
-                BlendMode::Normal
+            RenderBlendMode::Shader(shader) => {
+                *target = blend_shader(as_shader(shader), target, layer);
+                return;
             }
         };
         let sk_mode = match builtin {
@@ -342,18 +401,62 @@ impl RenderBackend for TinySkiaRenderBackend {
 
     fn render_offscreen(
         &mut self,
-        _handle: BitmapHandle,
-        _commands: CommandList,
-        _quality: StageQuality,
-        _bounds: PixelRegion,
+        handle: BitmapHandle,
+        commands: CommandList,
+        quality: StageQuality,
+        bounds: PixelRegion,
     ) -> Option<Box<dyn SyncHandle>> {
-        None
+        // Work on a copy: the commands may read the bitmap being drawn to.
+        let target = as_bitmap_data(&handle).pixmap.borrow().clone();
+        let result = self.render_onto(target, commands, quality != StageQuality::Low);
+        *as_bitmap_data(&handle).pixmap.borrow_mut() = result;
+        Some(Box::new(ReadBack { handle, region: bounds }))
+    }
+
+    fn is_offscreen_supported(&self) -> bool {
+        true
+    }
+
+    fn is_filter_supported(&self, filter: &Filter) -> bool {
+        filters::is_supported(filter)
+    }
+
+    fn apply_filter(
+        &mut self,
+        source: BitmapHandle,
+        source_point: (u32, u32),
+        source_size: (u32, u32),
+        destination: BitmapHandle,
+        dest_point: (i32, i32),
+        filter: Filter,
+    ) -> Option<Box<dyn SyncHandle>> {
+        let result = {
+            let pixmap = as_bitmap_data(&source).pixmap.borrow();
+            let region = filters::Source::region(
+                &pixmap,
+                source_point.0,
+                source_point.1,
+                source_size.0,
+                source_size.1,
+            );
+            region.map(|region| apply_filter_to(region, &filter))
+        };
+        let region = {
+            let mut dest = as_bitmap_data(&destination).pixmap.borrow_mut();
+            if let Some(result) = &result {
+                copy_into(&mut dest, result, dest_point);
+            }
+            PixelRegion::for_whole_size(dest.width(), dest.height())
+        };
+        Some(Box::new(ReadBack {
+            handle: destination,
+            region,
+        }))
     }
 
     fn submit_frame(&mut self, clear: Color, commands: CommandList, cache_entries: Vec<BitmapCacheEntry>) {
-        if !cache_entries.is_empty() {
-            // Cached-as-bitmap content is still drawn directly in `commands`.
-            log::trace!("ignoring {} bitmap cache entries", cache_entries.len());
+        for entry in cache_entries {
+            self.update_cache_entry(entry);
         }
         self.begin_frame(clear);
         commands.execute(self);
@@ -410,21 +513,58 @@ impl RenderBackend for TinySkiaRenderBackend {
         self.anti_alias = quality != StageQuality::Low;
     }
 
-    fn compile_pixelbender_shader(&mut self, _shader: PixelBenderShader) -> Result<PixelBenderShaderHandle, Error> {
-        Err(Error::Unimplemented("Pixel Bender shader compilation".into()))
+    fn compile_pixelbender_shader(&mut self, shader: PixelBenderShader) -> Result<PixelBenderShaderHandle, Error> {
+        let shader = pixel_bender::Shader::new(shader)
+            .map_err(|e| Error::Unimplemented(format!("Pixel Bender shader: {e}").into()))?;
+        Ok(PixelBenderShaderHandle(Arc::new(shader)))
     }
 
     fn run_pixelbender_shader(
         &mut self,
-        _handle: PixelBenderShaderHandle,
-        _arguments: &[PixelBenderShaderArgument],
-        _target: &PixelBenderTarget,
+        handle: PixelBenderShaderHandle,
+        arguments: &[PixelBenderShaderArgument],
+        target: &PixelBenderTarget,
     ) -> Result<PixelBenderOutput, Error> {
-        Err(Error::Unimplemented("Pixel Bender shader".into()))
+        let shader = as_shader(&handle);
+        match target {
+            PixelBenderTarget::Bitmap(target) => {
+                let (width, height) = {
+                    let p = as_bitmap_data(target).pixmap.borrow();
+                    (p.width(), p.height())
+                };
+                // Into a fresh bitmap, as the target may also be an input.
+                let result = run_shader(shader, arguments, None, (width, height), false);
+                *as_bitmap_data(target).pixmap.borrow_mut() = result;
+                Ok(PixelBenderOutput::Bitmap(Box::new(ReadBack {
+                    handle: target.clone(),
+                    region: PixelRegion::for_whole_size(width, height),
+                })))
+            }
+            PixelBenderTarget::Bytes { width, height } => {
+                let channels = shader.output_channels();
+                let mut bytes = Vec::with_capacity(*width as usize * *height as usize * channels * 4);
+                with_inputs(arguments, None, false, |run| {
+                    shader.run(run, *width, *height, |_, v| {
+                        for c in &v[..channels] {
+                            bytes.extend_from_slice(&c.to_ne_bytes());
+                        }
+                    });
+                });
+                Ok(PixelBenderOutput::Bytes(bytes))
+            }
+        }
     }
 
-    fn resolve_sync_handle(&mut self, _handle: Box<dyn SyncHandle>, _with_rgba: RgbaBufRead) -> Result<(), Error> {
-        Err(Error::Unimplemented("sync handle resolution".into()))
+    fn resolve_sync_handle(&mut self, handle: Box<dyn SyncHandle>, with_rgba: RgbaBufRead) -> Result<(), Error> {
+        let handle: Box<dyn Any> = handle;
+        let read = handle
+            .downcast::<ReadBack>()
+            .map_err(|_| Error::Unimplemented("foreign sync handle".into()))?;
+        let pixmap = as_bitmap_data(&read.handle).pixmap.borrow();
+        let stride = pixmap.width() * 4;
+        let start = (read.region.y_min * stride + read.region.x_min * 4) as usize;
+        with_rgba(pixmap.data().get(start..).unwrap_or(&[]), stride);
+        Ok(())
     }
 }
 
@@ -969,6 +1109,165 @@ fn blend_invert(dst: &mut sk::Pixmap, src: &sk::Pixmap) {
 // ---------------------------------------------------------------------------
 // Conversions
 // ---------------------------------------------------------------------------
+
+fn as_shader(handle: &PixelBenderShaderHandle) -> &pixel_bender::Shader {
+    <dyn Any>::downcast_ref(&*handle.0).expect("shader handle must be a tiny-skia Shader")
+}
+
+fn shader_image(pixmap: &sk::Pixmap) -> pixel_bender::Image<'_> {
+    pixel_bender::Image::Rgba8 {
+        width: pixmap.width(),
+        height: pixmap.height(),
+        data: pixmap.data(),
+    }
+}
+
+/// Gather a shader's inputs and hand them to `body`. `first_image` replaces the
+/// first image input (a filter's source).
+fn with_inputs(
+    arguments: &[PixelBenderShaderArgument],
+    mut first_image: Option<&sk::Pixmap>,
+    zero_outside: bool,
+    body: impl FnOnce(&pixel_bender::Run<'_>),
+) {
+    use pixel_bender::Image;
+
+    let borrowed: Vec<_> = arguments
+        .iter()
+        .map(|a| match a {
+            PixelBenderShaderArgument::ImageInput {
+                texture: Some(ImageInputTexture::Bitmap(handle)),
+                ..
+            } => Some(as_bitmap_data(handle).pixmap.borrow()),
+            _ => None,
+        })
+        .collect();
+
+    let mut run = pixel_bender::Run {
+        images: Vec::new(),
+        values: Vec::new(),
+        zero_outside,
+    };
+    for (argument, borrowed) in arguments.iter().zip(&borrowed) {
+        match argument {
+            PixelBenderShaderArgument::ImageInput { index, texture, .. } => {
+                let image = if let Some(source) = first_image.take() {
+                    shader_image(source)
+                } else if let Some(pixmap) = borrowed {
+                    shader_image(pixmap)
+                } else if let Some(ImageInputTexture::Floats { width, height, data }) = texture {
+                    let channels = match data.channel_count() {
+                        3 => 4,
+                        n => n as usize,
+                    };
+                    Image::Floats {
+                        width: *width,
+                        height: *height,
+                        channels,
+                        data: data.padded_data().into_owned(),
+                    }
+                } else {
+                    Image::Empty
+                };
+                let index = usize::from(*index);
+                if run.images.len() <= index {
+                    run.images.resize_with(index + 1, || Image::Empty);
+                }
+                run.images[index] = image;
+            }
+            PixelBenderShaderArgument::ValueInput { index, value } => {
+                run.values.push((usize::from(*index), value.clone()));
+            }
+        }
+    }
+    body(&run);
+}
+
+fn to_rgba8(v: [f32; 4]) -> [u8; 4] {
+    // `as` turns NaN into 0.
+    v.map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+}
+
+fn run_shader(
+    shader: &pixel_bender::Shader,
+    arguments: &[PixelBenderShaderArgument],
+    first_image: Option<&sk::Pixmap>,
+    (width, height): (u32, u32),
+    zero_outside: bool,
+) -> sk::Pixmap {
+    let mut out = sk::Pixmap::new(width, height).expect("shader output size");
+    let data = out.data_mut();
+    with_inputs(arguments, first_image, zero_outside, |run| {
+        shader.run(run, width, height, |i, v| {
+            data[i * 4..i * 4 + 4].copy_from_slice(&to_rgba8(v));
+        });
+    });
+    out
+}
+
+/// BlendMode.SHADER: input 0 is the background, input 1 the object.
+fn blend_shader(shader: &pixel_bender::Shader, background: &sk::Pixmap, object: &sk::Pixmap) -> sk::Pixmap {
+    let mut out = sk::Pixmap::new(background.width(), background.height()).expect("layer size");
+    let run = pixel_bender::Run {
+        images: vec![shader_image(background), shader_image(object)],
+        values: Vec::new(),
+        zero_outside: true,
+    };
+    let data = out.data_mut();
+    shader.run(&run, background.width(), background.height(), |i, v| {
+        data[i * 4..i * 4 + 4].copy_from_slice(&to_rgba8(v));
+    });
+    clamp_to_alpha(&mut out);
+    out
+}
+
+/// tiny-skia expects no colour above its alpha; shaders can break that.
+fn clamp_to_alpha(pixmap: &mut sk::Pixmap) {
+    for p in pixmap.data_mut().chunks_exact_mut(4) {
+        for i in 0..3 {
+            p[i] = p[i].min(p[3]);
+        }
+    }
+}
+
+fn apply_filter_to(source: filters::Source<'_>, filter: &Filter) -> sk::Pixmap {
+    if let Filter::ShaderFilter(f) = filter {
+        let mut out = run_shader(
+            as_shader(&f.shader),
+            &f.shader_args,
+            Some(source.pixmap),
+            (source.width, source.height),
+            true,
+        );
+        clamp_to_alpha(&mut out);
+        return out;
+    }
+    if let Filter::DisplacementMapFilter(f) = filter
+        && let Some(map) = &f.map_bitmap
+    {
+        let map = as_bitmap_data(map).pixmap.borrow();
+        return filters::apply(source, filter, Some(&map));
+    }
+    filters::apply(source, filter, None)
+}
+
+/// Copy `src` over `dst` (no blending) with its top left at `at`.
+fn copy_into(dst: &mut sk::Pixmap, src: &sk::Pixmap, at: (i32, i32)) {
+    let skip_x = at.0.min(0).unsigned_abs();
+    let skip_y = at.1.min(0).unsigned_abs();
+    let (dx, dy) = (at.0.max(0) as u32, at.1.max(0) as u32);
+    let w = src.width().saturating_sub(skip_x).min(dst.width().saturating_sub(dx)) as usize * 4;
+    let h = src.height().saturating_sub(skip_y).min(dst.height().saturating_sub(dy));
+    if w == 0 {
+        return;
+    }
+    let (src_stride, dst_stride) = (src.width() as usize * 4, dst.width() as usize * 4);
+    for y in 0..h {
+        let s = (y + skip_y) as usize * src_stride + skip_x as usize * 4;
+        let d = (y + dy) as usize * dst_stride + dx as usize * 4;
+        dst.data_mut()[d..d + w].copy_from_slice(&src.data()[s..s + w]);
+    }
+}
 
 fn to_sk(m: &Matrix) -> sk::Transform {
     sk::Transform::from_row(m.a, m.b, m.c, m.d, m.tx.to_pixels() as f32, m.ty.to_pixels() as f32)
