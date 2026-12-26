@@ -1,0 +1,7 @@
+set_global_assignment -name QIP_FILE rtl/pll.qip
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/snes_timing.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/snes_audio_clock.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/flash_ddr.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/replay_slot_ui.sv
+set_global_assignment -name SDC_FILE Flash.sdc
+set_global_assignment -name SYSTEMVERILOG_FILE Flash.sv

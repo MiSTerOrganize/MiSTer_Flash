@@ -42,7 +42,10 @@ long dots, alternate-frame short line, HDE/HSYNC/VSYNC positions, 224-line
 VDE), driving DOTCLK / HBlank / VBlank / HSYNC / VSYNC into the same
 ce_pix / frame_hres / video_mixer / video_freak block taken from SNES.sv.
 The reader is permanently in hires (frame_hres = 1) and supplies two pixels
-per dot from a 512x224 RGB888 (or RGB565) buffer.
+per dot from 512x224 buffers of 32-bit R G B x pixels. The memory map is at the
+top of `fpga/rtl/flash_ddr.sv`; `fpga/sim/run.sh` checks both. The only additions
+are the CRT position options, which move the sync pulses and never change a line
+or frame length.
 
 **No hires-off option (owner, 2026-11-16).** SNES.sv has an OSD switch
 (status[42]) that clears frame_hres. The port is hires on purpose and has no
@@ -88,7 +91,7 @@ owner asked for the SNES audio path.
   NEON. No GPU, no winit, no cpal.
 - Frontier standard pieces: `_handler.sh`, Master_Daemon dispatch, `.s0`
   content mount (SWF), keepalive thread, pause menu, recorder, logs under
-  /media/fat/logs/Ruffle/.
+  /media/fat/logs/Flash/.
 
 ## 4. CPU renderer scope (first pass)
 

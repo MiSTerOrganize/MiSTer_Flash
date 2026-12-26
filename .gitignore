@@ -1,1 +1,10 @@
 target/
+fpga/db/
+fpga/incremental_db/
+fpga/greybox_tmp/
+fpga/build_id.v
+fpga/jtag.cdf
+fpga/c5_pin_model_dump.txt
+fpga/output_files/*
+!fpga/output_files/*.summary
+!fpga/output_files/*.smsg
