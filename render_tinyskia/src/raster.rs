@@ -7,6 +7,8 @@
 //!
 //! Coverage and alpha scales run 0..=256, so 256 means "all of it".
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use tiny_skia as sk;
 
 /// Gradient positions use 20 fraction bits.
@@ -41,6 +43,41 @@ pub struct Raster {
     marks: Vec<u32>,
     line: Vec<u32>,
 }
+
+/// A run of equal coverage on one line.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    y: u16,
+    x0: u16,
+    x1: u16,
+    cov: u16,
+}
+
+/// Everything besides the path itself that decides where a shape's runs lie.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Placement {
+    pub ts: sk::Transform,
+    /// For strokes: the object's own transform and the width. Zero for fills.
+    pub object: sk::Transform,
+    pub width: f32,
+    pub winding: bool,
+}
+
+/// The runs of a shape that keeps being drawn in the same place, so that
+/// scenery need not be worked out again every frame.
+#[derive(Default, Debug)]
+pub struct RunCache(RefCell<Cached>);
+
+#[derive(Default, Debug)]
+struct Cached {
+    /// Where the shape was drawn last, the picture's size and smoothing.
+    last: Option<(Placement, (u32, u32), bool)>,
+    /// The runs there, kept from the second draw on.
+    runs: Option<Vec<Run>>,
+}
+
+/// Shapes with more runs than this are not kept (8 bytes each).
+const MAX_RUNS: usize = 32768;
 
 pub enum Source<'a> {
     Solid(u32),
@@ -413,6 +450,55 @@ impl Raster {
         }
     }
 
+    /// `scan` for a shape that may be where it was last time. `outline` makes
+    /// the path to fill and its transform.
+    fn scan_cached(
+        &mut self,
+        cache: &RunCache,
+        at: &Placement,
+        outline: impl FnOnce() -> Option<(sk::Path, sk::Transform)>,
+        path: Option<&sk::Path>,
+        size: (u32, u32),
+        smooth: bool,
+        mut emit: impl FnMut(usize, usize, usize, u32),
+    ) {
+        let mut cache = cache.0.borrow_mut();
+        let now = Some((*at, size, smooth));
+        let same = cache.last == now;
+        if same && let Some(runs) = &cache.runs {
+            for r in runs {
+                emit(r.y.into(), r.x0.into(), r.x1.into(), r.cov.into());
+            }
+            return;
+        }
+        cache.last = now;
+        cache.runs = None;
+        let made;
+        let (path, ts) = match path {
+            Some(path) => (path, at.ts),
+            None => match outline() {
+                Some(o) => {
+                    made = o;
+                    (&made.0, made.1)
+                }
+                None => return,
+            },
+        };
+        let rule = if at.winding { sk::FillRule::Winding } else { sk::FillRule::EvenOdd };
+        let mut runs = Vec::new();
+        self.scan(path, ts, size, rule, smooth, |y, x0, x1, cov| {
+            if same && runs.len() <= MAX_RUNS {
+                runs.push(Run { y: y as u16, x0: x0 as u16, x1: x1 as u16, cov: cov as u16 });
+            }
+            emit(y, x0, x1, cov);
+        });
+        if same && runs.len() <= MAX_RUNS && size.0.max(size.1) < 65536 {
+            runs.shrink_to_fit();
+            cache.runs = Some(runs);
+        }
+    }
+
+    /// Fill a path that is not kept.
     #[expect(clippy::too_many_arguments)]
     pub fn fill(
         &mut self,
@@ -424,16 +510,48 @@ impl Raster {
         smooth: bool,
         source: &Source<'_>,
     ) {
+        let size = (target.width(), target.height());
+        self.paint(target, mask, source, |raster, emit| raster.scan(path, ts, size, rule, smooth, emit));
+    }
+
+    /// Fill part of a shape. `path` is a fill's own path; strokes give None
+    /// and an `outline` to make theirs.
+    #[expect(clippy::too_many_arguments)]
+    pub fn fill_cached(
+        &mut self,
+        target: &mut sk::Pixmap,
+        mask: Option<&sk::Mask>,
+        cache: &RunCache,
+        at: &Placement,
+        path: Option<&sk::Path>,
+        outline: impl FnOnce() -> Option<(sk::Path, sk::Transform)>,
+        smooth: bool,
+        source: &Source<'_>,
+    ) {
+        let size = (target.width(), target.height());
+        self.paint(target, mask, source, |raster, emit| {
+            raster.scan_cached(cache, at, outline, path, size, smooth, emit);
+        });
+    }
+
+    /// Paint the runs that `scan` gives.
+    #[inline(always)]
+    fn paint(
+        &mut self,
+        target: &mut sk::Pixmap,
+        mask: Option<&sk::Mask>,
+        source: &Source<'_>,
+        scan: impl FnOnce(&mut Self, &mut dyn FnMut(usize, usize, usize, u32)),
+    ) {
         if matches!(source, Source::Solid(c) if c >> 24 == 0) {
             return;
         }
-        let size = (target.width(), target.height());
-        let width = size.0 as usize;
+        let width = target.width() as usize;
         let px = pixels(target);
         let mask = mask.map(sk::Mask::data);
         let mut line = std::mem::take(&mut self.line);
         line.resize(width, 0);
-        self.scan(path, ts, size, rule, smooth, |y, x0, x1, cov| {
+        scan(self, &mut |y, x0, x1, cov| {
             let at = y * width;
             let row = &mut px[at + x0..at + x1];
             let mask = mask.map(|m| &m[at + x0..at + x1]);
@@ -454,11 +572,18 @@ impl Raster {
     }
 
     /// Add the path to a mask (union).
-    pub fn cover(&mut self, mask: &mut sk::Mask, path: &sk::Path, ts: sk::Transform, smooth: bool) {
+    pub fn cover(
+        &mut self,
+        mask: &mut sk::Mask,
+        cache: Option<&RunCache>,
+        path: &sk::Path,
+        ts: sk::Transform,
+        smooth: bool,
+    ) {
         let size = (mask.width(), mask.height());
         let width = size.0 as usize;
         let data = mask.data_mut();
-        self.scan(path, ts, size, sk::FillRule::Winding, smooth, |y, x0, x1, cov| {
+        let emit = |y: usize, x0: usize, x1: usize, cov: u32| {
             let row = &mut data[y * width + x0..y * width + x1];
             if cov == 256 {
                 row.fill(255);
@@ -467,7 +592,14 @@ impl Raster {
                     *m = 255 - ((255 - u32::from(*m)) * (256 - cov) >> 8) as u8;
                 }
             }
-        });
+        };
+        match cache {
+            Some(cache) => {
+                let at = Placement { ts, object: sk::Transform::identity(), width: 0.0, winding: true };
+                self.scan_cached(cache, &at, || None, Some(path), size, smooth, emit);
+            }
+            None => self.scan(path, ts, size, sk::FillRule::Winding, smooth, emit),
+        }
     }
 }
 
@@ -482,10 +614,26 @@ pub enum Spread {
     Repeat,
 }
 
-pub struct Gradient {
-    lut: Box<[u32; 256]>,
+/// A gradient's packed colours; entry i covers positions i/256 to (i + 1)/256.
+#[derive(Debug)]
+pub struct Colors {
+    lut: [u32; 256],
     /// Neighbouring entries differ enough that in-between colours are needed.
     coarse: bool,
+}
+
+impl Colors {
+    pub fn new(lut: [u32; 256]) -> Self {
+        let coarse = lut.windows(2).any(|w| {
+            let (a, b) = (w[0].to_le_bytes(), w[1].to_le_bytes());
+            a.into_iter().zip(b).any(|(a, b)| a.abs_diff(b) > 2)
+        });
+        Self { lut, coarse }
+    }
+}
+
+pub struct Gradient {
+    colors: Rc<Colors>,
     /// Output pixels -> the gradient's own space, where it spans -1..1.
     inverse: sk::Transform,
     /// Focal point for radial gradients.
@@ -507,16 +655,10 @@ fn wrap(t: i32, spread: Spread) -> usize {
 }
 
 impl Gradient {
-    /// `lut` holds the packed colours; entry i covers positions i/256 to
-    /// (i + 1)/256. None when `ts` squashes the gradient flat.
-    pub fn new(ts: sk::Transform, focal: Option<f32>, spread: Spread, lut: Box<[u32; 256]>) -> Option<Self> {
-        let coarse = lut.windows(2).any(|w| {
-            let (a, b) = (w[0].to_le_bytes(), w[1].to_le_bytes());
-            a.into_iter().zip(b).any(|(a, b)| a.abs_diff(b) > 2)
-        });
+    /// None when `ts` squashes the gradient flat.
+    pub fn new(ts: sk::Transform, focal: Option<f32>, spread: Spread, colors: Rc<Colors>) -> Option<Self> {
         Some(Self {
-            lut,
-            coarse,
+            colors,
             inverse: ts.invert()?,
             focal: focal.map(|f| f.clamp(-0.998, 0.998)),
             spread,
@@ -526,13 +668,13 @@ impl Gradient {
     /// The colour at `t`, 0..=T_ONE.
     #[inline(always)]
     fn color(&self, t: usize) -> u32 {
-        if self.coarse {
+        if self.colors.coarse {
             // Entries sit at the middle of what they cover.
             let p = (t >> 4).clamp(128, 255 * 256 + 128) - 128;
             let i = p >> 8;
-            mix(self.lut[i], self.lut[(i + 1).min(255)], p as u32 & 255)
+            mix(self.colors.lut[i], self.colors.lut[(i + 1).min(255)], p as u32 & 255)
         } else {
-            self.lut[(t >> 12).min(255)]
+            self.colors.lut[(t >> 12).min(255)]
         }
     }
 
@@ -877,8 +1019,27 @@ mod tests {
     }
 
     #[test]
+    fn kept_shapes_draw_the_same() {
+        let path = sk::PathBuilder::from_circle(10.0, 10.0, 7.3).unwrap();
+        let cache = RunCache::default();
+        let mut raster = Raster::default();
+        // Settle, get replayed, move, settle again, shrink the picture.
+        for (x, size) in [(0.0, 32), (0.0, 32), (0.0, 32), (3.4, 32), (3.4, 32), (3.4, 32), (3.4, 12), (3.4, 12), (3.4, 12)] {
+            let ts = sk::Transform::from_translate(x, 0.0);
+            let source = Source::Solid(0xFF20_4060);
+            let mut plain = sk::Pixmap::new(size, size).unwrap();
+            raster.fill(&mut plain, None, &path, ts, sk::FillRule::Winding, true, &source);
+            let mut kept = sk::Pixmap::new(size, size).unwrap();
+            let at = Placement { ts, object: sk::Transform::identity(), width: 0.0, winding: true };
+            raster.fill_cached(&mut kept, None, &cache, &at, Some(&path), || None, true, &source);
+            assert!(plain.data() == kept.data() && plain.data().iter().any(|b| *b != 0), "x {x}, size {size}");
+        }
+        assert!(cache.0.borrow().runs.is_some());
+    }
+
+    #[test]
     fn gradients_reach_both_ends() {
-        let lut = || Box::new(std::array::from_fn(|i| 0xFF00_0000 | i as u32));
+        let lut = || Rc::new(Colors::new(std::array::from_fn(|i| 0xFF00_0000 | i as u32)));
         // -1..1 mapped onto x 0..40.
         let ts = sk::Transform::from_row(20.0, 0.0, 0.0, 20.0, 20.0, 0.0);
         let whole = rect(0.0, 0.0, 40.0, 8.0);

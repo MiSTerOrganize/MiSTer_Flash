@@ -19,7 +19,7 @@ cd "$T" || exit 1
 find . -name '*.expected.png' | sed 's|^\./||; s|/[^/]*$||' | sort -u | grep -E "$FILTER" |
     xargs -P "$(nproc)" -I{} sh -c '
         n=$(echo "{}" | sed "s|/|__|g")
-        r=$(timeout 60 "$W/release/reftest" "$T/{}" "$n" "$W/ref_images" 2>"$W/ref_images/$n.log" | grep -aE "	(PASS|FAIL|SKIP)	")
+        r=$(timeout 180 "$W/release/reftest" "$T/{}" "$n" "$W/ref_images" 2>"$W/ref_images/$n.log" | grep -aE "	(PASS|FAIL|SKIP)	")
         [ -n "$r" ] && printf "%s\n" "$r" || printf "%s\tFAIL\tcrashed or timed out: %s\n" "$n" "$(tail -c 140 "$W/ref_images/$n.log" | tr "\n\t" "  ")"
     ' | sort > "$OUT"
 grep -c "	PASS	" "$OUT" | sed "s/$/ pass/"

@@ -29,6 +29,7 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::num::NonZeroU32;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use ruffle_render::perspective_projection::PerspectiveProjection;
@@ -83,11 +84,36 @@ fn as_bitmap_data(handle: &BitmapHandle) -> &BitmapData {
     <dyn Any>::downcast_ref(&*handle.0).expect("bitmap handle must be a tiny-skia BitmapData")
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+struct GradientPaint {
+    gradient: swf::Gradient,
+    /// The colours for the colour transform it was last drawn with.
+    colors: RefCell<Option<(ColorTransform, Rc<raster::Colors>)>>,
+}
+
+impl GradientPaint {
+    fn new(gradient: &swf::Gradient) -> Self {
+        Self { gradient: gradient.clone(), colors: RefCell::new(None) }
+    }
+
+    fn colors(&self, ct: &ColorTransform) -> Option<Rc<raster::Colors>> {
+        let mut kept = self.colors.borrow_mut();
+        if let Some((for_ct, colors)) = &*kept
+            && for_ct == ct
+        {
+            return Some(colors.clone());
+        }
+        let colors = Rc::new(raster::Colors::new(gradient_table(&self.gradient, ct)?));
+        *kept = Some((*ct, colors.clone()));
+        Some(colors)
+    }
+}
+
+#[derive(Debug)]
 enum Paint {
     Color(Color),
-    Linear(swf::Gradient),
-    Radial(swf::Gradient, f32),
+    Linear(GradientPaint),
+    Radial(GradientPaint, f32),
     Bitmap {
         handle: BitmapHandle,
         matrix: swf::Matrix,
@@ -102,6 +128,7 @@ enum ShapeCommand {
         path: sk::Path,
         rule: sk::FillRule,
         paint: Paint,
+        runs: raster::RunCache,
     },
     Stroke {
         path: sk::Path,
@@ -111,6 +138,7 @@ enum ShapeCommand {
         miter_limit: f32,
         scale_mode: LineScaleMode,
         paint: Paint,
+        runs: raster::RunCache,
     },
 }
 
@@ -304,6 +332,19 @@ impl TinySkiaRenderBackend {
         raster.fill(target, masks.last(), path, ts, rule, *anti_alias, source);
     }
 
+    /// Fill one part of a shape, reusing its runs if it has not moved.
+    fn fill_part(
+        &mut self,
+        runs: &raster::RunCache,
+        at: &raster::Placement,
+        path: Option<&sk::Path>,
+        outline: impl FnOnce() -> Option<(sk::Path, sk::Transform)>,
+        source: &Source<'_>,
+    ) {
+        let target = self.layers.last_mut().expect("no target layer");
+        self.raster.fill_cached(target, self.masks.last(), runs, at, path, outline, self.anti_alias, source);
+    }
+
     fn stroke(&mut self, path: &sk::Path, source: &Source<'_>, stroke: &sk::Stroke, ts: sk::Transform) {
         let detail = sk::PathStroker::compute_resolution_scale(&ts);
         if let Some(outline) = path.stroke(stroke, detail) {
@@ -311,11 +352,11 @@ impl TinySkiaRenderBackend {
         }
     }
 
-    fn add_to_mask(&mut self, path: &sk::Path, ts: sk::Transform) {
+    fn add_to_mask(&mut self, path: &sk::Path, runs: Option<&raster::RunCache>, ts: sk::Transform) {
         if let MaskState::DrawMask(mask) = &mut self.mask_state {
             // Flash unions mask shapes; non-zero winding gives that for
             // overlapping layers (same choice as Ruffle's canvas backend).
-            self.raster.cover(mask, path, ts, self.anti_alias);
+            self.raster.cover(mask, runs, path, ts, self.anti_alias);
         }
     }
 
@@ -327,7 +368,7 @@ impl TinySkiaRenderBackend {
             MaskState::ClearMask => {}
             MaskState::DrawMask(_) => {
                 let ts = self.device(&matrix);
-                self.add_to_mask(&path, ts);
+                self.add_to_mask(&path, None, ts);
             }
             MaskState::DrawContent => {
                 // Transform the path, not the stroke, so the line stays 1px wide.
@@ -404,8 +445,14 @@ impl TinySkiaRenderBackend {
         let ct = &transform.color_transform;
         for command in &shape.0 {
             match command {
-                ShapeCommand::Fill { path, rule, paint } => {
-                    with_source(paint, ct, device, |source| self.fill(path, source, *rule, device));
+                ShapeCommand::Fill { path, rule, paint, runs } => {
+                    let at = raster::Placement {
+                        ts: device,
+                        object: sk::Transform::identity(),
+                        width: 0.0,
+                        winding: *rule == sk::FillRule::Winding,
+                    };
+                    with_source(paint, ct, device, |source| self.fill_part(runs, &at, Some(path), || None, source));
                 }
                 ShapeCommand::Stroke {
                     path,
@@ -415,21 +462,26 @@ impl TinySkiaRenderBackend {
                     miter_limit,
                     scale_mode,
                     paint,
+                    runs,
                 } => {
-                    // Like canvas: transform the geometry, then stroke with an
-                    // untransformed width so joins and caps are not distorted.
-                    let Some(logical_path) = path.clone().transform(object) else {
-                        continue;
-                    };
+                    let width = line_scales.transform_width(*width, *scale_mode);
                     let stroke = sk::Stroke {
-                        width: line_scales.transform_width(*width, *scale_mode),
+                        width,
                         line_cap: *cap,
                         line_join: *join,
                         miter_limit: *miter_limit,
                         dash: None,
                     };
                     let base = self.base;
-                    with_source(paint, ct, device, |source| self.stroke(&logical_path, source, &stroke, base));
+                    let at = raster::Placement { ts: base, object, width, winding: true };
+                    // Like canvas: transform the geometry, then stroke with an
+                    // untransformed width so joins and caps are not distorted.
+                    let outline = || {
+                        let logical_path = path.clone().transform(object)?;
+                        let detail = sk::PathStroker::compute_resolution_scale(&base);
+                        Some((logical_path.stroke(&stroke, detail)?, base))
+                    };
+                    with_source(paint, ct, device, |source| self.fill_part(runs, &at, None, outline, source));
                 }
             }
         }
@@ -645,7 +697,7 @@ impl CommandHandler for TinySkiaRenderBackend {
         };
         if matches!(self.mask_state, MaskState::DrawMask(_)) {
             let path = sk::PathBuilder::from_rect(rect);
-            self.add_to_mask(&path, device);
+            self.add_to_mask(&path, None, device);
             return;
         }
         let data = as_bitmap_data(&bitmap);
@@ -678,8 +730,8 @@ impl CommandHandler for TinySkiaRenderBackend {
                 // Strokes do not contribute to masks in Flash.
                 let device = self.device(&transform.matrix);
                 for command in &shape.0 {
-                    if let ShapeCommand::Fill { path, .. } = command {
-                        self.add_to_mask(path, device);
+                    if let ShapeCommand::Fill { path, runs, .. } = command {
+                        self.add_to_mask(path, Some(runs), device);
                     }
                 }
             }
@@ -711,7 +763,7 @@ impl CommandHandler for TinySkiaRenderBackend {
             MaskState::ClearMask => {}
             MaskState::DrawMask(_) => {
                 let path = sk::PathBuilder::from_rect(rect);
-                self.add_to_mask(&path, device);
+                self.add_to_mask(&path, None, device);
             }
             MaskState::DrawContent => {
                 let path = sk::PathBuilder::from_rect(rect);
@@ -817,6 +869,7 @@ fn convert_shape(
                     path: sk_path,
                     rule,
                     paint,
+                    runs: Default::default(),
                 });
             }
             DrawPath::Stroke {
@@ -854,6 +907,7 @@ fn convert_shape(
                     miter_limit,
                     scale_mode,
                     paint,
+                    runs: Default::default(),
                 });
             }
         }
@@ -869,10 +923,10 @@ fn convert_fill_style(
     use swf::FillStyle;
     Some(match style {
         FillStyle::Color(color) => Paint::Color(*color),
-        FillStyle::LinearGradient(g) => Paint::Linear(g.clone()),
-        FillStyle::RadialGradient(g) => Paint::Radial(g.clone(), 0.0),
+        FillStyle::LinearGradient(g) => Paint::Linear(GradientPaint::new(g)),
+        FillStyle::RadialGradient(g) => Paint::Radial(GradientPaint::new(g), 0.0),
         FillStyle::FocalGradient { gradient, focal_point } => {
-            Paint::Radial(gradient.clone(), focal_point.to_f32().clamp(-0.98, 0.98))
+            Paint::Radial(GradientPaint::new(gradient), focal_point.to_f32().clamp(-0.98, 0.98))
         }
         FillStyle::Bitmap {
             id,
@@ -952,10 +1006,10 @@ fn unit_line(closed: bool) -> sk::Path {
 /// pixels. A flat gradient or bitmap matrix is handled as Flash does: the
 /// gradient's last colour, and nothing for a bitmap.
 fn with_source(paint: &Paint, ct: &ColorTransform, device: sk::Transform, f: impl FnOnce(&Source<'_>)) {
-    let gradient = |g: &swf::Gradient, focal, f: &mut dyn FnMut(&Source<'_>)| {
+    let gradient = |g: &GradientPaint, focal, f: &mut dyn FnMut(&Source<'_>)| {
         if let Some(gradient) = gradient_source(g, focal, ct, device) {
             f(&Source::Gradient(&gradient));
-        } else if let Some(last) = g.records.last() {
+        } else if let Some(last) = g.gradient.records.last() {
             f(&Source::Solid(packed(ct * last.color)));
         }
     };
@@ -1007,11 +1061,12 @@ fn bitmap_source<'a>(
 }
 
 fn gradient_source(
-    g: &swf::Gradient,
+    paint: &GradientPaint,
     focal: Option<f32>,
     ct: &ColorTransform,
     device: sk::Transform,
 ) -> Option<raster::Gradient> {
+    let g = &paint.gradient;
     let spread = match g.spread {
         swf::GradientSpread::Pad => Spread::Pad,
         swf::GradientSpread::Reflect => Spread::Reflect,
@@ -1020,17 +1075,17 @@ fn gradient_source(
     let ts = device
         .pre_concat(swf_to_sk(&g.matrix))
         .pre_scale(GRADIENT_EXTENT, GRADIENT_EXTENT);
-    raster::Gradient::new(ts, focal, spread, gradient_table(g, ct)?)
+    raster::Gradient::new(ts, focal, spread, paint.colors(ct)?)
 }
 
 /// The gradient's 256 colours, with the rounding of Ruffle's GPU renderer.
-fn gradient_table(g: &swf::Gradient, ct: &ColorTransform) -> Option<Box<[u32; 256]>> {
+fn gradient_table(g: &swf::Gradient, ct: &ColorTransform) -> Option<[u32; 256]> {
     let linear = g.interpolation == swf::GradientInterpolation::LinearRgb;
     let records = &g.records;
     let last_index = records.len().checked_sub(1)?;
     let plain = *ct == ColorTransform::IDENTITY;
     let light = |c: u8| if linear { to_linear(c) } else { f32::from(c) };
-    let mut table = Box::new([0; 256]);
+    let mut table = [0; 256];
     let mut at = 0;
     for (t, out) in table.iter_mut().enumerate() {
         if at < last_index && t > usize::from(records[at + 1].ratio) {

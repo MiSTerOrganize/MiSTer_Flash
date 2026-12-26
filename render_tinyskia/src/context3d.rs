@@ -618,11 +618,6 @@ impl Context3D for CpuContext3D {
         // The picture replaces what is behind it, whatever its alpha says.
         let handle = &self.back.handle;
         for p in super::as_bitmap_data(handle).pixmap.borrow_mut().data_mut().chunks_exact_mut(4) {
-            if !matches!(p[3], 0 | 255) {
-                for c in 0..3 {
-                    p[c] = p[c].min(p[3]);
-                }
-            }
             p[3] = 255;
         }
         std::mem::swap(&mut self.back, &mut self.front);
