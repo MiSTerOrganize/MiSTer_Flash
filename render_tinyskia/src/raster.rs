@@ -12,21 +12,29 @@ use tiny_skia as sk;
 /// Gradient positions use 20 fraction bits.
 const T_ONE: i32 = 1 << 20;
 
+/// Edges further out than this are pulled in to it, so that positions fit 16.16.
+const FAR: f32 = 16000.0;
+
+const NONE: u32 = u32::MAX;
+
 #[derive(Clone, Copy)]
 struct Edge {
-    /// First and one-past-last sub-scanline.
-    s0: i32,
-    s1: i32,
     /// Position at the current sub-scanline and step to the next, 16.16.
-    x: i64,
-    dx: i64,
+    x: i32,
+    dx: i32,
+    /// One past the last sub-scanline.
+    end: i32,
     winding: i32,
+    /// The next edge starting on the same sub-scanline.
+    next: u32,
 }
 
 /// Reusable scratch memory.
 #[derive(Default)]
 pub struct Raster {
     edges: Vec<Edge>,
+    /// First edge starting on each sub-scanline; all NONE between fills.
+    starts: Vec<u32>,
     active: Vec<Edge>,
     /// Change of coverage at each x, and a bit for each x that has one.
     cover: Vec<i32>,
@@ -147,6 +155,10 @@ pub fn draw_layer(target: &mut sk::Pixmap, layer: &sk::Pixmap) {
 
 struct Builder<'a> {
     edges: &'a mut Vec<Edge>,
+    starts: &'a mut [u32],
+    /// The sub-scanlines used so far.
+    top: i32,
+    bottom: i32,
     ts: sk::Transform,
     sub: f32,
     last: i32,
@@ -162,22 +174,50 @@ impl Builder<'_> {
 
     fn line_to(&mut self, to: (f32, f32)) {
         let from = std::mem::replace(&mut self.at, to);
+        if from.0.abs() < FAR && to.0.abs() < FAR {
+            self.edge(from, to);
+        } else if from.0.is_finite() && from.1.is_finite() && to.0.is_finite() && to.1.is_finite() {
+            // Cut where it crosses the limits; the parts outside go straight
+            // along them, which looks the same from inside the picture.
+            let cross = |x: f32| ((x - from.0) / (to.0 - from.0)).clamp(0.0, 1.0);
+            let (a, b) = (cross(-FAR), cross(FAR));
+            let point = |t: f32| {
+                let x = from.0 + (to.0 - from.0) * t;
+                (x.clamp(-FAR, FAR), from.1 + (to.1 - from.1) * t)
+            };
+            let clamp = |p: (f32, f32)| (p.0.clamp(-FAR, FAR), p.1);
+            // NaN when the line is vertical: then there is nothing to cut.
+            let (a, b) = if a <= b { (point(a), point(b)) } else if a > b { (point(b), point(a)) } else { (clamp(from), clamp(from)) };
+            self.edge(clamp(from), a);
+            self.edge(a, b);
+            self.edge(b, clamp(to));
+        }
+    }
+
+    #[inline(always)]
+    fn edge(&mut self, from: (f32, f32), to: (f32, f32)) {
         let (winding, (x0, y0), (x1, y1)) = if from.1 <= to.1 { (1, from, to) } else { (-1, to, from) };
-        // Sub-scanline centres the edge crosses. `as` keeps huge values and NaN safe.
-        let s0 = ((y0 * self.sub - 0.5).ceil() as i32).max(0);
-        let s1 = ((y1 * self.sub - 0.5).ceil() as i32).min(self.last);
-        if s0 >= s1 {
+        // The first sub-scanline whose centre is at or below y: ceil(y - 0.5),
+        // in 1/256ths. `as` keeps huge values safe.
+        let line = |y: f32| ((y * self.sub * 256.0) as i32).saturating_add(127) >> 8;
+        let start = line(y0).max(0);
+        let end = line(y1).min(self.last);
+        if start >= end {
             return;
         }
         let slope = (x1 - x0) / (y1 - y0);
-        let x = x0 + ((s0 as f32 + 0.5) / self.sub - y0) * slope;
+        // Rounding of y above can put the centre just outside the line.
+        let x = (x0 + ((start as f32 + 0.5) / self.sub - y0) * slope).clamp(x0.min(x1), x0.max(x1));
+        let next = std::mem::replace(&mut self.starts[start as usize], self.edges.len() as u32);
         self.edges.push(Edge {
-            s0,
-            s1,
-            x: (x * 65536.0) as i64,
-            dx: (slope / self.sub * 65536.0) as i64,
+            x: (x * 65536.0) as i32,
+            dx: (slope / self.sub * 65536.0) as i32,
+            end,
             winding,
+            next,
         });
+        self.top = self.top.min(start);
+        self.bottom = self.bottom.max(end);
     }
 
     fn quad_to(&mut self, c: (f32, f32), p: (f32, f32)) {
@@ -215,20 +255,38 @@ fn pieces(bend: f32) -> u32 {
     ((bend * 32.0).sqrt().ceil() as u32).clamp(1, 64)
 }
 
+/// Put `e` in x order among the first `len` edges, moving later ones up one.
+#[inline(always)]
+fn insert(edges: &mut [Edge], len: usize, e: Edge) {
+    let mut at = len;
+    while at > 0 && edges[at - 1].x > e.x {
+        edges[at] = edges[at - 1];
+        at -= 1;
+    }
+    edges[at] = e;
+}
+
 impl Raster {
-    /// Collect the path's edges. False when nothing can show.
-    fn build(&mut self, path: &sk::Path, ts: sk::Transform, size: (u32, u32), sub: i32) -> bool {
+    /// Collect the path's edges and return the sub-scanlines they cover.
+    fn build(&mut self, path: &sk::Path, ts: sk::Transform, size: (u32, u32), sub: i32) -> std::ops::Range<i32> {
         self.edges.clear();
         if let Some(b) = path.bounds().transform(ts)
             && (b.right() <= 0.0 || b.bottom() <= 0.0 || b.left() >= size.0 as f32 || b.top() >= size.1 as f32)
         {
-            return false;
+            return 0..0;
+        }
+        let last = size.1 as i32 * sub;
+        if self.starts.len() < last as usize {
+            self.starts.resize(last as usize, NONE);
         }
         let mut b = Builder {
             edges: &mut self.edges,
+            starts: &mut self.starts,
+            top: last,
+            bottom: 0,
             ts,
             sub: sub as f32,
-            last: size.1 as i32 * sub,
+            last,
             start: (0.0, 0.0),
             at: (0.0, 0.0),
         };
@@ -246,8 +304,7 @@ impl Raster {
             }
         }
         b.line_to(b.start);
-        self.edges.sort_unstable_by_key(|e| e.s0);
-        !self.edges.is_empty()
+        b.top..b.bottom
     }
 
     /// Call `emit(y, x0, x1, coverage)` for each run of equal, non-zero coverage.
@@ -261,12 +318,14 @@ impl Raster {
         mut emit: impl FnMut(usize, usize, usize, u32),
     ) {
         let (sub, shift) = if smooth { (4, 2) } else { (1, 0) };
-        if !self.build(path, ts, size, sub) {
+        let lines = self.build(path, ts, size, sub);
+        if lines.is_empty() {
             return;
         }
         let width = size.0 as usize;
         let Self {
             edges,
+            starts,
             active,
             cover,
             marks,
@@ -276,38 +335,37 @@ impl Raster {
         marks.resize(width / 32 + 1, 0);
         active.clear();
         let inside_mask = if rule == sk::FillRule::EvenOdd { 1 } else { !0 };
-        let limit = (width as i64) << 8;
+        let limit = (width as i32) << 8;
         let step = if smooth { 64 } else { 256 };
 
-        let mut next = 0;
-        let mut y = edges[0].s0 / sub;
-        while y < size.1 as i32 {
-            if active.is_empty() {
-                let Some(e) = edges.get(next) else { break };
-                y = y.max(e.s0 / sub);
-            }
+        for y in lines.start / sub..(lines.end + sub - 1) / sub {
             for s in y * sub..(y + 1) * sub {
-                active.retain(|e| e.s1 > s);
-                while let Some(e) = edges.get(next)
-                    && e.s0 <= s
-                {
-                    active.push(*e);
-                    next += 1;
-                }
-                // Nearly sorted from the line above, so insertion is quick.
-                for i in 1..active.len() {
+                // Drop the edges that ended and put the rest in order. They are
+                // nearly in order from the line above, so insertion is quick.
+                let mut kept = 0;
+                for i in 0..active.len() {
                     let e = active[i];
-                    let mut j = i;
-                    while j > 0 && active[j - 1].x > e.x {
-                        active[j] = active[j - 1];
-                        j -= 1;
+                    if e.end > s {
+                        insert(active, kept, e);
+                        kept += 1;
                     }
-                    active[j] = e;
+                }
+                active.truncate(kept);
+                let mut at = std::mem::replace(&mut starts[s as usize], NONE);
+                while at != NONE {
+                    let e = edges[at as usize];
+                    at = e.next;
+                    active.push(e);
+                    let last = active.len() - 1;
+                    insert(active, last, e);
+                }
+                if active.is_empty() {
+                    continue;
                 }
                 let mut winding = 0;
                 let mut from = 0;
                 for e in active.iter_mut() {
-                    let mut x = (e.x >> 8).clamp(0, limit) as i32;
+                    let mut x = (e.x >> 8).clamp(0, limit);
                     // Flash samples a 4x4 grid (1x1 unsmoothed): snap to it.
                     x = (x + (step >> 1) - 1) & !(step - 1);
                     e.x = e.x.wrapping_add(e.dx);
@@ -352,7 +410,6 @@ impl Raster {
             }
             cover[width] = 0;
             cover[width + 1] = 0;
-            y += 1;
         }
     }
 
@@ -427,6 +484,8 @@ pub enum Spread {
 
 pub struct Gradient {
     lut: Box<[u32; 256]>,
+    /// Neighbouring entries differ enough that in-between colours are needed.
+    coarse: bool,
     /// Output pixels -> the gradient's own space, where it spans -1..1.
     inverse: sk::Transform,
     /// Focal point for radial gradients.
@@ -444,19 +503,37 @@ fn wrap(t: i32, spread: Spread) -> usize {
             if t > T_ONE { 2 * T_ONE - t } else { t }
         }
     };
-    (t * 255 + T_ONE / 2 >> 20) as usize
+    t as usize
 }
 
 impl Gradient {
-    /// `color(i)` gives the packed colour at position i/255. None when `ts`
-    /// squashes the gradient flat.
-    pub fn new(ts: sk::Transform, focal: Option<f32>, spread: Spread, color: impl Fn(u32) -> u32) -> Option<Self> {
+    /// `lut` holds the packed colours; entry i covers positions i/256 to
+    /// (i + 1)/256. None when `ts` squashes the gradient flat.
+    pub fn new(ts: sk::Transform, focal: Option<f32>, spread: Spread, lut: Box<[u32; 256]>) -> Option<Self> {
+        let coarse = lut.windows(2).any(|w| {
+            let (a, b) = (w[0].to_le_bytes(), w[1].to_le_bytes());
+            a.into_iter().zip(b).any(|(a, b)| a.abs_diff(b) > 2)
+        });
         Some(Self {
-            lut: Box::new(std::array::from_fn(|i| color(i as u32))),
+            lut,
+            coarse,
             inverse: ts.invert()?,
             focal: focal.map(|f| f.clamp(-0.998, 0.998)),
             spread,
         })
+    }
+
+    /// The colour at `t`, 0..=T_ONE.
+    #[inline(always)]
+    fn color(&self, t: usize) -> u32 {
+        if self.coarse {
+            // Entries sit at the middle of what they cover.
+            let p = (t >> 4).clamp(128, 255 * 256 + 128) - 128;
+            let i = p >> 8;
+            mix(self.lut[i], self.lut[(i + 1).min(255)], p as u32 & 255)
+        } else {
+            self.lut[(t >> 12).min(255)]
+        }
     }
 
     fn line(&self, x: usize, y: usize, out: &mut [u32]) {
@@ -500,7 +577,7 @@ impl Gradient {
     #[inline(always)]
     fn run(&self, out: &mut [u32], t: &mut i32, dt: i32, spread: Spread) {
         for o in out {
-            *o = self.lut[wrap(*t, spread) & 255];
+            *o = self.color(wrap(*t, spread));
             *t = t.wrapping_add(dt);
         }
     }
@@ -512,7 +589,7 @@ impl Gradient {
             _ if t.abs() < 1000.0 => t,
             _ => t % 2.0,
         };
-        self.lut[wrap((t * T_ONE as f32) as i32, self.spread) & 255]
+        self.color(wrap((t * T_ONE as f32) as i32, self.spread))
     }
 }
 
@@ -723,6 +800,27 @@ mod tests {
     }
 
     #[test]
+    fn far_slanted_edges_keep_their_place_inside() {
+        // A half-plane whose edge runs through the picture from very far away.
+        for far in [1000.0, 1e5, 1e6] {
+            let mut pb = sk::PathBuilder::new();
+            pb.move_to(20.0 - far, 4.0 - far);
+            pb.line_to(20.0 + far, 4.0 + far);
+            pb.line_to(20.0 - far, 4.0 + far);
+            pb.close();
+            let out = draw(&pb.finish().unwrap(), sk::FillRule::Winding, true, &Source::Solid(RED));
+            for y in 0..8 {
+                for x in 0..40 {
+                    let right = x as i32 - 16 - y as i32;
+                    if right.abs() > 1 {
+                        assert_eq!(out[y * 40 + x], if right < 0 { RED } else { 0 }, "{far}: {x},{y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn overlap_follows_the_fill_rule() {
         let mut pb = sk::PathBuilder::new();
         pb.push_rect(sk::Rect::from_xywh(0.0, 0.0, 10.0, 8.0).unwrap());
@@ -780,19 +878,19 @@ mod tests {
 
     #[test]
     fn gradients_reach_both_ends() {
-        let color = |i: u32| 0xFF00_0000 | i;
+        let lut = || Box::new(std::array::from_fn(|i| 0xFF00_0000 | i as u32));
         // -1..1 mapped onto x 0..40.
         let ts = sk::Transform::from_row(20.0, 0.0, 0.0, 20.0, 20.0, 0.0);
         let whole = rect(0.0, 0.0, 40.0, 8.0);
         for spread in [Spread::Pad, Spread::Reflect, Spread::Repeat] {
-            let g = Gradient::new(ts, None, spread, color).unwrap();
+            let g = Gradient::new(ts, None, spread, lut()).unwrap();
             let out = draw(&whole, sk::FillRule::Winding, true, &Source::Gradient(&g));
             for x in 0..40 {
                 let want = (x as f32 + 0.5) / 40.0 * 255.0;
                 assert!(((out[x] & 255) as f32 - want).abs() <= 1.0, "{x}: {:x} {want}", out[x]);
             }
         }
-        let g = Gradient::new(ts, Some(0.0), Spread::Pad, color).unwrap();
+        let g = Gradient::new(ts, Some(0.0), Spread::Pad, lut()).unwrap();
         let out = draw(&whole, sk::FillRule::Winding, true, &Source::Gradient(&g));
         assert!(out[20] & 255 < 10 && out[0] & 255 > 245);
     }

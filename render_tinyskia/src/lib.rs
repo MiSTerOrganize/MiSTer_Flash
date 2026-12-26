@@ -28,6 +28,7 @@ use std::cell::RefCell;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
+use ruffle_render::perspective_projection::PerspectiveProjection;
 use ruffle_render::backend::{
     BitmapCacheEntry, Context3D, Context3DProfile, PixelBenderOutput, PixelBenderTarget,
     RenderBackend, ShapeHandle, ShapeHandleImpl, ViewportDimensions,
@@ -262,6 +263,31 @@ impl TinySkiaRenderBackend {
         self.base.pre_concat(to_sk(matrix))
     }
 
+    /// `base` for an object `tz` pixels into the screen: Flash's perspective
+    /// shrinks it towards the middle of the stage. None when it is behind the
+    /// viewer.
+    fn base_at_depth(&self, tz: f64) -> Option<sk::Transform> {
+        if tz == 0.0 {
+            return Some(self.base);
+        }
+        let target = self.layers.last()?;
+        let (cx, cy) = (target.width() as f32 / 2.0, target.height() as f32 / 2.0);
+        // The viewer stands back by the focal length, given for a stage 2 wide.
+        let focal = PerspectiveProjection::default().focal_length(2.0);
+        let depth = tz as f32 * self.base.sx.hypot(self.base.ky) / cx;
+        let k = focal / (focal + depth);
+        (k.is_finite() && k > 0.0)
+            .then(|| self.base.post_concat(sk::Transform::from_row(k, 0.0, 0.0, k, cx * (1.0 - k), cy * (1.0 - k))))
+    }
+
+    /// Run `draw` with the object moved to its depth.
+    fn at_depth(&mut self, tz: f64, draw: impl FnOnce(&mut Self)) {
+        let Some(base) = self.base_at_depth(tz) else { return };
+        let flat = std::mem::replace(&mut self.base, base);
+        draw(self);
+        self.base = flat;
+    }
+
     /// Fill `path` on the current target; `ts` takes it to output pixels.
     fn fill(&mut self, path: &sk::Path, source: &Source<'_>, rule: sk::FillRule, ts: sk::Transform) {
         let Self {
@@ -346,7 +372,10 @@ impl TinySkiaRenderBackend {
             BlendMode::Add => sk::BlendMode::Plus,
             BlendMode::Overlay => sk::BlendMode::Overlay,
             BlendMode::HardLight => sk::BlendMode::HardLight,
-            BlendMode::Alpha => sk::BlendMode::DestinationIn,
+            BlendMode::Alpha => {
+                blend_alpha(target, layer);
+                return;
+            }
             BlendMode::Erase => sk::BlendMode::DestinationOut,
             BlendMode::Subtract => {
                 blend_subtract(target, layer);
@@ -600,6 +629,11 @@ impl CommandHandler for TinySkiaRenderBackend {
         if matches!(self.mask_state, MaskState::ClearMask) {
             return;
         }
+        if transform.tz != 0.0 {
+            let (tz, flat) = (transform.tz, RuffleTransform { tz: 0.0, ..transform });
+            self.at_depth(tz, |this| this.render_bitmap(bitmap, flat, smoothing, pixel_snapping, region));
+            return;
+        }
         let mut matrix = transform.matrix;
         pixel_snapping.apply(&mut matrix);
         let device = self.device(&matrix);
@@ -625,6 +659,11 @@ impl CommandHandler for TinySkiaRenderBackend {
     }
 
     fn render_shape(&mut self, shape: ShapeHandle, transform: RuffleTransform) {
+        if transform.tz != 0.0 {
+            let (tz, flat) = (transform.tz, RuffleTransform { tz: 0.0, ..transform });
+            self.at_depth(tz, |this| this.render_shape(shape, flat));
+            return;
+        }
         let shape = as_shape_data(&shape);
         match self.mask_state {
             MaskState::ClearMask => {}
@@ -971,44 +1010,61 @@ fn gradient_source(
         swf::GradientSpread::Reflect => Spread::Reflect,
         swf::GradientSpread::Repeat => Spread::Repeat,
     };
-    let linear = g.interpolation == swf::GradientInterpolation::LinearRgb;
-    let stops: Vec<(u32, [f32; 4])> = g
-        .records
-        .iter()
-        .map(|r| {
-            let c = ct * r.color;
-            let light = |c: u8| if linear { to_linear(c) } else { f32::from(c) };
-            (u32::from(r.ratio), [light(c.r), light(c.g), light(c.b), f32::from(c.a)])
-        })
-        .collect();
-    let (first, last) = (stops.first()?, stops.last()?);
     let ts = device
         .pre_concat(swf_to_sk(&g.matrix))
         .pre_scale(GRADIENT_EXTENT, GRADIENT_EXTENT);
-    raster::Gradient::new(ts, focal, spread, |at| {
-        let c = if at <= first.0 {
-            first.1
-        } else if let Some(i) = stops.iter().position(|s| s.0 >= at) {
-            let ((from, a), (to, b)) = (stops[i - 1], stops[i]);
-            let t = (at - from) as f32 / (to - from).max(1) as f32;
-            std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
-        } else {
-            last.1
-        };
-        let out = |c: f32| if linear { from_linear(c) } else { (c + 0.5) as u8 };
-        raster::premultiply(out(c[0]), out(c[1]), out(c[2]), (c[3] + 0.5) as u8)
-    })
+    raster::Gradient::new(ts, focal, spread, gradient_table(g, ct)?)
 }
 
-/// Flash's "linearRGB" gradients blend in linear light.
+/// The gradient's 256 colours, with the rounding of Ruffle's GPU renderer.
+fn gradient_table(g: &swf::Gradient, ct: &ColorTransform) -> Option<Box<[u32; 256]>> {
+    let linear = g.interpolation == swf::GradientInterpolation::LinearRgb;
+    let records = &g.records;
+    let last_index = records.len().checked_sub(1)?;
+    let plain = *ct == ColorTransform::IDENTITY;
+    let light = |c: u8| if linear { to_linear(c) } else { f32::from(c) };
+    let mut table = Box::new([0; 256]);
+    let mut at = 0;
+    for (t, out) in table.iter_mut().enumerate() {
+        if at < last_index && t > usize::from(records[at + 1].ratio) {
+            at += 1;
+        }
+        let (a, b) = (&records[at], &records[(at + 1).min(last_index)]);
+        let (from, to) = (f32::from(a.ratio), f32::from(b.ratio));
+        // Stops can be out of order: hold the colour until its own position.
+        let k = if from == to || t as f32 <= from { 0.0 } else if t as f32 > to { 1.0 } else { (t as f32 - from) / (to - from) };
+        let mix = |a: f32, b: f32| (a + (b - a) * k) as u8;
+        let alpha = mix(f32::from(a.color.a), f32::from(b.color.a));
+        let channel = |a: u8, b: u8| {
+            let c = mix(light(a), light(b));
+            if linear { from_linear(c, alpha) } else { c }
+        };
+        let color = Color {
+            r: channel(a.color.r, b.color.r),
+            g: channel(a.color.g, b.color.g),
+            b: channel(a.color.b, b.color.b),
+            a: alpha,
+        };
+        *out = packed(if plain { color } else { ct * color });
+    }
+    Some(table)
+}
+
+/// Flash's "linearRGB" gradients blend in linear light, here 0..255.
 fn to_linear(c: u8) -> f32 {
     let c = f32::from(c) / 255.0;
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    255.0 * if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
 
-fn from_linear(l: f32) -> u8 {
-    let c = if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
-    (c * 255.0 + 0.5) as u8
+/// Back again. Colours are taken as if already multiplied by their alpha,
+/// which brightens the see-through parts as the reference images do.
+fn from_linear(c: u8, alpha: u8) -> u8 {
+    if alpha == 0 {
+        return 0;
+    }
+    let l = f32::from(c) / f32::from(alpha);
+    let s = if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+    (s * f32::from(alpha) + 0.5) as u8
 }
 
 fn is_alpha_only(ct: &ColorTransform) -> bool {
@@ -1030,6 +1086,17 @@ fn packed(c: Color) -> u32 {
 // ---------------------------------------------------------------------------
 
 /// BlendMode.SUBTRACT: destination colour minus source colour.
+/// Take on the object's transparency, except where there is no object at all.
+fn blend_alpha(dst: &mut sk::Pixmap, src: &sk::Pixmap) {
+    for (d, s) in dst.data_mut().chunks_exact_mut(4).zip(src.data().chunks_exact(4)) {
+        if !matches!(s[3], 0 | 255) {
+            for c in d {
+                *c = ((u32::from(*c) * u32::from(s[3]) + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
 fn blend_subtract(dst: &mut sk::Pixmap, src: &sk::Pixmap) {
     for (d, s) in dst.data_mut().chunks_exact_mut(4).zip(src.data().chunks_exact(4)) {
         if s[3] == 0 {
