@@ -1,4 +1,5 @@
-//! CPU render backend for Ruffle, drawing with tiny-skia.
+//! CPU render backend for Ruffle, using tiny-skia's pixmaps, path stroker and
+//! blend modes, and its own rasteriser (raster.rs) for fills.
 //!
 //! Ruffle ships only GPU (wgpu), WebGL and browser-canvas renderers. The
 //! MiSTer's ARM side has no GPU, so this backend rasterises on the CPU.
@@ -19,6 +20,7 @@
 
 mod filters;
 mod pixel_bender;
+mod raster;
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -45,6 +47,7 @@ use ruffle_render::shape_utils::{
     DistilledShape, DrawCommand, DrawPath, FillRule as RuffleFillRule, LineScaleMode, LineScales,
 };
 use ruffle_render::transform::Transform as RuffleTransform;
+use raster::{Raster, Source, Spread, Tint};
 use swf::{BlendMode, Color, ColorTransform, Twips};
 use tiny_skia as sk;
 
@@ -134,11 +137,15 @@ pub struct TinySkiaRenderBackend {
     base: sk::Transform,
     /// layers[0] is the frame; Blend and alpha masks push temporary layers.
     layers: Vec<sk::Pixmap>,
+    /// The layer that BlendMode.ALPHA and ERASE cut into: the innermost
+    /// BlendMode.LAYER, or a bitmap being drawn to. Without one they do nothing.
+    cut_layer: Option<usize>,
     /// Active stencil masks; the last one is the current clip
     /// (already intersected with the ones below it).
     masks: Vec<sk::Mask>,
     mask_state: MaskState,
     anti_alias: bool,
+    raster: Raster,
 }
 
 impl TinySkiaRenderBackend {
@@ -157,9 +164,11 @@ impl TinySkiaRenderBackend {
             },
             base: sk::Transform::identity(),
             layers: vec![frame],
+            cut_layer: None,
             masks: Vec::new(),
             mask_state: MaskState::DrawContent,
             anti_alias: true,
+            raster: Raster::default(),
         };
         backend.update_base();
         backend
@@ -182,6 +191,7 @@ impl TinySkiaRenderBackend {
 
     fn begin_frame(&mut self, clear: Color) {
         self.layers.truncate(1);
+        self.cut_layer = None;
         self.masks.clear();
         self.mask_state = MaskState::DrawContent;
         let c = if clear.a > 0 {
@@ -193,14 +203,15 @@ impl TinySkiaRenderBackend {
     }
 
     /// Draw `commands` onto `target`, one pixel per logical pixel, leaving the
-    /// main frame's state untouched.
-    fn render_onto(&mut self, target: sk::Pixmap, commands: CommandList, anti_alias: bool) -> sk::Pixmap {
+    /// main frame's state untouched. `cut` lets ALPHA and ERASE act on `target`.
+    fn render_onto(&mut self, target: sk::Pixmap, commands: CommandList, anti_alias: bool, cut: bool) -> sk::Pixmap {
         let (width, height) = (target.width(), target.height());
         let saved = (
             std::mem::replace(&mut self.out_width, width),
             std::mem::replace(&mut self.out_height, height),
             std::mem::replace(&mut self.base, sk::Transform::identity()),
             std::mem::replace(&mut self.layers, vec![target]),
+            std::mem::replace(&mut self.cut_layer, cut.then_some(0)),
             std::mem::take(&mut self.masks),
             std::mem::replace(&mut self.mask_state, MaskState::DrawContent),
             std::mem::replace(&mut self.anti_alias, anti_alias),
@@ -213,6 +224,7 @@ impl TinySkiaRenderBackend {
             self.out_height,
             self.base,
             self.layers,
+            self.cut_layer,
             self.masks,
             self.mask_state,
             self.anti_alias,
@@ -231,7 +243,7 @@ impl TinySkiaRenderBackend {
         if entry.clear.a > 0 {
             target.fill(sk_color(entry.clear));
         }
-        let mut result = self.render_onto(target, entry.commands, self.anti_alias);
+        let mut result = self.render_onto(target, entry.commands, self.anti_alias, false);
         for filter in &entry.filters {
             result = apply_filter_to(filters::Source::whole(&result), filter);
         }
@@ -250,25 +262,31 @@ impl TinySkiaRenderBackend {
         self.base.pre_concat(to_sk(matrix))
     }
 
-    /// Fill `path` (already in logical space after `ts`) on the current target,
-    /// or add it to the mask being built.
-    fn fill(&mut self, path: &sk::Path, paint: &sk::Paint, rule: sk::FillRule, ts: sk::Transform) {
-        let Self { layers, masks, .. } = self;
+    /// Fill `path` on the current target; `ts` takes it to output pixels.
+    fn fill(&mut self, path: &sk::Path, source: &Source<'_>, rule: sk::FillRule, ts: sk::Transform) {
+        let Self {
+            layers,
+            masks,
+            raster,
+            anti_alias,
+            ..
+        } = self;
         let target = layers.last_mut().expect("no target layer");
-        target.fill_path(path, paint, rule, ts, masks.last());
+        raster.fill(target, masks.last(), path, ts, rule, *anti_alias, source);
     }
 
-    fn stroke(&mut self, path: &sk::Path, paint: &sk::Paint, stroke: &sk::Stroke, ts: sk::Transform) {
-        let Self { layers, masks, .. } = self;
-        let target = layers.last_mut().expect("no target layer");
-        target.stroke_path(path, paint, stroke, ts, masks.last());
+    fn stroke(&mut self, path: &sk::Path, source: &Source<'_>, stroke: &sk::Stroke, ts: sk::Transform) {
+        let detail = sk::PathStroker::compute_resolution_scale(&ts);
+        if let Some(outline) = path.stroke(stroke, detail) {
+            self.fill(&outline, source, sk::FillRule::Winding, ts);
+        }
     }
 
     fn add_to_mask(&mut self, path: &sk::Path, ts: sk::Transform) {
         if let MaskState::DrawMask(mask) = &mut self.mask_state {
             // Flash unions mask shapes; non-zero winding gives that for
             // overlapping layers (same choice as Ruffle's canvas backend).
-            mask.fill_path(path, sk::FillRule::Winding, self.anti_alias, ts);
+            self.raster.cover(mask, path, ts, self.anti_alias);
         }
     }
 
@@ -287,9 +305,6 @@ impl TinySkiaRenderBackend {
                 let Some(path) = path.transform(to_sk(&matrix)) else {
                     return;
                 };
-                let mut paint = sk::Paint::default();
-                paint.anti_alias = self.anti_alias;
-                paint.set_color(sk_color(color));
                 let stroke = sk::Stroke {
                     width: 1.0,
                     line_cap: sk::LineCap::Butt,
@@ -297,13 +312,20 @@ impl TinySkiaRenderBackend {
                     ..Default::default()
                 };
                 let base = self.base;
-                self.stroke(&path, &paint, &stroke, base);
+                self.stroke(&path, &Source::Solid(packed(color)), &stroke, base);
             }
         }
     }
 
     fn composite(&mut self, layer: &sk::Pixmap, mode: &RenderBlendMode) {
-        let target = self.layers.last_mut().expect("no target layer");
+        let at = match mode {
+            RenderBlendMode::Builtin(BlendMode::Alpha | BlendMode::Erase) => match self.cut_layer {
+                Some(at) => at,
+                None => return,
+            },
+            _ => self.layers.len() - 1,
+        };
+        let target = &mut self.layers[at];
         let builtin = match mode {
             RenderBlendMode::Builtin(m) => *m,
             RenderBlendMode::Shader(shader) => {
@@ -312,7 +334,10 @@ impl TinySkiaRenderBackend {
             }
         };
         let sk_mode = match builtin {
-            BlendMode::Normal | BlendMode::Layer => sk::BlendMode::SourceOver,
+            BlendMode::Normal | BlendMode::Layer => {
+                raster::draw_layer(target, layer);
+                return;
+            }
             BlendMode::Multiply => sk::BlendMode::Multiply,
             BlendMode::Screen => sk::BlendMode::Screen,
             BlendMode::Lighten => sk::BlendMode::Lighten,
@@ -348,10 +373,7 @@ impl TinySkiaRenderBackend {
         for command in &shape.0 {
             match command {
                 ShapeCommand::Fill { path, rule, paint } => {
-                    // Shader transform is in shape space; fill_path applies `device` to it too.
-                    with_sk_paint(paint, ct, sk::Transform::identity(), self.anti_alias, |p| {
-                        self.fill(path, p, *rule, device);
-                    });
+                    with_source(paint, ct, device, |source| self.fill(path, source, *rule, device));
                 }
                 ShapeCommand::Stroke {
                     path,
@@ -375,9 +397,7 @@ impl TinySkiaRenderBackend {
                         dash: None,
                     };
                     let base = self.base;
-                    with_sk_paint(paint, ct, object, self.anti_alias, |p| {
-                        self.stroke(&logical_path, p, &stroke, base);
-                    });
+                    with_source(paint, ct, device, |source| self.stroke(&logical_path, source, &stroke, base));
                 }
             }
         }
@@ -408,7 +428,7 @@ impl RenderBackend for TinySkiaRenderBackend {
     ) -> Option<Box<dyn SyncHandle>> {
         // Work on a copy: the commands may read the bitmap being drawn to.
         let target = as_bitmap_data(&handle).pixmap.borrow().clone();
-        let result = self.render_onto(target, commands, quality != StageQuality::Low);
+        let result = self.render_onto(target, commands, quality != StageQuality::Low, true);
         *as_bitmap_data(&handle).pixmap.borrow_mut() = result;
         Some(Box::new(ReadBack { handle, region: bounds }))
     }
@@ -593,21 +613,11 @@ impl CommandHandler for TinySkiaRenderBackend {
         }
         let data = as_bitmap_data(&bitmap);
         let pixmap = data.pixmap.borrow();
-        let quality = if smoothing {
-            sk::FilterQuality::Bilinear
-        } else {
-            sk::FilterQuality::Nearest
-        };
-        let shift = sk::Transform::from_translate(-(region.x_min as f32), -(region.y_min as f32));
-        let anti_alias = self.anti_alias;
-        with_color_transformed(&pixmap, &transform.color_transform, |src, opacity| {
-            let mut paint = sk::Paint::default();
-            paint.anti_alias = anti_alias;
-            paint.shader = sk::Pattern::new(src, sk::SpreadMode::Pad, quality, opacity, shift);
-            let Self { layers, masks, .. } = &mut *self;
-            let target = layers.last_mut().expect("no target layer");
-            target.fill_rect(rect, &paint, device, masks.last());
-        });
+        let source = device.pre_translate(-(region.x_min as f32), -(region.y_min as f32));
+        if let Some(bitmap) = bitmap_source(&pixmap, &transform.color_transform, source, smoothing, false) {
+            let path = sk::PathBuilder::from_rect(rect);
+            self.fill(&path, &Source::Bitmap(&bitmap), sk::FillRule::Winding, device);
+        }
     }
 
     fn render_stage3d(&mut self, _bitmap: BitmapHandle, _transform: RuffleTransform) {
@@ -658,12 +668,8 @@ impl CommandHandler for TinySkiaRenderBackend {
                 self.add_to_mask(&path, device);
             }
             MaskState::DrawContent => {
-                let mut paint = sk::Paint::default();
-                paint.anti_alias = self.anti_alias;
-                paint.set_color(sk_color(color));
-                let Self { layers, masks, .. } = self;
-                let target = layers.last_mut().expect("no target layer");
-                target.fill_rect(rect, &paint, device, masks.last());
+                let path = sk::PathBuilder::from_rect(rect);
+                self.fill(&path, &Source::Solid(packed(color)), sk::FillRule::Winding, device);
             }
         }
     }
@@ -722,7 +728,12 @@ impl CommandHandler for TinySkiaRenderBackend {
         }
         // Flash blends a display object as a whole group, so render it to a
         // layer first (canvas draws children directly; this is the correct form).
+        let outer = self.cut_layer;
+        if matches!(blend_mode, RenderBlendMode::Builtin(BlendMode::Layer)) {
+            self.cut_layer = Some(self.layers.len());
+        }
         let layer = self.render_to_layer(commands);
+        self.cut_layer = outer;
         self.composite(&layer, &blend_mode);
     }
 }
@@ -891,156 +902,113 @@ fn unit_line(closed: bool) -> sk::Path {
 // Paint
 // ---------------------------------------------------------------------------
 
-/// Build a tiny-skia paint for `paint` and call `f` with it. `outer` is
-/// prepended to the paint's own shape-space transform (identity for fills,
-/// the object matrix for strokes whose geometry was pre-transformed).
-fn with_sk_paint(
-    paint: &Paint,
-    ct: &ColorTransform,
-    outer: sk::Transform,
-    anti_alias: bool,
-    f: impl FnOnce(&sk::Paint),
-) {
-    let mut p = sk::Paint::default();
-    p.anti_alias = anti_alias;
+/// Call `f` with what `paint` fills with. `device` takes shape space to output
+/// pixels. A flat gradient or bitmap matrix is handled as Flash does: the
+/// gradient's last colour, and nothing for a bitmap.
+fn with_source(paint: &Paint, ct: &ColorTransform, device: sk::Transform, f: impl FnOnce(&Source<'_>)) {
+    let gradient = |g: &swf::Gradient, focal, f: &mut dyn FnMut(&Source<'_>)| {
+        if let Some(gradient) = gradient_source(g, focal, ct, device) {
+            f(&Source::Gradient(&gradient));
+        } else if let Some(last) = g.records.last() {
+            f(&Source::Solid(packed(ct * last.color)));
+        }
+    };
+    let mut f = Some(f);
+    let mut once = |source: &Source<'_>| {
+        if let Some(f) = f.take() {
+            f(source);
+        }
+    };
     match paint {
-        Paint::Color(color) => {
-            p.set_color(sk_color(ct * *color));
-            f(&p);
-        }
-        Paint::Linear(g) => {
-            p.shader = gradient_shader(g, None, ct, outer);
-            f(&p);
-        }
-        Paint::Radial(g, focal) => {
-            p.shader = gradient_shader(g, Some(*focal), ct, outer);
-            f(&p);
-        }
+        Paint::Color(color) => once(&Source::Solid(packed(ct * *color))),
+        Paint::Linear(g) => gradient(g, None, &mut once),
+        Paint::Radial(g, focal) => gradient(g, Some(*focal), &mut once),
         Paint::Bitmap {
             handle,
             matrix,
             smoothed,
             repeating,
         } => {
-            let data = as_bitmap_data(handle);
-            let pixmap = data.pixmap.borrow();
-            let quality = if *smoothed {
-                sk::FilterQuality::Bilinear
-            } else {
-                sk::FilterQuality::Nearest
-            };
-            // Flash clamps non-repeating bitmap fills (canvas cannot; tiny-skia can).
-            let spread = if *repeating {
-                sk::SpreadMode::Repeat
-            } else {
-                sk::SpreadMode::Pad
-            };
-            let ts = outer.pre_concat(swf_to_sk(matrix));
-            with_color_transformed(&pixmap, ct, |src, opacity| {
-                let mut bp = sk::Paint::default();
-                bp.anti_alias = anti_alias;
-                bp.shader = sk::Pattern::new(src, spread, quality, opacity, ts);
-                f(&bp);
-            });
+            let pixmap = as_bitmap_data(handle).pixmap.borrow();
+            let ts = device.pre_concat(swf_to_sk(matrix));
+            if let Some(bitmap) = bitmap_source(&pixmap, ct, ts, *smoothed, *repeating) {
+                once(&Source::Bitmap(&bitmap));
+            }
         }
     }
 }
 
-fn gradient_shader(
+fn bitmap_source<'a>(
+    pixmap: &'a sk::Pixmap,
+    ct: &ColorTransform,
+    ts: sk::Transform,
+    smooth: bool,
+    repeat: bool,
+) -> Option<raster::Bitmap<'a>> {
+    let (opacity, tint) = if *ct == ColorTransform::IDENTITY {
+        (256, None)
+    } else if is_alpha_only(ct) {
+        (i32::from(ct.a_multiply.get()).clamp(0, 256) as u32, None)
+    } else {
+        // The multipliers are stored in 1/256ths already.
+        let tint = Tint {
+            multiply: [ct.r_multiply, ct.g_multiply, ct.b_multiply, ct.a_multiply].map(|m| i32::from(m.get())),
+            add: [ct.r_add, ct.g_add, ct.b_add, ct.a_add].map(i32::from),
+        };
+        (256, Some(tint))
+    };
+    raster::Bitmap::new(pixmap, ts, smooth, repeat, opacity, tint)
+}
+
+fn gradient_source(
     g: &swf::Gradient,
     focal: Option<f32>,
     ct: &ColorTransform,
-    outer: sk::Transform,
-) -> sk::Shader<'static> {
-    let colors: Vec<(f32, Color)> = g
+    device: sk::Transform,
+) -> Option<raster::Gradient> {
+    let spread = match g.spread {
+        swf::GradientSpread::Pad => Spread::Pad,
+        swf::GradientSpread::Reflect => Spread::Reflect,
+        swf::GradientSpread::Repeat => Spread::Repeat,
+    };
+    let linear = g.interpolation == swf::GradientInterpolation::LinearRgb;
+    let stops: Vec<(u32, [f32; 4])> = g
         .records
         .iter()
-        .map(|r| (f32::from(r.ratio) / 255.0, ct * r.color))
+        .map(|r| {
+            let c = ct * r.color;
+            let light = |c: u8| if linear { to_linear(c) } else { f32::from(c) };
+            (u32::from(r.ratio), [light(c.r), light(c.g), light(c.b), f32::from(c.a)])
+        })
         .collect();
-    let fallback = colors
-        .last()
-        .map(|(_, c)| sk::Shader::SolidColor(sk_color(*c)))
-        .unwrap_or(sk::Shader::SolidColor(sk::Color::TRANSPARENT));
-    let stops = match g.interpolation {
-        swf::GradientInterpolation::Rgb => colors
-            .iter()
-            .map(|(pos, c)| sk::GradientStop::new(*pos, sk_color(*c)))
-            .collect(),
-        swf::GradientInterpolation::LinearRgb => linear_rgb_stops(&colors),
-    };
-    let mode = match g.spread {
-        swf::GradientSpread::Pad => sk::SpreadMode::Pad,
-        swf::GradientSpread::Reflect => sk::SpreadMode::Reflect,
-        swf::GradientSpread::Repeat => sk::SpreadMode::Repeat,
-    };
-    let ts = outer.pre_concat(swf_to_sk(&g.matrix));
-    let shader = match focal {
-        None => sk::LinearGradient::new(
-            sk::Point::from_xy(-GRADIENT_EXTENT, 0.0),
-            sk::Point::from_xy(GRADIENT_EXTENT, 0.0),
-            stops,
-            mode,
-            ts,
-        ),
-        Some(f) => sk::RadialGradient::new(
-            sk::Point::from_xy(f * GRADIENT_EXTENT, 0.0),
-            sk::Point::from_xy(0.0, 0.0),
-            GRADIENT_EXTENT,
-            stops,
-            mode,
-            ts,
-        ),
-    };
-    // A degenerate gradient matrix (zero scale) shows the final colour, as Flash does.
-    shader.unwrap_or(fallback)
-}
-
-/// tiny-skia interpolates gradient stops in sRGB. Flash's "linearRGB" mode
-/// blends in linear light, so each span between two records is split into
-/// short sub-spans whose colours are computed in linear light and converted
-/// back. 16 sub-spans per span keeps the error under one 8-bit step.
-fn linear_rgb_stops(colors: &[(f32, Color)]) -> Vec<sk::GradientStop> {
-    const STEPS: usize = 16;
-    fn to_lin(c: u8) -> f32 {
-        let c = c as f32 / 255.0;
-        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-    }
-    fn to_srgb(l: f32) -> f32 {
-        let l = l.clamp(0.0, 1.0);
-        if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
-    }
-    let mut stops = Vec::with_capacity(colors.len() * STEPS + 1);
-    for (i, (pos, c)) in colors.iter().enumerate() {
-        let Some((next_pos, next)) = colors.get(i + 1) else {
-            stops.push(sk::GradientStop::new(*pos, sk_color(*c)));
-            break;
+    let (first, last) = (stops.first()?, stops.last()?);
+    let ts = device
+        .pre_concat(swf_to_sk(&g.matrix))
+        .pre_scale(GRADIENT_EXTENT, GRADIENT_EXTENT);
+    raster::Gradient::new(ts, focal, spread, |at| {
+        let c = if at <= first.0 {
+            first.1
+        } else if let Some(i) = stops.iter().position(|s| s.0 >= at) {
+            let ((from, a), (to, b)) = (stops[i - 1], stops[i]);
+            let t = (at - from) as f32 / (to - from).max(1) as f32;
+            std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+        } else {
+            last.1
         };
-        let a = [to_lin(c.r), to_lin(c.g), to_lin(c.b)];
-        let b = [to_lin(next.r), to_lin(next.g), to_lin(next.b)];
-        for s in 0..STEPS {
-            let t = s as f32 / STEPS as f32;
-            let mix = |x: f32, y: f32| to_srgb(x + (y - x) * t);
-            let alpha = (c.a as f32 + (next.a as f32 - c.a as f32) * t) / 255.0;
-            let color = sk::Color::from_rgba(mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2]), alpha)
-                .unwrap_or(sk::Color::TRANSPARENT);
-            stops.push(sk::GradientStop::new(pos + (next_pos - pos) * t, color));
-        }
-    }
-    stops
+        let out = |c: f32| if linear { from_linear(c) } else { (c + 0.5) as u8 };
+        raster::premultiply(out(c[0]), out(c[1]), out(c[2]), (c[3] + 0.5) as u8)
+    })
 }
 
-/// Call `f` with `pixmap` after applying a colour transform: identity draws
-/// the bitmap as is, alpha-only uses the pattern opacity, anything else works
-/// on a transformed copy.
-fn with_color_transformed(pixmap: &sk::Pixmap, ct: &ColorTransform, f: impl FnOnce(sk::PixmapRef, f32)) {
-    if *ct == ColorTransform::IDENTITY {
-        f(pixmap.as_ref(), 1.0);
-    } else if is_alpha_only(ct) {
-        f(pixmap.as_ref(), ct.a_multiply.to_f32().clamp(0.0, 1.0));
-    } else {
-        let copy = apply_color_transform(pixmap, ct);
-        f(copy.as_ref(), 1.0);
-    }
+/// Flash's "linearRGB" gradients blend in linear light.
+fn to_linear(c: u8) -> f32 {
+    let c = f32::from(c) / 255.0;
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+fn from_linear(l: f32) -> u8 {
+    let c = if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+    (c * 255.0 + 0.5) as u8
 }
 
 fn is_alpha_only(ct: &ColorTransform) -> bool {
@@ -1053,24 +1021,8 @@ fn is_alpha_only(ct: &ColorTransform) -> bool {
         && ct.a_add == 0
 }
 
-fn apply_color_transform(src: &sk::Pixmap, ct: &ColorTransform) -> sk::Pixmap {
-    let mult = ct.mult_rgba_normalized();
-    let add = ct.add_rgba_normalized();
-    let mut out = src.clone();
-    for px in out.data_mut().chunks_exact_mut(4) {
-        let a = px[3] as f32;
-        let un = |c: u8| if a > 0.0 { c as f32 * 255.0 / a } else { 0.0 };
-        let r = (un(px[0]) * mult[0] + add[0] * 255.0).clamp(0.0, 255.0);
-        let g = (un(px[1]) * mult[1] + add[1] * 255.0).clamp(0.0, 255.0);
-        let b = (un(px[2]) * mult[2] + add[2] * 255.0).clamp(0.0, 255.0);
-        let na = (a * mult[3] + add[3] * 255.0).clamp(0.0, 255.0);
-        let k = na / 255.0;
-        px[0] = (r * k + 0.5) as u8;
-        px[1] = (g * k + 0.5) as u8;
-        px[2] = (b * k + 0.5) as u8;
-        px[3] = (na + 0.5) as u8;
-    }
-    out
+fn packed(c: Color) -> u32 {
+    raster::premultiply(c.r, c.g, c.b, c.a)
 }
 
 // ---------------------------------------------------------------------------

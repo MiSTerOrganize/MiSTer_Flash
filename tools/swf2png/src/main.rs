@@ -3,6 +3,7 @@
 //! usage: swf2png <file.swf> <out_dir> [frames=60] [every=10]
 //!                [--out WxH] [--logical WxH] [--quality low|medium|high|best]
 //!                [--no-png] [--script "FRAME:ACTION;..."] [--mash SEED]
+//!                [--profile FILE]
 //!
 //! Script actions: `click X,Y` (logical stage pixels), `move X,Y`, `down KEY`,
 //! `up KEY`, `tap KEY`. KEY is Left, Right, Up, Down, Space, Enter, Ctrl, Shift,
@@ -13,6 +14,8 @@
 //! 293x224 square-pixel stage. Use `--out 550x400 --logical 550x400` to
 //! render at a movie's own size for comparison with Ruffle's references.
 //! Prints per-frame timing (run_frame + render) so CPU cost is visible.
+
+mod profile;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -127,6 +130,7 @@ fn main() {
     let mut quality = StageQuality::High;
     let mut save = true;
     let mut script = String::new();
+    let mut profile_path = None;
     let mut mash_seed = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -138,6 +142,7 @@ fn main() {
                 quality = q.parse().unwrap_or_else(|_| panic!("unknown quality {q}"));
             }
             "--no-png" => save = false,
+            "--profile" => profile_path = Some(PathBuf::from(args.next().expect("--profile FILE"))),
             "--script" => script = args.next().expect("--script TEXT"),
             "--mash" => mash_seed = Some(args.next().expect("--mash SEED").parse().expect("seed")),
             _ => positional.push(a),
@@ -184,6 +189,9 @@ fn main() {
     events.sort_by_key(|(frame, _)| *frame);
     let mut events = events.into_iter().peekable();
 
+    if profile_path.is_some() {
+        profile::start();
+    }
     let mut logic = Vec::with_capacity(frames as usize);
     let mut draw = Vec::with_capacity(frames as usize);
     for frame in 1..=frames {
@@ -205,6 +213,9 @@ fn main() {
                 .expect("renderer is tiny-skia");
             save_png(backend.frame(), &out_dir.join(format!("frame_{frame:04}.png")));
         }
+    }
+    if let Some(path) = &profile_path {
+        profile::finish(path).expect("write profile");
     }
     let whole: Vec<Duration> = logic.iter().zip(&draw).map(|(a, b)| *a + *b).collect();
     let (logic_avg, _, _) = stats(logic);

@@ -1,0 +1,799 @@
+//! Path filling for the Cortex-A9.
+//!
+//! tiny-skia's own filler pushes every pixel through a generic pipeline that
+//! has no fast version for 32-bit ARM. This one keeps to what Flash content
+//! needs: Flash's 4x4 sample grid (1x1 when smoothing is off), integer blending on packed premultiplied RGBA, and
+//! plain writes for the solid inside of shapes.
+//!
+//! Coverage and alpha scales run 0..=256, so 256 means "all of it".
+
+use tiny_skia as sk;
+
+/// Gradient positions use 20 fraction bits.
+const T_ONE: i32 = 1 << 20;
+
+#[derive(Clone, Copy)]
+struct Edge {
+    /// First and one-past-last sub-scanline.
+    s0: i32,
+    s1: i32,
+    /// Position at the current sub-scanline and step to the next, 16.16.
+    x: i64,
+    dx: i64,
+    winding: i32,
+}
+
+/// Reusable scratch memory.
+#[derive(Default)]
+pub struct Raster {
+    edges: Vec<Edge>,
+    active: Vec<Edge>,
+    /// Change of coverage at each x, and a bit for each x that has one.
+    cover: Vec<i32>,
+    marks: Vec<u32>,
+    line: Vec<u32>,
+}
+
+pub enum Source<'a> {
+    Solid(u32),
+    Gradient(&'a Gradient),
+    Bitmap(&'a Bitmap<'a>),
+}
+
+// ---------------------------------------------------------------------------
+// Pixels: premultiplied RGBA packed in memory order
+// ---------------------------------------------------------------------------
+
+/// Multiply all four channels by `k`/256, rounded.
+#[inline(always)]
+fn scale(p: u32, k: u32) -> u32 {
+    const M: u32 = 0x00FF_00FF;
+    const R: u32 = 0x0080_0080;
+    let even = ((p & M) * k + R) >> 8 & M;
+    let odd = (((p >> 8) & M) * k + R) & !M;
+    even | odd
+}
+
+/// Multiply all four channels by `k`/255, exactly rounded.
+#[inline(always)]
+fn scale255(p: u32, k: u32) -> u32 {
+    const M: u32 = 0x00FF_00FF;
+    const R: u32 = 0x0080_0080;
+    let even = (p & M) * k + R;
+    let odd = ((p >> 8) & M) * k + R;
+    let even = (even + ((even >> 8) & M)) >> 8 & M;
+    let odd = (odd + ((odd >> 8) & M)) & !M;
+    even | odd
+}
+
+/// `s` over `d`. Saturates per channel, since rounding can pass 255 by one.
+#[inline(always)]
+fn over(s: u32, d: u32) -> u32 {
+    let d = scale255(d, 255 - (s >> 24));
+    let sum = s.wrapping_add(d);
+    // Carry out of any channel?
+    let carry = ((s & d) | ((s | d) & !sum)) & 0x8080_8080;
+    if carry == 0 {
+        return sum;
+    }
+    let mut out = [0; 4];
+    for (o, (a, b)) in out.iter_mut().zip(s.to_le_bytes().into_iter().zip(d.to_le_bytes())) {
+        *o = a.saturating_add(b);
+    }
+    u32::from_le_bytes(out)
+}
+
+/// Pack a straight-alpha colour.
+pub fn premultiply(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    let m = |c: u8| ((u32::from(c) * u32::from(a) + 127) / 255) as u8;
+    u32::from_le_bytes([m(r), m(g), m(b), a])
+}
+
+fn pixels(target: &mut sk::Pixmap) -> &mut [u32] {
+    bytemuck::cast_slice_mut(target.data_mut())
+}
+
+fn blend_solid(row: &mut [u32], color: u32, cov: u32, mask: Option<&[u8]>) {
+    if let Some(mask) = mask {
+        for (d, m) in row.iter_mut().zip(mask) {
+            let m = u32::from(*m);
+            if m != 0 {
+                *d = over(scale(color, cov * (m + (m >> 7)) >> 8), *d);
+            }
+        }
+        return;
+    }
+    let color = if cov == 256 { color } else { scale(color, cov) };
+    if color >> 24 == 255 {
+        row.fill(color);
+        return;
+    }
+    for d in row {
+        *d = over(color, *d);
+    }
+}
+
+fn blend_line(row: &mut [u32], line: &[u32], cov: u32, mask: Option<&[u8]>) {
+    if let Some(mask) = mask {
+        for ((d, s), m) in row.iter_mut().zip(line).zip(mask) {
+            let m = u32::from(*m);
+            if m != 0 {
+                *d = over(scale(*s, cov * (m + (m >> 7)) >> 8), *d);
+            }
+        }
+    } else if cov == 256 {
+        for (d, s) in row.iter_mut().zip(line) {
+            match s >> 24 {
+                255 => *d = *s,
+                0 => {}
+                _ => *d = over(*s, *d),
+            }
+        }
+    } else {
+        for (d, s) in row.iter_mut().zip(line) {
+            *d = over(scale(*s, cov), *d);
+        }
+    }
+}
+
+/// Draw a layer over a target of the same size.
+pub fn draw_layer(target: &mut sk::Pixmap, layer: &sk::Pixmap) {
+    blend_line(pixels(target), bytemuck::cast_slice(layer.data()), 256, None);
+}
+
+// ---------------------------------------------------------------------------
+// Edges
+// ---------------------------------------------------------------------------
+
+struct Builder<'a> {
+    edges: &'a mut Vec<Edge>,
+    ts: sk::Transform,
+    sub: f32,
+    last: i32,
+    start: (f32, f32),
+    at: (f32, f32),
+}
+
+impl Builder<'_> {
+    fn map(&self, p: sk::Point) -> (f32, f32) {
+        let t = &self.ts;
+        (p.x * t.sx + p.y * t.kx + t.tx, p.x * t.ky + p.y * t.sy + t.ty)
+    }
+
+    fn line_to(&mut self, to: (f32, f32)) {
+        let from = std::mem::replace(&mut self.at, to);
+        let (winding, (x0, y0), (x1, y1)) = if from.1 <= to.1 { (1, from, to) } else { (-1, to, from) };
+        // Sub-scanline centres the edge crosses. `as` keeps huge values and NaN safe.
+        let s0 = ((y0 * self.sub - 0.5).ceil() as i32).max(0);
+        let s1 = ((y1 * self.sub - 0.5).ceil() as i32).min(self.last);
+        if s0 >= s1 {
+            return;
+        }
+        let slope = (x1 - x0) / (y1 - y0);
+        let x = x0 + ((s0 as f32 + 0.5) / self.sub - y0) * slope;
+        self.edges.push(Edge {
+            s0,
+            s1,
+            x: (x * 65536.0) as i64,
+            dx: (slope / self.sub * 65536.0) as i64,
+            winding,
+        });
+    }
+
+    fn quad_to(&mut self, c: (f32, f32), p: (f32, f32)) {
+        let a = self.at;
+        let bend = (a.0 - 2.0 * c.0 + p.0).abs().max((a.1 - 2.0 * c.1 + p.1).abs()) * 0.25;
+        let n = pieces(bend);
+        for i in 1..n {
+            let t = i as f32 / n as f32;
+            let (k0, k1, k2) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t);
+            self.line_to((k0 * a.0 + k1 * c.0 + k2 * p.0, k0 * a.1 + k1 * c.1 + k2 * p.1));
+        }
+        self.line_to(p);
+    }
+
+    fn cubic_to(&mut self, c: (f32, f32), d: (f32, f32), p: (f32, f32)) {
+        let a = self.at;
+        let bend = |a: f32, c: f32, d: f32, p: f32| (a - 2.0 * c + d).abs().max((c - 2.0 * d + p).abs());
+        let n = pieces(bend(a.0, c.0, d.0, p.0).max(bend(a.1, c.1, d.1, p.1)) * 0.75);
+        for i in 1..n {
+            let t = i as f32 / n as f32;
+            let u = 1.0 - t;
+            let k = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+            self.line_to((
+                k[0] * a.0 + k[1] * c.0 + k[2] * d.0 + k[3] * p.0,
+                k[0] * a.1 + k[1] * c.1 + k[2] * d.1 + k[3] * p.1,
+            ));
+        }
+        self.line_to(p);
+    }
+}
+
+/// Line count that keeps a curve within 1/32 of a pixel. Chords all lie inside
+/// the curve, so a looser limit visibly shrinks round shapes.
+fn pieces(bend: f32) -> u32 {
+    ((bend * 32.0).sqrt().ceil() as u32).clamp(1, 64)
+}
+
+impl Raster {
+    /// Collect the path's edges. False when nothing can show.
+    fn build(&mut self, path: &sk::Path, ts: sk::Transform, size: (u32, u32), sub: i32) -> bool {
+        self.edges.clear();
+        if let Some(b) = path.bounds().transform(ts)
+            && (b.right() <= 0.0 || b.bottom() <= 0.0 || b.left() >= size.0 as f32 || b.top() >= size.1 as f32)
+        {
+            return false;
+        }
+        let mut b = Builder {
+            edges: &mut self.edges,
+            ts,
+            sub: sub as f32,
+            last: size.1 as i32 * sub,
+            start: (0.0, 0.0),
+            at: (0.0, 0.0),
+        };
+        for segment in path.segments() {
+            match segment {
+                sk::PathSegment::MoveTo(p) => {
+                    b.line_to(b.start);
+                    b.start = b.map(p);
+                    b.at = b.start;
+                }
+                sk::PathSegment::LineTo(p) => b.line_to(b.map(p)),
+                sk::PathSegment::QuadTo(c, p) => b.quad_to(b.map(c), b.map(p)),
+                sk::PathSegment::CubicTo(c, d, p) => b.cubic_to(b.map(c), b.map(d), b.map(p)),
+                sk::PathSegment::Close => b.line_to(b.start),
+            }
+        }
+        b.line_to(b.start);
+        self.edges.sort_unstable_by_key(|e| e.s0);
+        !self.edges.is_empty()
+    }
+
+    /// Call `emit(y, x0, x1, coverage)` for each run of equal, non-zero coverage.
+    fn scan(
+        &mut self,
+        path: &sk::Path,
+        ts: sk::Transform,
+        size: (u32, u32),
+        rule: sk::FillRule,
+        smooth: bool,
+        mut emit: impl FnMut(usize, usize, usize, u32),
+    ) {
+        let (sub, shift) = if smooth { (4, 2) } else { (1, 0) };
+        if !self.build(path, ts, size, sub) {
+            return;
+        }
+        let width = size.0 as usize;
+        let Self {
+            edges,
+            active,
+            cover,
+            marks,
+            ..
+        } = self;
+        cover.resize(width + 2, 0);
+        marks.resize(width / 32 + 1, 0);
+        active.clear();
+        let inside_mask = if rule == sk::FillRule::EvenOdd { 1 } else { !0 };
+        let limit = (width as i64) << 8;
+        let step = if smooth { 64 } else { 256 };
+
+        let mut next = 0;
+        let mut y = edges[0].s0 / sub;
+        while y < size.1 as i32 {
+            if active.is_empty() {
+                let Some(e) = edges.get(next) else { break };
+                y = y.max(e.s0 / sub);
+            }
+            for s in y * sub..(y + 1) * sub {
+                active.retain(|e| e.s1 > s);
+                while let Some(e) = edges.get(next)
+                    && e.s0 <= s
+                {
+                    active.push(*e);
+                    next += 1;
+                }
+                // Nearly sorted from the line above, so insertion is quick.
+                for i in 1..active.len() {
+                    let e = active[i];
+                    let mut j = i;
+                    while j > 0 && active[j - 1].x > e.x {
+                        active[j] = active[j - 1];
+                        j -= 1;
+                    }
+                    active[j] = e;
+                }
+                let mut winding = 0;
+                let mut from = 0;
+                for e in active.iter_mut() {
+                    let mut x = (e.x >> 8).clamp(0, limit) as i32;
+                    // Flash samples a 4x4 grid (1x1 unsmoothed): snap to it.
+                    x = (x + (step >> 1) - 1) & !(step - 1);
+                    e.x = e.x.wrapping_add(e.dx);
+                    let was = winding & inside_mask;
+                    winding += e.winding;
+                    let is = winding & inside_mask;
+                    if was == 0 && is != 0 {
+                        from = x;
+                    } else if was != 0 && is == 0 && x > from {
+                        let (ia, fa) = ((from >> 8) as usize, from & 255);
+                        let (ib, fb) = ((x >> 8) as usize, x & 255);
+                        cover[ia] += 256 - fa;
+                        cover[ia + 1] += fa;
+                        cover[ib] -= 256 - fb;
+                        cover[ib + 1] -= fb;
+                        for i in [ia, ib] {
+                            marks[i / 32] |= 1 << (i % 32);
+                            // The neighbour's bit; past the end never matters.
+                            if let Some(m) = marks.get_mut((i + 1) / 32) {
+                                *m |= 1 << ((i + 1) % 32);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut sum = 0;
+            let mut x0 = 0;
+            for (w, word) in marks.iter_mut().enumerate() {
+                let mut bits = std::mem::take(word);
+                while bits != 0 {
+                    let x = w * 32 + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let cov = sum >> shift;
+                    if cov > 0 && x0 < width {
+                        emit(y as usize, x0, x.min(width), cov.min(256) as u32);
+                    }
+                    if let Some(c) = cover.get_mut(x) {
+                        sum += std::mem::take(c);
+                    }
+                    x0 = x;
+                }
+            }
+            cover[width] = 0;
+            cover[width + 1] = 0;
+            y += 1;
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn fill(
+        &mut self,
+        target: &mut sk::Pixmap,
+        mask: Option<&sk::Mask>,
+        path: &sk::Path,
+        ts: sk::Transform,
+        rule: sk::FillRule,
+        smooth: bool,
+        source: &Source<'_>,
+    ) {
+        if matches!(source, Source::Solid(c) if c >> 24 == 0) {
+            return;
+        }
+        let size = (target.width(), target.height());
+        let width = size.0 as usize;
+        let px = pixels(target);
+        let mask = mask.map(sk::Mask::data);
+        let mut line = std::mem::take(&mut self.line);
+        line.resize(width, 0);
+        self.scan(path, ts, size, rule, smooth, |y, x0, x1, cov| {
+            let at = y * width;
+            let row = &mut px[at + x0..at + x1];
+            let mask = mask.map(|m| &m[at + x0..at + x1]);
+            let line = &mut line[..x1 - x0];
+            match source {
+                Source::Solid(color) => blend_solid(row, *color, cov, mask),
+                Source::Gradient(g) => {
+                    g.line(x0, y, line);
+                    blend_line(row, line, cov, mask);
+                }
+                Source::Bitmap(b) => {
+                    b.line(x0, y, line);
+                    blend_line(row, line, cov * b.opacity >> 8, mask);
+                }
+            }
+        });
+        self.line = line;
+    }
+
+    /// Add the path to a mask (union).
+    pub fn cover(&mut self, mask: &mut sk::Mask, path: &sk::Path, ts: sk::Transform, smooth: bool) {
+        let size = (mask.width(), mask.height());
+        let width = size.0 as usize;
+        let data = mask.data_mut();
+        self.scan(path, ts, size, sk::FillRule::Winding, smooth, |y, x0, x1, cov| {
+            let row = &mut data[y * width + x0..y * width + x1];
+            if cov == 256 {
+                row.fill(255);
+            } else {
+                for m in row {
+                    *m = 255 - ((255 - u32::from(*m)) * (256 - cov) >> 8) as u8;
+                }
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gradients
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Spread {
+    Pad,
+    Reflect,
+    Repeat,
+}
+
+pub struct Gradient {
+    lut: Box<[u32; 256]>,
+    /// Output pixels -> the gradient's own space, where it spans -1..1.
+    inverse: sk::Transform,
+    /// Focal point for radial gradients.
+    focal: Option<f32>,
+    spread: Spread,
+}
+
+#[inline(always)]
+fn wrap(t: i32, spread: Spread) -> usize {
+    let t = match spread {
+        Spread::Pad => t.clamp(0, T_ONE),
+        Spread::Repeat => t & (T_ONE - 1),
+        Spread::Reflect => {
+            let t = t & (2 * T_ONE - 1);
+            if t > T_ONE { 2 * T_ONE - t } else { t }
+        }
+    };
+    (t * 255 + T_ONE / 2 >> 20) as usize
+}
+
+impl Gradient {
+    /// `color(i)` gives the packed colour at position i/255. None when `ts`
+    /// squashes the gradient flat.
+    pub fn new(ts: sk::Transform, focal: Option<f32>, spread: Spread, color: impl Fn(u32) -> u32) -> Option<Self> {
+        Some(Self {
+            lut: Box::new(std::array::from_fn(|i| color(i as u32))),
+            inverse: ts.invert()?,
+            focal: focal.map(|f| f.clamp(-0.998, 0.998)),
+            spread,
+        })
+    }
+
+    fn line(&self, x: usize, y: usize, out: &mut [u32]) {
+        let m = &self.inverse;
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let gx = px * m.sx + py * m.kx + m.tx;
+        let gy = px * m.ky + py * m.sy + m.ty;
+        let Some(focal) = self.focal else {
+            let (t, dt) = ((gx + 1.0) * 0.5, m.sx * 0.5);
+            let end = t + dt * out.len() as f32;
+            if t.abs() < 1000.0 && end.abs() < 1000.0 {
+                let mut t = (t * T_ONE as f32) as i32;
+                let dt = (dt * T_ONE as f32) as i32;
+                // Chosen once, so each loop is simple.
+                match self.spread {
+                    Spread::Pad => self.run(out, &mut t, dt, Spread::Pad),
+                    Spread::Reflect => self.run(out, &mut t, dt, Spread::Reflect),
+                    Spread::Repeat => self.run(out, &mut t, dt, Spread::Repeat),
+                }
+            } else {
+                for (i, o) in out.iter_mut().enumerate() {
+                    *o = self.at(t + dt * i as f32);
+                }
+            }
+            return;
+        };
+        if focal == 0.0 {
+            for (i, o) in out.iter_mut().enumerate() {
+                let (x, y) = (gx + m.sx * i as f32, gy + m.ky * i as f32);
+                *o = self.at((x * x + y * y).sqrt());
+            }
+        } else {
+            let k = 1.0 - focal * focal;
+            for (i, o) in out.iter_mut().enumerate() {
+                let (x, y) = (gx + m.sx * i as f32 - focal, gy + m.ky * i as f32);
+                *o = self.at((x * focal + (x * x + y * y * k).sqrt()) / k);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn run(&self, out: &mut [u32], t: &mut i32, dt: i32, spread: Spread) {
+        for o in out {
+            *o = self.lut[wrap(*t, spread) & 255];
+            *t = t.wrapping_add(dt);
+        }
+    }
+
+    #[inline(always)]
+    fn at(&self, t: f32) -> u32 {
+        let t = match self.spread {
+            Spread::Pad => t.clamp(0.0, 1.0),
+            _ if t.abs() < 1000.0 => t,
+            _ => t % 2.0,
+        };
+        self.lut[wrap((t * T_ONE as f32) as i32, self.spread) & 255]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bitmaps
+// ---------------------------------------------------------------------------
+
+/// Channel multipliers in 1/256ths, and offsets.
+#[derive(Clone, Copy)]
+pub struct Tint {
+    pub multiply: [i32; 4],
+    pub add: [i32; 4],
+}
+
+pub struct Bitmap<'a> {
+    data: &'a [u32],
+    width: i32,
+    height: i32,
+    /// Output pixels -> bitmap pixels.
+    inverse: sk::Transform,
+    smooth: bool,
+    repeat: bool,
+    opacity: u32,
+    tint: Option<Tint>,
+}
+
+fn mix(a: u32, b: u32, k: u32) -> u32 {
+    const M: u32 = 0x00FF_00FF;
+    let j = 256 - k;
+    let even = ((a & M) * j + (b & M) * k) >> 8 & M;
+    let odd = (((a >> 8) & M) * j + ((b >> 8) & M) * k) & !M;
+    even | odd
+}
+
+impl<'a> Bitmap<'a> {
+    /// `opacity` is 0..=256. None when `ts` squashes the bitmap flat.
+    pub fn new(
+        pixmap: &'a sk::Pixmap,
+        ts: sk::Transform,
+        smooth: bool,
+        repeat: bool,
+        opacity: u32,
+        tint: Option<Tint>,
+    ) -> Option<Self> {
+        let inverse = ts.invert()?;
+        // Drawn 1:1 on whole pixels, smoothing changes nothing.
+        let exact = inverse.sx == 1.0
+            && inverse.sy == 1.0
+            && inverse.kx == 0.0
+            && inverse.ky == 0.0
+            && inverse.tx.fract() == 0.0
+            && inverse.ty.fract() == 0.0;
+        Some(Self {
+            data: bytemuck::cast_slice(pixmap.data()),
+            width: pixmap.width() as i32,
+            height: pixmap.height() as i32,
+            inverse,
+            smooth: smooth && !exact,
+            repeat,
+            opacity,
+            tint,
+        })
+    }
+
+    fn line(&self, x: usize, y: usize, out: &mut [u32]) {
+        let m = &self.inverse;
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let half = if self.smooth { 0.5 } else { 0.0 };
+        let u = px * m.sx + py * m.kx + m.tx - half;
+        let v = px * m.ky + py * m.sy + m.ty - half;
+        self.sample(u, v, m.sx, m.ky, out);
+        if let Some(tint) = &self.tint {
+            tint.apply(out);
+        }
+    }
+
+    fn sample(&self, u: f32, v: f32, du: f32, dv: f32, out: &mut [u32]) {
+        let last = (out.len() - 1) as f32;
+        let (u1, v1) = (u + du * last, v + dv * last);
+        // Smoothing also reads one pixel right and down. The small margin
+        // covers rounding along the run.
+        let edge = if self.smooth { 1.01 } else { 0.01 };
+        let within = |a: f32, b: f32, size: i32| a.min(b) >= 0.01 && a.max(b) < size as f32 - edge;
+        let fix = |v: f32| (v * 65536.0) as i64;
+        if within(u, u1, self.width) && within(v, v1, self.height) && self.width < 32768 && self.height < 32768 {
+            let (mut u, mut v) = (fix(u) as i32, fix(v) as i32);
+            let (du, dv) = (fix(du) as i32, fix(dv) as i32);
+            let width = self.width as usize;
+            if self.smooth {
+                for o in out {
+                    let i = (v >> 16) as usize * width + (u >> 16) as usize;
+                    let (fu, fv) = ((u >> 8 & 255) as u32, (v >> 8 & 255) as u32);
+                    let top = mix(self.data[i], self.data[i + 1], fu);
+                    let bottom = mix(self.data[i + width], self.data[i + width + 1], fu);
+                    *o = mix(top, bottom, fv);
+                    u += du;
+                    v += dv;
+                }
+            } else if dv == 0 {
+                let row = &self.data[(v >> 16) as usize * width..][..width];
+                for o in out {
+                    *o = row[(u >> 16) as usize];
+                    u += du;
+                }
+            } else {
+                for o in out {
+                    *o = self.data[(v >> 16) as usize * width + (u >> 16) as usize];
+                    u += du;
+                    v += dv;
+                }
+            }
+            return;
+        }
+        let (mut u, mut v, du, dv) = (fix(u), fix(v), fix(du), fix(dv));
+        for o in out {
+            let (iu, iv) = (u >> 16, v >> 16);
+            *o = if self.smooth {
+                let (fu, fv) = ((u >> 8 & 255) as u32, (v >> 8 & 255) as u32);
+                let top = mix(self.texel(iu, iv), self.texel(iu + 1, iv), fu);
+                let bottom = mix(self.texel(iu, iv + 1), self.texel(iu + 1, iv + 1), fu);
+                mix(top, bottom, fv)
+            } else {
+                self.texel(iu, iv)
+            };
+            u = u.saturating_add(du);
+            v = v.saturating_add(dv);
+        }
+    }
+
+    fn texel(&self, x: i64, y: i64) -> u32 {
+        let fit = |v: i64, size: i32| {
+            let size = i64::from(size);
+            if self.repeat {
+                if (0..size).contains(&v) { v } else { v.rem_euclid(size) }
+            } else {
+                v.clamp(0, size - 1)
+            }
+        };
+        self.data[(fit(y, self.height) * i64::from(self.width) + fit(x, self.width)) as usize]
+    }
+}
+
+impl Tint {
+    fn apply(&self, line: &mut [u32]) {
+        let (mut last, mut result) = (0, self.one(0));
+        for p in line {
+            // Neighbouring pixels are often equal.
+            if *p != last {
+                last = *p;
+                result = self.one(last);
+            }
+            *p = result;
+        }
+    }
+
+    fn one(&self, p: u32) -> u32 {
+        let [r, g, b, a] = p.to_le_bytes();
+        let a = i32::from(a);
+        let straight = |c: u8| match a {
+            0 => 0,
+            255 => i32::from(c),
+            _ => (i32::from(c) * 255 / a).min(255),
+        };
+        let turn = |c: i32, i: usize| ((c * self.multiply[i] >> 8) + self.add[i]).clamp(0, 255) as u8;
+        premultiply(turn(straight(r), 0), turn(straight(g), 1), turn(straight(b), 2), turn(a, 3))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RED: u32 = 0xFF00_00FF;
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> sk::Path {
+        sk::PathBuilder::from_rect(sk::Rect::from_xywh(x, y, w, h).unwrap())
+    }
+
+    fn draw(path: &sk::Path, rule: sk::FillRule, smooth: bool, source: &Source<'_>) -> Vec<u32> {
+        let mut target = sk::Pixmap::new(40, 8).unwrap();
+        Raster::default().fill(&mut target, None, path, sk::Transform::identity(), rule, smooth, source);
+        pixels(&mut target).to_vec()
+    }
+
+    #[test]
+    fn whole_pixels_are_exact() {
+        let out = draw(&rect(3.0, 2.0, 34.0, 4.0), sk::FillRule::Winding, true, &Source::Solid(RED));
+        for (i, p) in out.iter().enumerate() {
+            let inside = (3..37).contains(&(i % 40)) && (2..6).contains(&(i / 40));
+            assert_eq!(*p, if inside { RED } else { 0 }, "pixel {i}");
+        }
+    }
+
+    #[test]
+    fn partial_pixels_get_their_share() {
+        let out = draw(&rect(1.25, 1.5, 2.0, 1.0), sk::FillRule::Winding, true, &Source::Solid(RED));
+        let alpha = |x: usize, y: usize| out[y * 40 + x] >> 24;
+        assert!(alpha(1, 1).abs_diff(96) <= 1, "{}", alpha(1, 1)); // 3/4 wide, 1/2 high
+        assert!(alpha(2, 1).abs_diff(128) <= 1);
+        assert!(alpha(3, 2).abs_diff(32) <= 1);
+        assert_eq!(alpha(4, 1), 0);
+    }
+
+    #[test]
+    fn shapes_past_every_edge_are_clipped() {
+        let out = draw(&rect(-1e7, -1e7, 2e7, 2e7), sk::FillRule::Winding, true, &Source::Solid(RED));
+        assert!(out.iter().all(|p| *p == RED));
+    }
+
+    #[test]
+    fn overlap_follows_the_fill_rule() {
+        let mut pb = sk::PathBuilder::new();
+        pb.push_rect(sk::Rect::from_xywh(0.0, 0.0, 10.0, 8.0).unwrap());
+        pb.push_rect(sk::Rect::from_xywh(4.0, 0.0, 10.0, 8.0).unwrap());
+        let path = pb.finish().unwrap();
+        for smooth in [true, false] {
+            let hole = draw(&path, sk::FillRule::EvenOdd, smooth, &Source::Solid(RED));
+            assert_eq!((hole[2], hole[6], hole[12]), (RED, 0, RED));
+            let full = draw(&path, sk::FillRule::Winding, smooth, &Source::Solid(RED));
+            assert_eq!((full[2], full[6], full[12]), (RED, RED, RED));
+        }
+    }
+
+    #[test]
+    fn a_circle_has_the_right_area() {
+        let path = sk::PathBuilder::from_circle(20.3, 4.1, 3.6).unwrap();
+        let out = draw(&path, sk::FillRule::Winding, true, &Source::Solid(RED));
+        let area = out.iter().map(|p| (p >> 24) as f32).sum::<f32>() / 255.0;
+        assert!((area - std::f32::consts::PI * 3.6 * 3.6).abs() < 0.5, "{area}");
+    }
+
+    #[test]
+    fn over_never_wraps() {
+        for s in [0x80FF_FFFF_u32, 0x8080_8080, 0xFE_FE_FE_FE, 0x01010101] {
+            for d in [0xFFFF_FFFF_u32, 0xFF00_FF00, 0] {
+                let got = over(s, d).to_le_bytes();
+                let k = 255 - (s >> 24);
+                for i in 0..4 {
+                    let want = (u32::from(s.to_le_bytes()[i]) + (u32::from(d.to_le_bytes()[i]) * k + 127) / 255).min(255);
+                    assert!(u32::from(got[i]).abs_diff(want) <= 2, "{s:x} over {d:x}: {got:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bitmaps_copy_clamp_and_repeat() {
+        let mut bitmap = sk::Pixmap::new(4, 2).unwrap();
+        for (i, p) in pixels(&mut bitmap).iter_mut().enumerate() {
+            *p = 0xFF00_0000 + i as u32;
+        }
+        let whole = rect(0.0, 0.0, 40.0, 8.0);
+        for smooth in [false, true] {
+            let fill = |repeat| {
+                let b = Bitmap::new(&bitmap, sk::Transform::from_translate(1.0, 0.0), smooth, repeat, 256, None).unwrap();
+                draw(&whole, sk::FillRule::Winding, true, &Source::Bitmap(&b))
+            };
+            let pad = fill(false);
+            assert_eq!(pad[..7], [0, 0, 1, 2, 3, 3, 3].map(|v| 0xFF00_0000 + v));
+            let tiled = fill(true);
+            assert_eq!(tiled[..7], [3, 0, 1, 2, 3, 0, 1].map(|v| 0xFF00_0000 + v));
+            assert_eq!(tiled[80..87], tiled[..7]);
+        }
+    }
+
+    #[test]
+    fn gradients_reach_both_ends() {
+        let color = |i: u32| 0xFF00_0000 | i;
+        // -1..1 mapped onto x 0..40.
+        let ts = sk::Transform::from_row(20.0, 0.0, 0.0, 20.0, 20.0, 0.0);
+        let whole = rect(0.0, 0.0, 40.0, 8.0);
+        for spread in [Spread::Pad, Spread::Reflect, Spread::Repeat] {
+            let g = Gradient::new(ts, None, spread, color).unwrap();
+            let out = draw(&whole, sk::FillRule::Winding, true, &Source::Gradient(&g));
+            for x in 0..40 {
+                let want = (x as f32 + 0.5) / 40.0 * 255.0;
+                assert!(((out[x] & 255) as f32 - want).abs() <= 1.0, "{x}: {:x} {want}", out[x]);
+            }
+        }
+        let g = Gradient::new(ts, Some(0.0), Spread::Pad, color).unwrap();
+        let out = draw(&whole, sk::FillRule::Winding, true, &Source::Gradient(&g));
+        assert!(out[20] & 255 < 10 && out[0] & 255 > 245);
+    }
+}

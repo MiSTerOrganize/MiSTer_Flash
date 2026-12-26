@@ -6,6 +6,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+bytemuck = "1"
 ruffle_render = { workspace = true }
 swf = { workspace = true }
 tiny-skia = { workspace = true }

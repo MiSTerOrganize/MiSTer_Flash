@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["render_tinyskia", "tools/swf2png"]
+members = ["render_tinyskia", "tools/swf2png", "tools/reftest"]
 
 [workspace.package]
 edition = "2024"

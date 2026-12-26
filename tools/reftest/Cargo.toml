@@ -1,0 +1,14 @@
+[package]
+name = "reftest"
+description = "Runs Ruffle's own regression tests with the tiny-skia renderer"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+ruffle_render_tinyskia = { path = "../../render_tinyskia" }
+ruffle_test_framework = { git = "https://github.com/ruffle-rs/ruffle", rev = "35881ef6ec73295f598d041e5e3f0678799e84d5", features = ["ruffle_video_software", "lzma"] }
+tiny-skia = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"] }
+anyhow = "1"
+env_logger = "0.11"

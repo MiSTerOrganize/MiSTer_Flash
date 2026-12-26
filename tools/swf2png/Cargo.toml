@@ -12,3 +12,4 @@ ruffle_render_tinyskia = { path = "../../render_tinyskia" }
 tiny-skia = { workspace = true }
 log = { workspace = true }
 env_logger = "0.11"
+libc = "0.2"
