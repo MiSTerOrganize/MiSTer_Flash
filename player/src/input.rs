@@ -12,6 +12,8 @@ pub mod pad {
     pub const UP: u32 = 1 << 3;
     pub const A: u32 = 1 << 4;
     pub const B: u32 = 1 << 5;
+    pub const X: u32 = 1 << 6;
+    pub const Y: u32 = 1 << 7;
     pub const PAUSE: u32 = 1 << 11;
 }
 

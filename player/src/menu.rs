@@ -35,7 +35,7 @@ pub struct State {
     pub controls: Controls,
 }
 
-pub const QUALITIES: [&str; 3] = ["Low", "Medium", "High"];
+pub const QUALITIES: [&str; 2] = ["Low", "High"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Outcome {
@@ -171,7 +171,7 @@ impl Menu {
                 0x16B => pad::LEFT,
                 0x174 => pad::RIGHT,
                 0x5A | 0x15A | 0x29 => pad::A,
-                0x76 | 0x66 => pad::B,
+                0x76 | 0x66 => pad::Y,
                 F11 => pad::PAUSE,
                 _ => 0,
             };
@@ -182,7 +182,7 @@ impl Menu {
         let count = self.rows(s).len();
         let outcome = if pressed & pad::PAUSE != 0 {
             Outcome::Close
-        } else if pressed & pad::B != 0 {
+        } else if pressed & (pad::X | pad::Y) != 0 {
             self.up_a_screen()
         } else if pressed & pad::UP != 0 {
             self.row = (self.row + count - 1) % count;
@@ -192,7 +192,7 @@ impl Menu {
             Outcome::None
         } else if pressed & (pad::LEFT | pad::RIGHT) != 0 {
             self.change(if pressed & pad::RIGHT != 0 { 1 } else { -1 }, s)
-        } else if pressed & pad::A != 0 {
+        } else if pressed & (pad::A | pad::B) != 0 {
             self.choose(s)
         } else {
             Outcome::None
@@ -206,7 +206,7 @@ impl Menu {
         match (self.screen, self.row) {
             (Screen::Options, 0) => s.volume = (s.volume as i32 + by * 10).clamp(0, 100) as u32,
             (Screen::Options, 1) if locked => return Outcome::Refused,
-            (Screen::Options, 1) => s.quality = (i32::from(s.quality) + by).clamp(0, 2) as u8,
+            (Screen::Options, 1) => s.quality = (i32::from(s.quality) + by).clamp(0, 1) as u8,
             (Screen::Options, 2) => s.fps = !s.fps,
             (Screen::Controls, 0) => self.player ^= 1,
             (Screen::Controls, 1..=11) if locked => return Outcome::Refused,
@@ -237,7 +237,7 @@ impl Menu {
             }
             (Screen::Options, 4) => return self.up_a_screen(),
             (Screen::Options, 0) => {}
-            (Screen::Options, 1) if s.mode == Mode::Idle && s.quality == 2 => s.quality = 0,
+            (Screen::Options, 1) if s.mode == Mode::Idle && s.quality == 1 => s.quality = 0,
             (Screen::Options, _) => return self.change(1, s),
             (Screen::Controls, 12) if s.mode != Mode::Idle => return Outcome::Refused,
             (Screen::Controls, 12) => s.controls.0[self.player] = Controls::default().0[self.player],
@@ -262,7 +262,7 @@ mod tests {
     use super::*;
 
     fn state(mode: Mode) -> State {
-        State { mode, volume: 100, fps: false, quality: 2, slot: 1, used: [false; 8], controls: Controls::default() }
+        State { mode, volume: 100, fps: false, quality: 1, slot: 1, used: [false; 8], controls: Controls::default() }
     }
 
     /// Presses buttons one after another; returns the last outcome.
@@ -314,7 +314,7 @@ mod tests {
         let (mut m, mut s) = (Menu::open(&Raw::default()), state(Mode::Recording));
         assert_eq!(press(&mut m, &mut s, &[DOWN, A, DOWN, LEFT]), Outcome::Refused);
         assert_eq!(press(&mut m, &mut s, &[DOWN, DOWN, A, DOWN, RIGHT]), Outcome::Refused);
-        assert_eq!((s.quality, &s.controls), (2, &Controls::default()));
+        assert_eq!((s.quality, &s.controls), (1, &Controls::default()));
     }
 
     #[test]

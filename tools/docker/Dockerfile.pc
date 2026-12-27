@@ -3,5 +3,5 @@
 # Java-based ActionScript compiler, so a JRE is required.
 FROM rust:1.100-bookworm
 RUN apt-get update \
- && apt-get install -y --no-install-recommends default-jre-headless \
+ && apt-get install -y --no-install-recommends default-jre-headless libclang-dev \
  && rm -rf /var/lib/apt/lists/*

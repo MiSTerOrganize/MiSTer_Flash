@@ -12,6 +12,7 @@
 //!   flash_recmode         REC or PLAY, with flash_recslot = 1 to 8
 
 mod backends;
+mod card;
 mod clock;
 mod fake;
 mod input;
@@ -94,7 +95,7 @@ fn load_settings(s: &mut State) {
         let Ok(value) = value.trim().parse::<u32>() else { continue };
         match name.trim() {
             "volume" => s.volume = value.min(100),
-            "quality" => s.quality = value.min(2) as u8,
+            "quality" => s.quality = value.min(1) as u8,
             _ => {}
         }
     }
@@ -157,10 +158,12 @@ impl Session {
                 .with_locale(Clocked(FixedOffset::east_opt(zone).unwrap_or(Utc.fix())))
                 .with_max_execution_duration(Duration::from_secs(15))
                 .with_movie(data)
-                .with_quality([StageQuality::Low, StageQuality::Medium, StageQuality::High][usize::from(s.quality)])
+                .with_quality([StageQuality::Low, StageQuality::High][usize::from(s.quality)])
                 .with_autoplay(true)
                 // Whatever the movie asks for, all of it has to be on the screen.
                 .with_scale_mode(StageScaleMode::ShowAll, true)
+                // What lies outside the stage stays hidden, as on a web page.
+                .with_letterbox(ruffle_core::config::Letterbox::On)
                 .build())
         })?;
         sound.wait();
@@ -225,6 +228,8 @@ struct App {
     old: Raw,
     /// Which pick of the MiSTer menu is being played.
     pick_time: Option<SystemTime>,
+    /// Another pick was made since; the card thread looks for one.
+    new_pick: Arc<AtomicBool>,
     /// For saving on the way out.
     player: Option<Arc<Mutex<Player>>>,
 }
@@ -270,6 +275,7 @@ impl App {
         if let Some(marker) = marker {
             mark(marker, "1");
         }
+        card::finish();
         std::process::exit(0)
     }
 
@@ -279,8 +285,12 @@ impl App {
     }
 
     fn picked_again(&self) -> bool {
-        let (time, path) = picked();
-        path.is_some() && time != self.pick_time
+        let (old, new) = (self.pick_time, self.new_pick.clone());
+        card::later(move || {
+            let (time, path) = picked();
+            new.store(path.is_some() && time != old, Ordering::Relaxed);
+        });
+        self.new_pick.load(Ordering::Relaxed)
     }
 
     /// Starts the movie over to record or play a slot.
@@ -403,7 +413,7 @@ impl App {
                 Ok(t) if t.id != movie.id => self.say(&format!("Needs {} - load it first", t.name), 6),
                 Ok(t) => {
                     (start, zone, rate) = (t.start, t.zone, t.rate);
-                    self.state.quality = t.quality.min(2);
+                    self.state.quality = t.quality.min(1);
                     self.state.controls = Controls::from_text(&t.controls);
                     saves = Saves::in_memory(t.saves.clone());
                     take = t;
@@ -609,7 +619,7 @@ impl App {
             }
         }
         if self.state.quality != quality {
-            let q = [StageQuality::Low, StageQuality::Medium, StageQuality::High][usize::from(self.state.quality)];
+            let q = [StageQuality::Low, StageQuality::High][usize::from(self.state.quality)];
             session.player.lock().unwrap().set_quality(q);
         }
         // The menu is still on the screen: put the movie back.
@@ -655,10 +665,25 @@ impl Timing {
 
 fn main() {
     tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
+        .with_writer(|| card::Log)
         .with_ansi(false)
         .with_max_level(tracing::Level::INFO)
         .init();
+    // Flash --what <files>: say what each would start, for checking a collection.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == "--what") {
+        let mut bad = 0;
+        for file in args {
+            match movie::Movie::open(file.as_ref()) {
+                Ok(m) => println!("{}\t{}", m.name, m.url),
+                Err(e) => {
+                    bad += 1;
+                    println!("{}\tFAILED: {e}", file.to_string_lossy());
+                }
+            }
+        }
+        std::process::exit(i32::from(bad > 0));
+    }
     unsafe { libc::signal(libc::SIGTERM, stop as extern "C" fn(libc::c_int) as libc::sighandler_t) };
     let fake = fake::Fake::from_env();
     if fake.is_none() {
@@ -675,7 +700,7 @@ fn main() {
         mode: Mode::Idle,
         volume: 100,
         fps: false,
-        quality: 2,
+        quality: 1,
         slot: 1,
         used: [false; take::SLOTS as usize],
         controls: Controls::default(),
@@ -695,6 +720,7 @@ fn main() {
         notice: None,
         old: Raw::default(),
         pick_time,
+        new_pick: Arc::default(),
         player: None,
         link,
     };

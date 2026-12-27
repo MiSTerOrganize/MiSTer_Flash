@@ -191,19 +191,23 @@ impl StorageBackend for Saves {
         let Some(dir) = &self.dir else { return true };
         let path = dir.join(file_name(name));
         let new = path.with_extension("new");
-        let written = std::fs::create_dir_all(dir)
-            .and_then(|()| std::fs::write(&new, pack(name, value)))
-            .and_then(|()| std::fs::rename(&new, &path));
-        if let Err(e) = &written {
-            tracing::error!("could not save {}: {e}", path.display());
-        }
-        written.is_ok()
+        let (dir, data) = (dir.clone(), pack(name, value));
+        crate::card::later(move || {
+            let written = std::fs::create_dir_all(dir)
+                .and_then(|()| std::fs::write(&new, data))
+                .and_then(|()| std::fs::rename(&new, &path));
+            if let Err(e) = written {
+                tracing::error!("could not save {}: {e}", path.display());
+            }
+        });
+        true
     }
 
     fn remove_key(&mut self, name: &str) {
         self.map.borrow_mut().remove(name);
         if let Some(dir) = &self.dir {
-            let _ = std::fs::remove_file(dir.join(file_name(name)));
+            let file = dir.join(file_name(name));
+            crate::card::later(move || drop(std::fs::remove_file(file)));
         }
     }
 }
@@ -301,6 +305,7 @@ mod tests {
         assert!(s.put(&long, b"two"));
         s.put("gone", b"3");
         s.remove_key("gone");
+        crate::card::finish();
         // Nothing outside the folder, whatever the name.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         let mut back = Saves::on_card(dir.clone());
@@ -308,8 +313,10 @@ mod tests {
         assert_eq!(back.get(&long).unwrap(), b"two");
         let mut take = Saves::in_memory(back.copy());
         take.put("gone", b"4");
+        crate::card::finish();
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         back.remove_key(&long);
+        crate::card::finish();
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -52,8 +52,17 @@ impl Site {
             }
             Site::Zip { archive, names } => {
                 let key = key(url);
+                // The address may say www. where the archive does not.
                 let www = key.strip_prefix("content/www.").map(|k| format!("content/{k}"));
-                let index = names.get(&key).or_else(|| names.get(&www?))?;
+                let index = std::iter::once(&key).chain(&www).find_map(|key| {
+                    // A folder means the page in it.
+                    let folder = key.trim_end_matches('/');
+                    names.get(key).or_else(|| {
+                        ["index.html", "index.htm", "index.php", "default.htm", "default.html"]
+                            .iter()
+                            .find_map(|page| names.get(&format!("{folder}/{page}")))
+                    })
+                })?;
                 let mut data = Vec::new();
                 archive.lock().unwrap().by_index(*index).ok()?.read_to_end(&mut data).ok()?;
                 Some(data)
@@ -62,13 +71,69 @@ impl Site {
     }
 }
 
+/// The movie on a web page, with the variables the page hands it.
+///
+/// About one Flashpoint entry in 23 starts from a page. This is not a browser:
+/// it takes the first address in quotes that ends in .swf and is in the ZIP.
+fn movie_on_page(page: &str, at: &Url, site: &Site, depth: u32) -> Option<(Url, Vec<u8>)> {
+    let page = page.replace("&amp;", "&").replace("\\/", "/");
+    let quoted = |text: &str| -> Vec<String> { text.split(['"', '\'']).map(|t| t.trim().to_owned()).collect() };
+    let words = quoted(&page);
+    let ends = |w: &str, end: &str| w.split(['?', '#']).next().unwrap_or("").to_lowercase().ends_with(end);
+    let vars = words.windows(3).find_map(|w| {
+        let before = w[0].to_lowercase();
+        // flashvars="..."  or  name="flashvars" value="..."
+        if before.ends_with("flashvars=") || before.ends_with("flashvars =") {
+            Some(w[1].clone())
+        } else if w[1].eq_ignore_ascii_case("flashvars") {
+            page.split(w[1].as_str()).nth(1).and_then(|rest| quoted(rest).get(2).cloned())
+        } else {
+            None
+        }
+    });
+    let vars = vars.filter(|v| v.contains('=') && v.len() < 0x10000);
+    // Installers that every page of the time carried.
+    let installer = |w: &str| w.to_lowercase().contains("expressinstall") || w.to_lowercase().contains("playerproductinstall");
+    let names = words.iter().filter(|w| !installer(w));
+    // Old embed code gives the name without its ending: 'src','game'.
+    let bare = words.windows(3).filter(|w| ["src", "movie"].contains(&w[0].to_lowercase().as_str()) && w[1] == ",")
+        .map(|w| format!("{}.swf", w[2]));
+    let swfs: Vec<String> = names.clone().filter(|w| ends(w, ".swf")).cloned().chain(bare).collect();
+    for name in swfs {
+        let Ok(mut url) = at.join(&name) else { continue };
+        if let Some(swf) = site.read(&url).filter(|d| is_swf(d)) {
+            if let Some(vars) = &vars {
+                let query = url.query().map_or(vars.clone(), |q| format!("{q}&{vars}"));
+                url.set_query(Some(&query));
+            }
+            return Some((url, swf));
+        }
+    }
+    // A page of frames.
+    if depth > 0 {
+        for name in names.filter(|w| ends(w, ".html") || ends(w, ".htm") || ends(w, ".php")) {
+            let Ok(url) = at.join(name) else { continue };
+            if url == *at {
+                continue;
+            }
+            if let Some(inner) = site.read(&url)
+                && let Some(found) = movie_on_page(&String::from_utf8_lossy(&inner), &url, site, depth - 1)
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 fn open_zip(path: &Path) -> Result<(Url, Vec<u8>, Site), String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut archive = Archive::new(BufReader::new(file)).map_err(|_| "it is not a ZIP, or it is damaged")?;
 
     // The address to start is not in Flashpoint's own ZIP; our downloader adds
-    // it as the ZIP's comment.
-    let start = String::from_utf8_lossy(archive.comment()).trim().to_owned();
+    // it as the first line of the ZIP's comment.
+    let comment = String::from_utf8_lossy(archive.comment()).into_owned();
+    let start = comment.lines().next().unwrap_or("").trim();
     let mut names = HashMap::new();
     let mut movies = Vec::new();
     for i in 0..archive.len() {
@@ -85,14 +150,25 @@ fn open_zip(path: &Path) -> Result<(Url, Vec<u8>, Site), String> {
         Some(rest) => format!("http://{rest}"),
         None => format!("http://localhost/{name}"),
     });
-    let url = Url::parse(&start).ok().filter(|u| u.has_host()).or_else(|| Url::parse(&guess?).ok());
-    let url = url.ok_or("there is no Flash movie in this ZIP")?;
+    let start = Url::parse(start).ok().filter(|u| u.has_host());
+    let guess = guess.and_then(|g| Url::parse(&g).ok());
     // A ZIP that is not Flashpoint's: everything is on one made-up site.
     if !names.keys().any(|n| n.starts_with("content/")) {
         names = names.into_iter().map(|(n, i)| (format!("content/localhost/{n}"), i)).collect();
     }
     let site = Site::Zip { archive: Mutex::new(archive), names };
-    let swf = site.read(&url).ok_or_else(|| format!("{url} is not in this ZIP"))?;
+    if let Some(url) = &start
+        && let Some(data) = site.read(url)
+    {
+        if is_swf(&data) {
+            return Ok((url.clone(), data, site));
+        }
+        if let Some((url, swf)) = movie_on_page(&String::from_utf8_lossy(&data), url, &site, 2) {
+            return Ok((url, swf, site));
+        }
+    }
+    let url = guess.ok_or("there is no Flash movie in this ZIP")?;
+    let swf = site.read(&url).ok_or("the movie in this ZIP cannot be read")?;
     Ok((url, swf, site))
 }
 
@@ -173,5 +249,33 @@ mod tests {
             assert!(read(bad).is_none(), "{bad}");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn starts(files: &[(&str, &[u8])], comment: &str, name: &str) -> String {
+        let p = zip(files, comment, name);
+        let m = Movie::open(&p).map(|m| m.url.to_string()).unwrap_or_else(|e| e);
+        std::fs::remove_file(p).unwrap();
+        m
+    }
+
+    #[test]
+    fn finds_the_movie_on_a_page() {
+        let two: [(&str, &[u8]); 2] = [("content/a.com/g/game.swf", b"FWS1"), ("content/a.com/z.swf", b"FWSbigger")];
+        let with = |page: &'static str| [two[0], two[1], ("content/a.com/g/play.html", page.as_bytes())];
+        let at = "http://a.com/g/play.html";
+        assert_eq!(starts(&with("<embed src=\"game.swf?x=1\" flashvars=\"a=1&amp;b=2\">"), at, "p1"),
+            "http://a.com/g/game.swf?x=1&a=1&b=2");
+        assert_eq!(starts(&with("<param name='FlashVars' value='lang=en'><param name='movie' value='/g/game.swf'>"), at, "p2"),
+            "http://a.com/g/game.swf?lang=en");
+        assert_eq!(starts(&with("AC_FL_RunContent('width','5','src','game','quality','high')"), at, "p3"),
+            "http://a.com/g/game.swf");
+        assert_eq!(starts(&with("swfobject.embedSWF(\"game.swf\", \"x\", \"9\", \"expressInstall.swf\")"), at, "p4"),
+            "http://a.com/g/game.swf");
+        // A page in a page, the folder's own page, and nothing to be found.
+        let frames = [two[0], two[1], ("content/a.com/index.html", b"<frame src=\"g/play.html\">" as &[u8]),
+            ("content/a.com/g/play.html", b"<embed src='game.swf'>")];
+        assert_eq!(starts(&frames, "http://www.a.com/", "p5"), "http://www.a.com/g/game.swf");
+        assert_eq!(starts(&two, "http://a.com/g/game.swf\nTORRENTZIPPED-1234ABCD", "p7"), "http://a.com/g/game.swf");
+        assert_eq!(starts(&with("<p>gone</p>"), at, "p6"), "http://a.com/z.swf");
     }
 }

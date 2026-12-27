@@ -282,7 +282,7 @@ mod tests {
     fn sample() -> (Take, Vec<Raw>) {
         let mut take = Take {
             id: "1234-5".into(), name: "Game".into(), start: 1_700_000_000_000_000_000,
-            zone: -18_000, rate: 32_070, quality: 2, controls: "1 A = Space\n".into(),
+            zone: -18_000, rate: 32_070, quality: 1, controls: "1 A = Space\n".into(),
             saves: [("a/b".into(), vec![1, 2, 3])].into(), ..Take::default()
         };
         let steps: Vec<Raw> = (0..500u32).map(|i| Raw {

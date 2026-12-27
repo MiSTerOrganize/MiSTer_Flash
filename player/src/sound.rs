@@ -11,8 +11,10 @@ use ruffle_core::backend::audio::AudioMixerProxy;
 
 use crate::link::Link;
 
-/// Keep about a thirtieth of a second in hand.
+/// Keep about a thirtieth of a second in hand. A movie that runs dry gets more,
+/// up to a twelfth: its slow pictures take that long to draw.
 const PRIME: u32 = 1066;
+const PRIME_MOST: u32 = 2666;
 
 enum Job {
     Start(AudioMixerProxy),
@@ -50,6 +52,7 @@ impl SoundThread {
                 }
                 let mut mixer: Option<AudioMixerProxy> = None;
                 let mut buffer = Vec::new();
+                let mut hold = PRIME / 2; // the first fill makes it PRIME
                 loop {
                     match inbox.recv_timeout(Duration::from_millis(30)) {
                         Ok(Job::Start(m)) => mixer = Some(m),
@@ -60,7 +63,7 @@ impl SoundThread {
                                 m.mix(&mut buffer);
                             }
                             let _ = finished.send(());
-                            play(&link, &buffer, level.load(Ordering::Relaxed));
+                            play(&link, &buffer, level.load(Ordering::Relaxed), &mut hold);
                         }
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => return,
@@ -90,18 +93,19 @@ impl SoundThread {
     }
 }
 
-fn play(link: &Link, samples: &[i16], volume: u32) {
+fn play(link: &Link, samples: &[i16], volume: u32, hold: &mut u32) {
     let level = link.audio_level();
     if level == 0 {
-        link.push_audio(std::iter::repeat_n([0, 0], PRIME as usize));
+        *hold = (*hold + PRIME / 2).min(PRIME_MOST);
+        link.push_audio(std::iter::repeat_n([0, 0], *hold as usize));
     }
     // The movie's clock and the sound chip's are not quite the same: leave out
     // or repeat a sample now and then.
     let frames = samples.as_chunks::<2>().0;
     let scaled = frames.iter().map(|f| f.map(|s| (i32::from(s) * volume as i32 / 100) as i16));
-    if level > PRIME * 3 / 2 {
+    if level > *hold * 3 / 2 {
         link.push_audio(scaled.skip(2));
-    } else if level != 0 && level < PRIME / 2 {
+    } else if level != 0 && level < *hold / 2 {
         let again = frames.first().map(|f| f.map(|s| (i32::from(s) * volume as i32 / 100) as i16));
         link.push_audio(again.into_iter().chain(scaled));
     } else {
