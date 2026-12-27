@@ -56,14 +56,13 @@ On an Xbox pad:
 | X | Z | R |
 | Y | X | T |
 | LB | Shift | Q |
-| RB | Mouse click | E |
+| RB | - | E |
 | View | Enter | Tab |
 | Menu | Pause menu | Pause menu |
-| Right stick | Moves the pointer | |
 
-With the pointer on something that can be clicked, **A** clicks it as well.
+**Games made for a mouse:** plug in a USB mouse, or set **Stick pointer** to Slow, Normal or Fast in the pause menu under **Options**, **Controls**. The right stick then moves a pointer and RB clicks; A clicks as well when the pointer is on something that can be clicked. It is off at first, and is remembered for each game.
 
-Change them in the pause menu under **Options**, **Controls**, which also has the speed of the pointer. There the buttons go by their place on a Super Nintendo pad: Xbox A is B, B is A, X is Y and Y is X. A mouse and a keyboard work as on a PC; **F11** opens the pause menu.
+Change the buttons in the pause menu under **Options**, **Controls**. There the buttons go by their place on a Super Nintendo pad: Xbox A is B, B is A, X is Y and Y is X. A mouse and a keyboard work as on a PC; **F11** opens the pause menu.
 
 Some games come with their own controls:
 

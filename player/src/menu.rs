@@ -91,9 +91,10 @@ impl Menu {
             Screen::Controls => {
                 rows.push(format!("Pad     {}", self.player + 1));
                 for (name, action) in BUTTONS.iter().zip(s.controls.keys[self.player]) {
-                    rows.push(format!("{name:<7} {}", action.name()));
+                    let off = s.controls.speed == 0 && matches!(action, Action::Click | Action::RightClick);
+                    rows.push(format!("{name:<7} {}{}", action.name(), if off { " (off)" } else { "" }));
                 }
-                rows.push(format!("Pointer {}", SPEEDS[usize::from(s.controls.speed)]));
+                rows.push(format!("Stick pointer {}", SPEEDS[usize::from(s.controls.speed)]));
                 rows.extend(["Reset to Default".into(), "Back".into()]);
             }
             Screen::Recording => match s.mode {

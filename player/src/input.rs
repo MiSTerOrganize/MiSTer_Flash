@@ -119,12 +119,13 @@ impl Action {
 pub const BUTTONS: [&str; 11] =
     ["Right", "Left", "Down", "Up", "A", "B", "X", "Y", "L", "R", "Select"];
 
-pub const SPEEDS: [&str; 3] = ["Slow", "Normal", "Fast"];
+pub const SPEEDS: [&str; 4] = ["Off", "Slow", "Normal", "Fast"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Controls {
     pub keys: [[Action; 11]; 2],
-    /// How fast a stick moves the pointer: one of SPEEDS.
+    /// How fast the right stick moves the pointer: one of SPEEDS. Off, which it
+    /// is at first, means that a pad does not point or click at all.
     pub speed: u8,
     /// The movie is one that has its own pad controls.
     pub game: Option<&'static Game>,
@@ -137,7 +138,7 @@ impl Default for Controls {
             set(["Right", "Left", "Down", "Up", "Ctrl", "Space", "X", "Z", "Shift", "Click", "Enter"]),
             set(["D", "A", "S", "W", "G", "F", "T", "R", "Q", "E", "Tab"]),
         ];
-        Controls { keys, speed: 1, game: None }
+        Controls { keys, speed: 0, game: None }
     }
 }
 
@@ -156,7 +157,7 @@ impl Controls {
                 text += &format!("{} {name} = {}\n", p + 1, action.name());
             }
         }
-        text + &format!("Pointer = {}\n", SPEEDS[usize::from(self.speed)])
+        text + &format!("Stick pointer = {}\n", SPEEDS[usize::from(self.speed)])
     }
 
     #[cfg(test)]
@@ -168,7 +169,7 @@ impl Controls {
     pub fn changed(mut self, text: &str) -> Self {
         for line in text.lines() {
             let Some((button, action)) = line.split_once(" = ") else { continue };
-            if button == "Pointer" {
+            if button == "Stick pointer" {
                 self.speed = SPEEDS.iter().position(|s| *s == action.trim()).map_or(self.speed, |s| s as u8);
             }
             let Some((player, button)) = button.split_once(' ') else { continue };
@@ -201,6 +202,8 @@ pub struct Translator {
     pub pointer: (f64, f64),
     /// The pointer has been used, so it is worth drawing.
     pub pointer_used: bool,
+    /// A pad used it last, not a mouse.
+    by_pad: bool,
 }
 
 impl Translator {
@@ -215,6 +218,7 @@ impl Translator {
             a_down: false,
             pointer: (f64::from(STAGE.0) / 2.0, f64::from(STAGE.1) / 2.0),
             pointer_used: false,
+            by_pad: false,
         }
     }
 
@@ -253,8 +257,14 @@ impl Translator {
         // Pointer first, so a click lands where the pointer has got to.
         // Pixels a step at the edge; the stage is 293 wide. Slower on something
         // that can be clicked, so that it is easy to stop there.
-        let edge = [2.0, 3.2, 5.0][usize::from(controls.speed)] * if hand { 0.5 } else { 1.0 };
+        let points = controls.speed != 0;
+        let edge = [0.0, 2.0, 3.2, 5.0][usize::from(controls.speed)] * if hand { 0.5 } else { 1.0 };
         let [rx, ry] = [raw.sticks[2], raw.sticks[3]].map(|v| games::push(v) * edge);
+        if raw.mouse != [0, 0] || raw.buttons != 0 {
+            self.by_pad = false;
+        } else if rx != 0.0 || ry != 0.0 {
+            self.by_pad = true;
+        }
         let dx = rx + f64::from(raw.mouse[0]) * 0.5;
         let dy = ry + f64::from(raw.mouse[1]) * 0.5;
         if dx != 0.0 || dy != 0.0 {
@@ -279,18 +289,20 @@ impl Translator {
         let mut actions = Vec::new();
         for (set, pad) in controls.keys.iter().zip(raw.pads) {
             for (b, action) in set.iter().enumerate() {
-                if pad >> b & 1 != 0 && *action != Action::None {
+                let clicks = matches!(action, Action::Click | Action::RightClick);
+                if pad >> b & 1 != 0 && *action != Action::None && (points || !clicks) {
                     actions.push(*action);
                 }
             }
         }
         // Xbox A also clicks what the pointer is on.
         let a = raw.pads[0] & pad::B != 0;
-        self.on_button = a && if self.a_down { self.on_button } else { hand && self.pointer_used };
+        self.on_button = a && if self.a_down { self.on_button } else { points && hand && self.pointer_used };
         self.a_down = a;
         if self.on_button && !actions.contains(&Action::Click) {
             actions.push(Action::Click);
         }
+        self.by_pad |= actions.contains(&Action::Click);
         let old = std::mem::replace(&mut self.actions, actions.clone());
         let missing = |from: &[Action], other: &[Action]| {
             let mut other = other.to_vec();
@@ -311,6 +323,11 @@ impl Translator {
                     Action::None | Action::Game => {}
                 }
             }
+        }
+
+        // Switched off in the menu: it goes away.
+        if !points && self.by_pad {
+            self.pointer_used = false;
         }
 
         // Keyboard. A repeated press types again but does not press again.
@@ -378,17 +395,38 @@ mod tests {
     fn only_the_right_stick_moves_the_pointer() {
         let mut t = Translator::new();
         let at = t.pointer;
-        t.step(&Raw { sticks: [127, 127, 0, 0], ..Raw::default() }, &Controls::default(), false);
+        let on = Controls { speed: 2, ..Controls::default() };
+        t.step(&Raw { sticks: [127, 127, 0, 0], ..Raw::default() }, &on, false);
         assert_eq!(t.pointer, at);
-        t.step(&Raw { sticks: [0, 0, 127, 0], ..Raw::default() }, &Controls::default(), false);
-        assert!(t.pointer.0 > at.0);
+        t.step(&Raw { sticks: [0, 0, 127, 0], ..Raw::default() }, &on, false);
+        assert!(t.pointer.0 > at.0 && t.pointer_used);
+        // Off: it goes away, and the click button lets go.
+        let bumper = Raw { pads: [1 << 9, 0], ..Raw::default() };
+        assert_eq!(t.step(&bumper, &on, false).len(), 1);
+        assert_eq!(t.step(&bumper, &Controls::default(), false).len(), 1);
+        assert!(!t.pointer_used);
+    }
+
+    #[test]
+    fn a_pad_does_not_point_or_click_at_first() {
+        let (mut t, c) = (Translator::new(), Controls::default());
+        let at = t.pointer;
+        for pads in [[1 << 9, 0], [0, 0]] {
+            assert!(t.step(&Raw { pads, sticks: [0, 0, 127, 127], ..Raw::default() }, &c, true).is_empty());
+        }
+        assert!(t.pointer == at && !t.pointer_used);
+        // A mouse still does, and what an older version wrote changes nothing.
+        assert_eq!(t.step(&Raw { mouse: [9, 0], buttons: 1, ..Raw::default() }, &c, false).len(), 2);
+        assert!(t.pointer_used);
+        assert_eq!(Controls::from_text("Pointer = Fast\n"), c);
+        assert_eq!(Controls::from_text("Stick pointer = Fast\n").speed, 3);
     }
 
     #[test]
     fn xbox_a_clicks_what_the_pointer_is_on() {
         let clicks = |hand: bool, moved: bool| {
             let mut t = Translator::new();
-            let c = Controls::default();
+            let c = Controls { speed: 2, ..Controls::default() };
             if moved {
                 t.step(&Raw { sticks: [0, 0, 127, 0], ..Raw::default() }, &c, false);
             }
