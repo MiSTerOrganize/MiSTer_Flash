@@ -20,8 +20,6 @@ pub struct Game {
     /// Changes to the usual controls, as in controls.txt.
     pub controls: &'static str,
     pub presses: &'static [Press],
-    pub slides: &'static [Slide],
-    pub nudges: &'static [Nudge],
     pub rows: &'static [Row],
 }
 
@@ -47,47 +45,21 @@ pub struct Press {
     pub when: Option<(&'static str, u16)>,
 }
 
-/// A handle that the right stick moves sideways, `speed` pixels a step at the edge.
-#[derive(Debug, PartialEq)]
-pub struct Slide {
-    pub clip: &'static str,
-    pub ends: (f64, f64),
-    pub speed: f64,
-}
-
-/// A handle that a button moves by a fixed amount, again and again while held.
-#[derive(Debug, PartialEq)]
-pub struct Nudge {
-    pub button: u32,
-    pub clip: &'static str,
-    pub ends: (f64, f64),
-    pub by: f64,
-}
-
 const HANDLE: (f64, f64) = (5.0, 105.0);
 
 pub const GAMES: [Game; 2] = [
-    Game { name: "alienhominid", controls: "1 B = S\n1 Y = A", presses: &[], slides: &[], nudges: &[], rows: &[] },
+    Game { name: "alienhominid", controls: "1 B = S\n1 Y = A", presses: &[], rows: &[] },
     // The Halo 3 bonus disc is said to work like this: up and down pick a slider or the button,
     // left and right change it, Xbox A launches. A also takes the launch back
-    // and goes on when the level is done. Short cuts: right stick for the
-    // grenades, L and R for how many.
+    // and goes on when the level is done.
     Game {
         name: "warthoglaunch",
-        controls: "1 Right = None\n1 Left = None\n1 Down = None\n1 Up = None\n1 B = Game\n1 Y = Game\n1 L = Game\n1 R = Game",
+        controls: "1 Right = None\n1 Left = None\n1 Down = None\n1 Up = None\n1 B = Game",
         presses: &[
             Press { button: pad::B, at: (475.0, 610.0), when: Some(("next_level", 2)) },
             Press { button: pad::B, at: (410.0, 610.0), when: None },
-            Press { button: pad::Y, at: (410.0, 610.0), when: None },
-        ],
-        slides: &[
-            Slide { clip: "pile_placement.marker", ends: HANDLE, speed: 1.0 },
         ],
         // One grenade is five pixels.
-        nudges: &[
-            Nudge { button: pad::L, clip: "n_grenades.marker", ends: HANDLE, by: -5.0 },
-            Nudge { button: pad::R, clip: "n_grenades.marker", ends: HANDLE, by: 5.0 },
-        ],
         rows: &[
             Row { clip: Some("hog_placement.marker"), ends: HANDLE, by: 0.0, frame: [12.0, 594.0, 218.0, 36.0] },
             Row { clip: Some("pile_placement.marker"), ends: HANDLE, by: 0.0, frame: [240.0, 592.0, 116.0, 20.0] },
@@ -136,8 +108,6 @@ pub struct Pad {
     held: [u32; 32],
     /// The mouse button is down here, and for how many more steps.
     down: Option<((f64, f64), u32)>,
-    /// What is left of movements smaller than a twip.
-    rest: Vec<f64>,
     /// The row that is picked, and what is left of its movement.
     row: usize,
     row_rest: f64,
@@ -159,14 +129,6 @@ impl Pad {
         }
 
         let mut moves: Vec<(&str, (f64, f64), f64)> = Vec::new();
-        self.rest.resize(game.slides.len(), 0.0);
-        for (slide, rest) in game.slides.iter().zip(&mut self.rest) {
-            *rest += push(raw.sticks[2]) * slide.speed;
-            let whole = whole_twips(rest);
-            if whole != 0.0 {
-                moves.push((slide.clip, slide.ends, whole));
-            }
-        }
         if !game.rows.is_empty() {
             let [x, y] = [raw.sticks[0], raw.sticks[1]];
             // A stick pushed mostly sideways changes, mostly up or down picks.
@@ -189,12 +151,6 @@ impl Pad {
                 } else if repeats(self.held[if side > 0.0 { 0 } else { 1 }]) {
                     moves.push((clip, row.ends, side * row.by));
                 }
-            }
-        }
-        for nudge in game.nudges.iter().filter(|n| ours(n.button)) {
-            let held = self.held[nudge.button.trailing_zeros() as usize];
-            if repeats(held) {
-                moves.push((nudge.clip, nudge.ends, nudge.by));
             }
         }
 

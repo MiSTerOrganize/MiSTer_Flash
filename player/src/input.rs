@@ -15,8 +15,6 @@ pub mod pad {
     pub const B: u32 = 1 << 5;
     pub const X: u32 = 1 << 6;
     pub const Y: u32 = 1 << 7;
-    pub const L: u32 = 1 << 8;
-    pub const R: u32 = 1 << 9;
     pub const PAUSE: u32 = 1 << 11;
 }
 
@@ -256,8 +254,7 @@ impl Translator {
         // Pixels a step at the edge; the stage is 293 wide. Slower on something
         // that can be clicked, so that it is easy to stop there.
         let edge = [2.0, 3.2, 5.0][usize::from(controls.speed)] * if hand { 0.5 } else { 1.0 };
-        let taken = controls.game.is_some_and(|g| !g.slides.is_empty());
-        let [rx, ry] = [raw.sticks[2], raw.sticks[3]].map(|v| if taken { 0.0 } else { games::push(v) * edge });
+        let [rx, ry] = [raw.sticks[2], raw.sticks[3]].map(|v| games::push(v) * edge);
         let dx = rx + f64::from(raw.mouse[0]) * 0.5;
         let dy = ry + f64::from(raw.mouse[1]) * 0.5;
         if dx != 0.0 || dy != 0.0 {
