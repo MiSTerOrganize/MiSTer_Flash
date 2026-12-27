@@ -1,0 +1,30 @@
+[package]
+name = "flash_player"
+description = "The Flash core's player: Ruffle, linked to the FPGA through DDR3"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "Flash"
+path = "src/main.rs"
+
+[dependencies]
+ruffle_core = { workspace = true, features = ["audio", "mp3", "aac", "nellymoser", "lzma", "jpegxr", "default_font", "default_compatibility_rules"] }
+ruffle_render = { workspace = true }
+ruffle_render_tinyskia = { path = "../render_tinyskia" }
+ruffle_video_software = { workspace = true }
+swf = { workspace = true }
+tiny-skia = { workspace = true }
+log = { workspace = true }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+libc = "0.2"
+flate2 = "1"
+url = "2"
+percent-encoding = "2"
+indexmap = "2"
+async-channel = "2"
+encoding_rs = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
