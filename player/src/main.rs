@@ -119,6 +119,16 @@ fn save_settings(s: &State) {
     }
 }
 
+/// Also if some of it is not UTF-8. None if there is no such file.
+fn read_text(file: &Path) -> Option<String> {
+    std::fs::read(file).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// The player's own controls for a movie.
+fn own_controls(movie: &Movie) -> PathBuf {
+    root("config/Flash").join(format!("{}.txt", movie.name))
+}
+
 //---------------------------------------------------------------------- .s0
 
 /// Where the MiSTer menu writes the picked file, and when it last did.
@@ -390,10 +400,7 @@ impl App {
 
     fn run(&mut self, movie: &Movie) -> ! {
         let dir = root("saves/Flash").join(&movie.name);
-        let controls_file = dir.join("controls.txt");
-        self.state.usual = Controls::for_movie(&movie.name);
-        self.state.controls =
-            self.state.usual.clone().changed(&std::fs::read_to_string(&controls_file).unwrap_or_default());
+        self.load_controls(movie, &dir.join("controls.txt"));
 
         let mut start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
         if let Some(s) = std::env::var("FLASH_START").ok().and_then(|s| s.parse::<u64>().ok()) {
@@ -438,7 +445,7 @@ impl App {
                 Ok(t) => {
                     (start, zone, rate) = (t.start, t.zone, t.rate);
                     self.state.quality = t.quality.min(1);
-                    self.state.controls = self.state.usual.clone().changed(&t.controls);
+                    self.state.controls = Controls::default().changed(&t.controls);
                     saves = Saves::in_memory(t.saves.clone());
                     take = t;
                     self.state.mode = Mode::Playing;
@@ -493,7 +500,7 @@ impl App {
                 ignored = raw.pads;
             }
             if pause {
-                raw = self.pause(movie, &controls_file, &mut session, &mut take, &path, raw, &mut late_keys);
+                raw = self.pause(movie, &mut session, &mut take, &path, raw, &mut late_keys);
                 ignored = raw.pads;
                 fps_from = now_ns();
                 drawn = 0;
@@ -603,13 +610,64 @@ impl App {
         }
     }
 
+    /// The movie's controls: the usual ones, then what layouts.txt has for it,
+    /// then the player's own file. `old` is where that was before.
+    fn load_controls(&mut self, movie: &Movie, old: &Path) {
+        let layouts = read_text(&root("config/Flash/layouts.txt"));
+        let usual = Controls::for_movie(layouts.as_deref().unwrap_or(games::LAYOUTS), &movie.name);
+        self.state.controls = usual.clone().changed(&read_text(&own_controls(movie)).unwrap_or_default());
+        self.state.usual = usual;
+        if let Some(text) = read_text(old) {
+            if !own_controls(movie).exists() {
+                let usual = self.state.usual.clone();
+                let before = std::mem::replace(&mut self.state.controls, usual.changed(&input::from_old(&text)));
+                if !self.write_controls(movie, &before) {
+                    return;
+                }
+            }
+            let _ = std::fs::remove_file(old);
+        }
+    }
+
+    /// Writes the player's own controls if they are not as `before`.
+    fn write_controls(&self, movie: &Movie, before: &Controls) -> bool {
+        if self.state.controls == *before {
+            return true;
+        }
+        let file = own_controls(movie);
+        let text = self.state.controls.own_text(&self.state.usual, &read_text(&file).unwrap_or_default());
+        let done = if text.is_empty() {
+            match std::fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        } else {
+            // Not over the old one: someone may have written it by hand.
+            let new = file.with_file_name("controls.new");
+            std::fs::create_dir_all(root("config/Flash"))
+                .and_then(|()| std::fs::write(&new, text))
+                .and_then(|()| std::fs::rename(&new, &file))
+        };
+        if let Err(e) = &done {
+            tracing::error!("controls not saved: {e}");
+        }
+        done.is_ok()
+    }
+
+    fn save_changes(&self, movie: &Movie, before: &mut Controls) {
+        save_settings(&self.state);
+        if self.write_controls(movie, before) {
+            before.clone_from(&self.state.controls);
+        }
+    }
+
     /// The pause menu; returns the input it closed with.
     #[expect(clippy::too_many_arguments)]
-    fn pause(&mut self, movie: &Movie, controls_file: &Path, session: &mut Session, take: &mut Take,
+    fn pause(&mut self, movie: &Movie, session: &mut Session, take: &mut Take,
         path: &Path, raw: Raw, late_keys: &mut Vec<u16>) -> Raw {
         self.sound.wait();
         let mut menu = Menu::open(&raw);
-        let (before, quality) = (self.state.controls.clone(), self.state.quality);
+        let (mut before, quality) = (self.state.controls.clone(), self.state.quality);
         for n in 1..=take::SLOTS {
             self.state.used[n as usize - 1] = take::path(&replays(), &movie.name, n).exists();
         }
@@ -627,9 +685,11 @@ impl App {
             }
             let (_, raw, requests) = self.wait();
             if requests.reset {
+                self.save_changes(movie, &mut before);
                 self.leave(Some("flash_reset_marker"));
             }
             if requests.play {
+                self.save_changes(movie, &mut before);
                 self.try_play(movie);
             }
             late_keys.extend(raw.keys.iter().filter(|k| **k & 0x200 == 0));
@@ -637,6 +697,10 @@ impl App {
             self.old = raw.clone();
             redraw = drawn | self.notice_over() | requests.play | (slot != self.state.slot);
             slot = self.state.slot;
+            // Most of these restart the program.
+            if !matches!(outcome, Outcome::None | Outcome::Refused | Outcome::SlotChanged) {
+                self.save_changes(movie, &mut before);
+            }
             match outcome {
                 Outcome::None => {}
                 Outcome::Close => break raw,
@@ -661,14 +725,6 @@ impl App {
             }
             self.sound.volume.store(self.state.volume, Ordering::Relaxed);
         };
-        save_settings(&self.state);
-        if self.state.controls != before {
-            let written = controls_file.parent().map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|()| std::fs::write(controls_file, self.state.controls.to_text()));
-            if let Err(e) = written {
-                tracing::error!("controls not saved: {e}");
-            }
-        }
         if self.state.quality != quality {
             let q = [StageQuality::Low, StageQuality::High][usize::from(self.state.quality)];
             session.player.lock().unwrap().set_quality(q);

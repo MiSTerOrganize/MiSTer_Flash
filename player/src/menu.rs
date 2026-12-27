@@ -37,6 +37,9 @@ pub struct State {
     pub usual: Controls,
 }
 
+/// The controls page's rows, as places in BUTTONS: Up Down Left Right A B X Y ...
+const SHOWN: [usize; 11] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10];
+
 pub const QUALITIES: [&str; 2] = ["Low", "High"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -90,7 +93,8 @@ impl Menu {
             ]),
             Screen::Controls => {
                 rows.push(format!("Pad     {}", self.player + 1));
-                for (name, action) in BUTTONS.iter().zip(s.controls.keys[self.player]) {
+                for b in SHOWN {
+                    let (name, action) = (BUTTONS[b], s.controls.keys[self.player][b]);
                     let off = s.controls.speed == 0 && matches!(action, Action::Click | Action::RightClick);
                     rows.push(format!("{name:<7} {}{}", action.name(), if off { " (off)" } else { "" }));
                 }
@@ -215,7 +219,7 @@ impl Menu {
             (Screen::Controls, 0) => self.player ^= 1,
             (Screen::Controls, 1..=12) if locked => return Outcome::Refused,
             (Screen::Controls, row @ 1..=11) => {
-                let action: &mut Action = &mut s.controls.keys[self.player][row - 1];
+                let action: &mut Action = &mut s.controls.keys[self.player][SHOWN[row - 1]];
                 *action = action.step(by);
             }
             (Screen::Controls, 12) => {
@@ -250,6 +254,7 @@ impl Menu {
             (Screen::Controls, 13) => {
                 s.controls.keys[self.player] = s.usual.keys[self.player];
                 s.controls.speed = s.usual.speed;
+                s.controls.layout = s.usual.layout.clone();
             }
             (Screen::Controls, 14) => return self.up_a_screen(),
             (Screen::Controls, _) => return self.change(1, s),
@@ -325,6 +330,21 @@ mod tests {
         assert_eq!(press(&mut m, &mut s, &[DOWN, A, DOWN, LEFT]), Outcome::Refused);
         assert_eq!(press(&mut m, &mut s, &[DOWN, DOWN, A, DOWN, RIGHT]), Outcome::Refused);
         assert_eq!((s.quality, &s.controls), (1, &Controls::default()));
+    }
+
+    #[test]
+    fn a_row_changes_the_button_it_names() {
+        for row in 1..=11 {
+            let (mut m, mut s) = (Menu::open(&Raw::default()), state(Mode::Idle));
+            m.go(Screen::Controls, row);
+            let before = m.rows(&s);
+            m.change(1, &mut s);
+            let after = m.rows(&s);
+            let differ: Vec<usize> = (0..after.len()).filter(|i| before[*i] != after[*i]).collect();
+            assert_eq!(differ, [row]);
+            let text = s.controls.own_text(&s.usual, "");
+            assert!(text.contains(&format!("\n{} = ", after[row].split(' ').next().unwrap())));
+        }
     }
 
     #[test]

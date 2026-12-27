@@ -2,10 +2,11 @@
 
 use ruffle_core::events::{MouseButton, MouseWheelDelta, PlayerEvent};
 
-use crate::games::{self, Game};
+use crate::games::{self, Layout, Press, Row};
 use crate::keys;
 
-/// Pad bits, in the order the core's CONF_STR lists its buttons.
+/// Pad bits, in the order the core's CONF_STR lists its buttons. The names are
+/// that list's, by the place on a Super Nintendo pad: B is Xbox A, Y is Xbox X.
 pub mod pad {
     pub const RIGHT: u32 = 1 << 0;
     pub const LEFT: u32 = 1 << 1;
@@ -72,7 +73,7 @@ pub enum Action {
     Key(u8),
     Click,
     RightClick,
-    /// What `games.rs` says; only games in its table have it.
+    /// It clicks a place, which is in the layout.
     Game,
 }
 
@@ -88,13 +89,9 @@ impl Action {
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "None" => Action::None,
-            "Click" => Action::Click,
-            "Right Click" => Action::RightClick,
-            "Game" => Action::Game,
-            _ => Action::Key(keys::by_name(name)?),
-        })
+        let is = |n: &str| n.eq_ignore_ascii_case(name);
+        [Action::None, Action::Click, Action::RightClick].into_iter().find(|a| is(a.name()))
+            .or_else(|| keys::KEYS.iter().position(|k| is(k.name)).map(|i| Action::Key(i as u8)))
     }
 
     /// The next one (or the one before) in the controls page.
@@ -115,9 +112,9 @@ impl Action {
     }
 }
 
-/// Buttons that can be set, with their pad bit.
+/// Buttons that can be set, in the order of their pad bits, by their Xbox names.
 pub const BUTTONS: [&str; 11] =
-    ["Right", "Left", "Down", "Up", "A", "B", "X", "Y", "L", "R", "Select"];
+    ["Right", "Left", "Down", "Up", "B", "A", "Y", "X", "LB", "RB", "View"];
 
 pub const SPEEDS: [&str; 4] = ["Off", "Slow", "Normal", "Fast"];
 
@@ -127,8 +124,7 @@ pub struct Controls {
     /// How fast the right stick moves the pointer: one of SPEEDS. Off, which it
     /// is at first, means that a pad does not point or click at all.
     pub speed: u8,
-    /// The movie is one that has its own pad controls.
-    pub game: Option<&'static Game>,
+    pub layout: Layout,
 }
 
 impl Default for Controls {
@@ -138,54 +134,131 @@ impl Default for Controls {
             set(["Right", "Left", "Down", "Up", "Ctrl", "Space", "X", "Z", "Shift", "Click", "Enter"]),
             set(["D", "A", "S", "W", "G", "F", "T", "R", "Q", "E", "Tab"]),
         ];
-        Controls { keys, speed: 0, game: None }
+        Controls { keys, speed: 0, layout: Layout::default() }
     }
 }
 
 impl Controls {
-    /// What a movie starts with, before anything is changed in the menu.
-    pub fn for_movie(name: &str) -> Self {
-        let game = games::by_name(name);
-        Self { game, ..Self::default() }.changed(game.map_or("", |g| g.controls))
+    /// What a movie starts with, before the player's own changes.
+    pub fn for_movie(layouts: &str, name: &str) -> Self {
+        Self::default().changed(&games::for_movie(layouts, name))
     }
 
-    /// One line per button: `1 A = Space`.
+    /// Everything, which is what a recording holds.
     pub fn to_text(&self) -> String {
+        // The keys come last: a click's button can have been given a key since.
+        self.layout.to_text() + &self.differences(None)
+    }
+
+    /// The buttons that are not as in `usual`, one per line: `A = Space`.
+    fn differences(&self, usual: Option<&Self>) -> String {
         let mut text = String::new();
-        for (p, set) in self.keys.iter().enumerate() {
-            for (name, action) in BUTTONS.iter().zip(set) {
-                text += &format!("{} {name} = {}\n", p + 1, action.name());
+        for p in 0..2 {
+            for (b, name) in BUTTONS.iter().enumerate() {
+                let action = self.keys[p][b];
+                if action != Action::Game && usual.is_none_or(|u| u.keys[p][b] != action) {
+                    text += &format!("{}{name} = {}\n", ["", "Pad 2 "][p], action.name());
+                }
             }
         }
-        text + &format!("Stick pointer = {}\n", SPEEDS[usize::from(self.speed)])
+        if usual.is_none_or(|u| u.speed != self.speed) {
+            text += &format!("Stick pointer = {}\n", SPEEDS[usize::from(self.speed)]);
+        }
+        text
     }
 
-    #[cfg(test)]
-    pub fn from_text(text: &str) -> Self {
-        Self::default().changed(text)
+    /// The player's own file for a movie: what differs from `usual`, and from
+    /// the file as it was (`old`) what the menu cannot set. Empty if there is
+    /// nothing to keep.
+    pub fn own_text(&self, usual: &Self, old: &str) -> String {
+        if self == usual {
+            return String::new();
+        }
+        let kept = |line: &&str| {
+            if line.trim_start().starts_with('#') {
+                return true;
+            }
+            let Some((name, value)) = line.split_once('=').map(|(n, v)| (n.trim(), v.trim())) else { return true };
+            if let Some(press) = Press::from_line(name, value) {
+                return self.layout != usual.layout
+                    && (press.when.is_some() || self.keys[0][press.button] == Action::Game);
+            }
+            if Row::from_line(name, value).is_some() {
+                return self.layout != usual.layout;
+            }
+            // Lines with a mistake stay, to be put right.
+            !Self::default().line(line)
+        };
+        let old = old.trim_start_matches('\u{feff}');
+        let mut text: String = old.lines().filter(kept).map(|l| format!("{l}\n")).collect();
+        if text.is_empty() {
+            text = "# Your own pad controls for this movie; updates leave them alone.\n\
+                    # layouts.txt says what can be written here.\n".into();
+        }
+        text + &self.differences(Some(usual))
     }
 
-    /// With the buttons that the text sets.
+    /// With what the text sets.
     pub fn changed(mut self, text: &str) -> Self {
-        for line in text.lines() {
-            let Some((button, action)) = line.split_once(" = ") else { continue };
-            if button == "Stick pointer" {
-                self.speed = SPEEDS.iter().position(|s| *s == action.trim()).map_or(self.speed, |s| s as u8);
+        let before = std::mem::take(&mut self.layout);
+        for line in text.trim_start_matches('\u{feff}').lines() {
+            let line = line.trim();
+            if !line.is_empty() && !line.starts_with('#') && !self.line(line) {
+                tracing::warn!("controls: not understood: {line}");
             }
-            let Some((player, button)) = button.split_once(' ') else { continue };
-            let player = match player {
-                "1" => 0,
-                "2" => 1,
-                _ => continue,
-            };
-            if let (Some(b), Some(action)) =
-                (BUTTONS.iter().position(|n| *n == button), Action::from_name(action.trim()))
-            {
-                self.keys[player][b] = action;
-            }
+        }
+        // The first press that fits counts, so the new ones go first.
+        self.layout.presses.extend(before.presses);
+        if self.layout.rows.is_empty() {
+            self.layout.rows = before.rows;
         }
         self
     }
+
+    /// Does what one line says; false if it makes no sense.
+    pub fn line(&mut self, line: &str) -> bool {
+        let Some((name, value)) = line.split_once('=').map(|(n, v)| (n.trim(), v.trim())) else { return false };
+        if name.eq_ignore_ascii_case("Stick pointer") {
+            let speed = SPEEDS.iter().position(|s| s.eq_ignore_ascii_case(value));
+            self.speed = speed.map_or(self.speed, |s| s as u8);
+            return speed.is_some();
+        }
+        if let Some(press) = Press::from_line(name, value) {
+            if press.when.is_none() {
+                self.keys[0][press.button] = Action::Game;
+            }
+            self.layout.presses.push(press);
+            return true;
+        }
+        if let Some(row) = Row::from_line(name, value) {
+            self.layout.rows.push(row);
+            return true;
+        }
+        let (player, button) = match name.split_whitespace().collect::<Vec<_>>()[..] {
+            [button] => (0, button),
+            [pad, n @ ("1" | "2"), button] if pad.eq_ignore_ascii_case("Pad") => (usize::from(n == "2"), button),
+            _ => return false,
+        };
+        let button = BUTTONS.iter().position(|n| n.eq_ignore_ascii_case(button));
+        let (Some(b), Some(action)) = (button, Action::from_name(value)) else { return false };
+        self.keys[player][b] = action;
+        true
+    }
+}
+
+/// The lines of a controls.txt, which older versions kept beside a movie's
+/// saves, as they are written now.
+pub fn from_old(text: &str) -> String {
+    const OLD: [&str; 11] = ["Right", "Left", "Down", "Up", "A", "B", "X", "Y", "L", "R", "Select"];
+    text.lines().filter_map(|line| {
+        if line.starts_with("Stick pointer = ") {
+            return Some(format!("{line}\n"));
+        }
+        let (name, action) = line.split_once(" = ").filter(|(_, a)| *a != "Game")?;
+        let (player, button) = name.split_once(' ')?;
+        let b = OLD.iter().position(|o| *o == button)?;
+        Some(format!("Pad {player} {} = {action}\n", BUTTONS[b]))
+    }).collect()
 }
 
 /// Turns raw input into Flash events.
@@ -366,24 +439,63 @@ impl Translator {
 mod tests {
     use super::*;
 
+    fn from_text(text: &str) -> Controls {
+        Controls::default().changed(text)
+    }
+
     #[test]
     fn controls_survive_text() {
         let mut c = Controls::default();
         c.keys[1][5] = Action::RightClick;
         c.keys[0][2] = Action::None;
         c.speed = 2;
-        assert_eq!(Controls::from_text(&c.to_text()), c);
-        assert_eq!(Controls::from_text("9 A = Space\n1 A = Nothing\njunk"), Controls::default());
+        assert_eq!(from_text(&c.to_text()), c);
+        assert_eq!(from_text("Pad 9 A = Space\nA = Nothing\njunk\n# A = Q"), Controls::default());
+        assert_eq!(from_text("\u{feff}a=q\r\n").keys[0][5].name(), "Q");
+        // With clicks and sliders, also when a click's button has a key by now.
+        let mut c = Controls::for_movie(games::LAYOUTS, "Warthog Launch");
+        assert_eq!((c.layout.presses.len(), c.layout.rows.len(), c.keys[0][5]), (2, 4, Action::Game));
+        assert_eq!(from_text(&c.to_text()), c);
+        c.keys[0][5] = Action::None;
+        assert_eq!(from_text(&c.to_text()), c);
     }
 
     #[test]
     fn known_games_start_with_their_own_keys() {
         for name in ["alien_hominid", "Alien Hominid", "Alien Hominid (v2)"] {
-            let c = Controls::for_movie(name);
+            let c = Controls::for_movie(games::LAYOUTS, name);
             assert_eq!((c.keys[0][5].name(), c.keys[0][7].name()), ("S", "A"), "{name}");
-            assert_eq!(c.clone().changed("1 B = Space").keys[0][5].name(), "Space");
+            assert_eq!(c.changed("A = Space").keys[0][5].name(), "Space");
         }
-        assert_eq!(Controls::for_movie("Alien"), Controls::default());
+        assert_eq!(Controls::for_movie(games::LAYOUTS, "Alien"), Controls::default());
+    }
+
+    #[test]
+    fn the_menu_keeps_what_was_written_by_hand() {
+        let usual = Controls::for_movie(games::LAYOUTS, "Alien Hominid");
+        let own = "# mine\nA = Q\nB on frame 3 = Click 1 2\nY = Click 3 4\nLB = Typo\n";
+        let mut c = usual.clone().changed(own);
+        // The player's click comes before ours.
+        assert_eq!(c.layout.presses[0].at, (1.0, 2.0));
+        c.keys[0][8] = Action::from_name("Tab").unwrap();
+        let text = c.own_text(&usual, own);
+        assert_eq!(text, "# mine\nB on frame 3 = Click 1 2\nY = Click 3 4\nLB = Typo\nA = Q\nLB = Tab\n");
+        assert_eq!(usual.clone().changed(&text), c);
+        // Another key for the button takes its click away.
+        c.keys[0][6] = Action::None;
+        let text = c.own_text(&usual, &text);
+        assert!(!text.contains("Click 3 4") && text.contains("Y = None"));
+        // Nothing of one's own: no file.
+        assert_eq!(usual.own_text(&usual, own), "");
+    }
+
+    #[test]
+    fn older_files_are_understood() {
+        let usual = Controls::for_movie(games::LAYOUTS, "Alien Hominid");
+        let old = "1 A = Ctrl\n1 B = Space\n1 Y = A\n2 Select = Q\nStick pointer = Fast\n1 L = Game\n";
+        let c = usual.clone().changed(&from_old(old));
+        assert_eq!((c.keys[0][5].name(), c.keys[1][10].name(), c.speed), ("Space", "Q", 3));
+        assert!(c.own_text(&usual, "").ends_with("\nA = Space\nPad 2 View = Q\nStick pointer = Fast\n"));
     }
 
     #[test]
@@ -425,8 +537,8 @@ mod tests {
         // A mouse still does, and what an older version wrote changes nothing.
         assert_eq!(t.step(&Raw { mouse: [9, 0], buttons: 1, ..Raw::default() }, &c, false).len(), 2);
         assert!(t.pointer_used);
-        assert_eq!(Controls::from_text("Pointer = Fast\n"), c);
-        assert_eq!(Controls::from_text("Stick pointer = Fast\n").speed, 3);
+        assert_eq!(from_text("Pointer = Fast\n"), c);
+        assert_eq!(from_text("Stick pointer = Fast\n").speed, 3);
     }
 
     #[test]

@@ -111,9 +111,14 @@ drawing; when it is far behind, steps are dropped and it runs slower.
 
 ### Controls
 
-- `input.rs` turns pads, keyboard and mouse into Flash's events; `controls.txt`
-  beside a movie's saves holds what the player changed, `games.rs` what is
-  different for games we know.
+- `input.rs` turns pads, keyboard and mouse into Flash's events; a game's
+  come from three places, each changing the one before: the usual ones in the
+  program, `config/Flash/layouts.txt` with the games we know, which updates
+  replace, and `config/Flash/<movie>.txt`, the player's own. The pause menu
+  writes that last file and keeps what was put there by hand. The program also
+  carries a copy of `layouts.txt`, for a card without one.
+- A recording holds all of its movie's controls, so other files on another
+  card do not change it.
 - `games.rs` can also move a slider's handle with a stick and click a fixed
   place with a button, which makes a mouse game a pad game. It looks at the
   stage, not at the clock, so recordings stay exact.

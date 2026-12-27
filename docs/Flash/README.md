@@ -44,8 +44,6 @@ Plays Flash games and animations on MiSTer FPGA. [Ruffle](https://github.com/ruf
 
 ### Buttons
 
-Names are those of a SNES pad.
-
 On an Xbox pad:
 
 | Button | Pad 1 | Pad 2 |
@@ -64,7 +62,15 @@ With only one pad in use it is player 1, whatever number the MiSTer gave it.
 
 **Games made for a mouse:** plug in a USB mouse, or set **Stick pointer** to Slow, Normal or Fast in the pause menu under **Options**, **Controls**. The right stick then moves a pointer and RB clicks; A clicks as well when the pointer is on something that can be clicked. It is off at first, and is remembered for each game.
 
-Change the buttons in the pause menu under **Options**, **Controls**. There the buttons go by their place on a Super Nintendo pad: Xbox A is B, B is A, X is Y and Y is X. A mouse and a keyboard work as on a PC; **F11** opens the pause menu.
+Change the buttons in the pause menu under **Options**, **Controls**. A mouse and a keyboard work as on a PC; **F11** opens the pause menu.
+
+**Each game keeps its own controls.** What you change in the menu is written to `config/Flash/<game>.txt` on the SD card, for that game only. You can also write the file yourself, with one line for each button that should be different:
+
+    A = S
+    X = Ctrl
+    Pad 2 A = F
+
+It can make a button click somewhere in the movie too; the top of `config/Flash/layouts.txt` shows how. That file has the controls that come with the core. Updates replace it, but never your own files. **Reset to Default** in the menu goes back to it.
 
 Some games come with their own controls:
 

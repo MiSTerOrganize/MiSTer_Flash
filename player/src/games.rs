@@ -4,6 +4,8 @@
 //! on its screen: a stick can move a slider's handle, and a button can press
 //! what would have been clicked. What the movie sees is a handle that moved and
 //! a mouse that clicked, so its own code does the rest.
+//!
+//! The games are in config/Flash/layouts.txt, which says how it is written.
 
 use ruffle_core::Player;
 use ruffle_core::display_object::{DisplayObject, TDisplayObject, TDisplayObjectContainer};
@@ -11,24 +13,24 @@ use ruffle_core::events::{MouseButton, PlayerEvent};
 use ruffle_core::string::AvmString;
 use swf::Twips;
 
-use crate::input::{Action, Controls, Raw, STAGE, pad};
+use crate::input::{Action, BUTTONS, Controls, Raw, STAGE, pad};
 
-#[derive(Debug, PartialEq)]
-pub struct Game {
-    /// How the file's name starts, without spaces and signs.
-    pub name: &'static str,
-    /// Changes to the usual controls, as in controls.txt.
-    pub controls: &'static str,
-    pub presses: &'static [Press],
-    pub rows: &'static [Row],
+/// For when the card has no such file.
+pub const LAYOUTS: &str = include_str!("../../config/Flash/layouts.txt");
+
+/// What a game has besides keys.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Layout {
+    pub presses: Vec<Press>,
+    pub rows: Vec<Row>,
 }
 
 /// One of several things that up and down pick between; left and right change
 /// the one that is picked. It has a frame around it.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     /// The handle it moves; none for a button.
-    pub clip: Option<&'static str>,
+    pub clip: Option<String>,
     pub ends: (f64, f64),
     /// Pixels at a time, or 0 to slide.
     pub by: f64,
@@ -37,79 +39,110 @@ pub struct Row {
 }
 
 /// A click somewhere in the movie, in its own pixels.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Press {
-    pub button: u32,
+    /// Its place in BUTTONS.
+    pub button: usize,
     pub at: (f64, f64),
-    /// Only while this clip shows this frame. The first that fits is used.
-    pub when: Option<(&'static str, u16)>,
+    /// Only while this clip shows this frame; no name is the movie itself. The
+    /// first that fits is used.
+    pub when: Option<(String, u16)>,
+}
+
+fn numbers<const N: usize>(words: &[&str]) -> Option<[f64; N]> {
+    let all = words.iter().map(|w| w.parse().ok().filter(|n: &f64| n.is_finite())).collect::<Option<Vec<_>>>()?;
+    all.try_into().ok()
 }
 
 impl Press {
-    /// It is for one screen of the movie, where the button's key does nothing.
-    fn on_a_screen(&self) -> bool {
-        self.when.is_some_and(|(path, _)| path.is_empty())
+    /// `A on menu.door frame 2`, `Click 475 610`
+    pub fn from_line(name: &str, value: &str) -> Option<Self> {
+        let words: Vec<&str> = value.split_whitespace().collect();
+        let (click, at) = words.split_first()?;
+        let [x, y] = numbers(at).filter(|_| click.eq_ignore_ascii_case("Click"))?;
+        let words: Vec<&str> = name.split_whitespace().collect();
+        let (button, when) = match words[..] {
+            [button] => (button, None),
+            [button, "on", "frame", n] => (button, Some((String::new(), n.parse().ok()?))),
+            [button, "on", clip, "frame", n] => (button, Some((clip.to_string(), n.parse().ok()?))),
+            _ => return None,
+        };
+        let button = BUTTONS.iter().position(|b| b.eq_ignore_ascii_case(button))?;
+        Some(Press { button, at: (x, y), when })
+    }
+
+    fn to_line(&self) -> String {
+        let when = match &self.when {
+            None => String::new(),
+            Some((clip, n)) if clip.is_empty() => format!(" on frame {n}"),
+            Some((clip, n)) => format!(" on {clip} frame {n}"),
+        };
+        format!("{}{when} = Click {} {}\n", BUTTONS[self.button], self.at.0, self.at.1)
     }
 }
 
-const HANDLE: (f64, f64) = (5.0, 105.0);
+impl Row {
+    /// `Slider name`, `5 to 105 by 5, frame 240 613 116 20`
+    pub fn from_line(name: &str, value: &str) -> Option<Self> {
+        let words: Vec<&str> = value.split([' ', '\t', ',']).filter(|w| !w.is_empty()).collect();
+        let at = words.iter().position(|w| *w == "frame")?;
+        let frame = numbers(&words[at + 1..])?;
+        if name == "Button row" && at == 0 {
+            return Some(Row { clip: None, ends: (0.0, 0.0), by: 0.0, frame });
+        }
+        let clip = name.strip_prefix("Slider ")?.trim();
+        let ([a, b], [by]) = match words[..at] {
+            [a, "to", b] => (numbers(&[a, b])?, [0.0]),
+            [a, "to", b, "by", by] => (numbers(&[a, b])?, numbers(&[by])?),
+            _ => return None,
+        };
+        (a <= b && by >= 0.0).then(|| Row { clip: Some(clip.to_string()), ends: (a, b), by, frame })
+    }
 
-/// A game that only needs other keys than the usual ones.
-const fn keys(name: &'static str, controls: &'static str) -> Game {
-    Game { name, controls, presses: &[], rows: &[] }
+    fn to_line(&self) -> String {
+        let [x, y, w, h] = self.frame;
+        match &self.clip {
+            None => format!("Button row = frame {x} {y} {w} {h}\n"),
+            Some(clip) => {
+                let by = if self.by == 0.0 { String::new() } else { format!(" by {}", self.by) };
+                format!("Slider {clip} = {} to {}{by}, frame {x} {y} {w} {h}\n", self.ends.0, self.ends.1)
+            }
+        }
+    }
 }
 
-/// The first whose name a file's name starts with, so longer ones come first.
-/// Buttons are named as on a Super Nintendo pad: B is Xbox A, Y is Xbox X.
-/// Most of the keys are from https://www.newgrounds.com/bbs/topic/1545436
-pub const GAMES: [Game; 13] = [
-    // Its two "Go!" buttons, before the game and after Game Over, only take a click.
-    Game {
-        name: "alienhominid",
-        controls: "1 B = S\n1 Y = A",
-        presses: &[
-            Press { button: pad::B, at: (487.0, 346.0), when: Some(("", 10)) },
-            Press { button: pad::B, at: (138.0, 315.0), when: Some(("", 24)) },
-        ],
-        rows: &[],
-    },
-    keys("ballrevamped", "1 A = G"),
-    keys("fancypantsadventuresworld2", "1 B = S\n1 A = Up"),
-    keys("fancypantsadventureworld2", "1 B = S\n1 A = Up"),
-    keys("fancypantsadventuresworld3", "1 B = S\n1 A = Up\n1 Y = A"),
-    keys("fancypantsadventureworld3", "1 B = S\n1 A = Up\n1 Y = A"),
-    keys("goinup", "1 R = R"),
-    keys("ivandrago", "1 B = A\n1 A = S\n1 X = S\n1 Y = S\n1 L = D\n1 R = D"),
-    keys("kittydream", "1 B = S\n1 Y = D"),
-    keys("killkarii", "1 A = Space\n1 L = D\n1 R = W"),
-    keys("killkar", "1 A = Space"),
-    keys("mariocombat", "1 B = Up\n1 Y = A\n1 X = Space"),
-    // The Halo 3 bonus disc is said to work like this: up and down pick a slider or the button,
-    // left and right change it, Xbox A launches. A also takes the launch back
-    // and goes on when the level is done.
-    Game {
-        name: "warthoglaunch",
-        controls: "1 Right = None\n1 Left = None\n1 Down = None\n1 Up = None\n1 B = Game",
-        presses: &[
-            Press { button: pad::B, at: (475.0, 610.0), when: Some(("next_level", 2)) },
-            Press { button: pad::B, at: (410.0, 610.0), when: None },
-        ],
-        // One grenade is five pixels.
-        rows: &[
-            Row { clip: Some("hog_placement.marker"), ends: HANDLE, by: 0.0, frame: [12.0, 594.0, 218.0, 36.0] },
-            Row { clip: Some("pile_placement.marker"), ends: HANDLE, by: 0.0, frame: [240.0, 592.0, 116.0, 20.0] },
-            Row { clip: Some("n_grenades.marker"), ends: HANDLE, by: 5.0, frame: [240.0, 613.0, 116.0, 20.0] },
-            Row { clip: None, ends: HANDLE, by: 0.0, frame: [358.0, 592.0, 104.0, 40.0] },
-        ],
-    },
-];
+impl Layout {
+    pub fn to_text(&self) -> String {
+        self.presses.iter().map(Press::to_line).chain(self.rows.iter().map(Row::to_line)).collect()
+    }
+}
 
-pub fn by_name(name: &str) -> Option<&'static Game> {
-    let plain: String = name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
-    let plain = ["the", "a"].iter().find_map(|the| {
-        name.to_lowercase().starts_with(&format!("{the} ")).then(|| &plain[the.len()..])
-    }).unwrap_or(&plain);
-    GAMES.iter().find(|g| plain.starts_with(g.name))
+/// A name without its article, spaces, signs and capitals.
+fn plain(name: &str) -> String {
+    let name = name.trim().to_lowercase();
+    let name = ["the ", "a "].iter().find_map(|the| name.strip_prefix(the)).unwrap_or(&name);
+    name.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// The lines for a movie, by the longest name that its file's name starts with.
+pub fn for_movie(layouts: &str, name: &str) -> String {
+    let name = plain(name);
+    let (mut best, mut found, mut here) = (0, String::new(), false);
+    for line in layouts.lines() {
+        let line = line.trim();
+        if let Some(names) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            let fits = names.split(',').map(plain).filter(|n| name.starts_with(n.as_str())).map(|n| n.len()).max();
+            here = fits.is_some_and(|n| n > best);
+            if here {
+                best = fits.unwrap_or(0);
+                found.clear();
+            }
+        } else if here {
+            found += line;
+            found.push('\n');
+        }
+    }
+    found
 }
 
 /// How far a stick is pushed, -1 to 1: slow near the middle, for aiming.
@@ -157,8 +190,11 @@ pub struct Pad {
 impl Pad {
     /// Before the movie's step. `pointer` is where the mouse belongs.
     pub fn step(&mut self, player: &mut Player, raw: &Raw, controls: &Controls, pointer: (f64, f64)) {
-        let Some(game) = controls.game else { return };
-        let ours = |bit: u32| controls.keys[0][bit.trailing_zeros() as usize] == Action::Game;
+        let game = &controls.layout;
+        if game.presses.is_empty() && game.rows.is_empty() {
+            self.frame = None;
+            return;
+        }
         // For one player, whichever pad the MiSTer took to be the first.
         let now = raw.pads[0] | raw.pads[1];
         let pressed = now & !self.old;
@@ -179,10 +215,11 @@ impl Pad {
                 self.row = (self.row + if pressed & pad::DOWN != 0 { 1 } else { n - 1 }) % n;
                 self.row_rest = 0.0;
             }
+            self.row = self.row.min(n - 1);
             let row = &game.rows[self.row];
             let on = |bit: u32| f64::from(u8::from(now & bit != 0));
             let side = on(pad::RIGHT) - on(pad::LEFT);
-            if let Some(clip) = row.clip.filter(|_| across && side != 0.0) {
+            if let Some(clip) = row.clip.as_deref().filter(|_| across && side != 0.0) {
                 if row.by == 0.0 {
                     self.row_rest += if stick { push(x) } else { side * 0.4 };
                     let whole = whole_twips(&mut self.row_rest);
@@ -196,7 +233,7 @@ impl Pad {
         let mut there = false;
         let press = player.mutate_with_update_context(|context| {
             let root = context.stage.root_clip()?;
-            there = game.rows.first().and_then(|r| r.clip).is_some_and(|c| clip(root, c, context).is_some());
+            there = game.rows.first().and_then(|r| r.clip.as_deref()).is_some_and(|c| clip(root, c, context).is_some());
             for (path, ends, by) in moves {
                 if let Some(handle) = clip(root, path, context) {
                     let x = (handle.x().to_pixels() + by).clamp(ends.0, ends.1);
@@ -204,8 +241,8 @@ impl Pad {
                 }
             }
             game.presses.iter().find(|p| {
-                pressed & p.button != 0 && (ours(p.button) || p.on_a_screen()) && p.when.is_none_or(|(path, frame)| {
-                    clip(root, path, context).and_then(|c| c.as_movie_clip()).is_some_and(|c| c.current_frame() == frame)
+                pressed >> p.button & 1 != 0 && p.when.as_ref().map_or(controls.keys[0][p.button] == Action::Game, |(path, frame)| {
+                    clip(root, path, context).and_then(|c| c.as_movie_clip()).is_some_and(|c| c.current_frame() == *frame)
                 })
             })
         });
@@ -244,19 +281,26 @@ mod tests {
 
     #[test]
     fn finds_a_game_whatever_its_file_is_called() {
-        for name in ["Warthog Launch", "warthog_launch", "Warthog-Launch (2004)"] {
-            assert_eq!(by_name(name).map(|g| g.name), Some("warthoglaunch"));
+        let text = "[Kill Kar]\nA = 1\n[Warthog Launch, Hog]\nA = 2\n[Kill Kar II]\nA = 3\n[]\nA = 4\n";
+        let of = |name| for_movie(text, name);
+        for name in ["Warthog Launch", "warthog_launch", "Warthog-Launch (2004)", "HOG"] {
+            assert_eq!(of(name), "A = 2\n", "{name}");
         }
-        assert!(by_name("Warthog").is_none());
-        let of = |name| by_name(name).map(|g| g.name);
-        assert_eq!(of("The Fancy Pants Adventure - World 2 Demo"), Some("fancypantsadventureworld2"));
-        assert_eq!(of("The Kill Kar II - Revenge"), Some("killkarii"));
-        assert_eq!(of("the Kill Kar"), Some("killkar"));
-        assert_eq!(of("A Kitty Dream"), Some("kittydream"));
-        // Every line in the table means something.
-        for game in &GAMES {
-            let text = Controls::for_movie(game.name).to_text();
-            assert!(game.controls.lines().all(|l| text.lines().any(|t| t == l)), "{}", game.name);
+        assert_eq!(of("Warthog"), "");
+        assert_eq!(of("The Kill Kar II - Revenge"), "A = 3\n");
+        assert_eq!(of("the Kill Kar"), "A = 1\n");
+        let known = |name| !for_movie(LAYOUTS, name).is_empty();
+        assert!(known("The Fancy Pants Adventure - World 2 Demo") && known("A Kitty Dream") && known("alien_hominid"));
+    }
+
+    #[test]
+    fn every_line_of_ours_means_something() {
+        for line in LAYOUTS.lines().filter(|l| !l.is_empty() && !l.starts_with(['#', '['])) {
+            assert!(Controls::default().line(line), "{line}");
+        }
+        for line in ["A = Nothing", "Pad 3 A = S", "Pad 2 A = Click 1 2", "A on frame x = Click 1 2", "A = Click nan 2",
+            "Slider a = 9 to 5, frame 1 2 3 4", "Slider a = 5 to 9, frame 1 2 3", "junk"] {
+            assert!(!Controls::default().line(line), "{line}");
         }
     }
 

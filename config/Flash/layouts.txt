@@ -1,0 +1,83 @@
+# Pad controls for Flash games that need more than the usual ones.
+#
+# This file comes with the core and is replaced by updates. To change a game,
+# use the pause menu, or write a file of your own beside this one, named after
+# the movie: "Alien Hominid.txt". It has the same lines, without the [name].
+#
+#   [Name]                     how the movie's file name starts; signs, spaces
+#                              and capitals do not matter; the longest name wins
+#   A = Space                  a button and its key. Buttons are those of an Xbox
+#                              pad: Up Down Left Right A B X Y LB RB View
+#   Pad 2 A = F                the same for the second pad
+#   A = Click 410 610          clicks there, in the movie's own pixels
+#   A on frame 10 = Click 487 346            only on that frame of the movie
+#   A on menu.door frame 2 = Click 475 610   only while that clip shows it
+#   Slider name = 5 to 105, frame 12 594 218 36
+#   Slider name = 5 to 105 by 5, frame 240 613 116 20
+#   Button row = frame 358 592 104 40
+#        rows that up and down pick between; left and right move the slider's
+#        clip. The frame is left, top, width and height of the box around it.
+#
+# Most of the keys are from https://www.newgrounds.com/bbs/topic/1545436
+
+[Alien Hominid]
+A = S
+X = A
+# Its two "Go!" buttons, before the game and after Game Over.
+A on frame 10 = Click 487 346
+A on frame 24 = Click 138 315
+
+[Ball Revamped]
+B = G
+
+[Fancy Pants Adventure World 2, Fancy Pants Adventures World 2]
+A = S
+B = Up
+
+[Fancy Pants Adventure World 3, Fancy Pants Adventures World 3]
+A = S
+B = Up
+X = A
+
+[Goin Up]
+RB = R
+
+[Ivan Drago]
+A = A
+B = S
+X = S
+Y = S
+LB = D
+RB = D
+
+[Kitty Dream]
+A = S
+X = D
+
+[Kill Kar]
+B = Space
+
+[Kill Kar II]
+B = Space
+LB = D
+RB = W
+
+[Mario Combat]
+A = Up
+X = A
+Y = Space
+
+# Up and down pick a slider or the button, left and right change it. A launches,
+# takes the launch back, and goes on when the level is done.
+[Warthog Launch]
+Up = None
+Down = None
+Left = None
+Right = None
+A on next_level frame 2 = Click 475 610
+A = Click 410 610
+Slider hog_placement.marker = 5 to 105, frame 12 594 218 36
+Slider pile_placement.marker = 5 to 105, frame 240 592 116 20
+# One grenade is five pixels.
+Slider n_grenades.marker = 5 to 105 by 5, frame 240 613 116 20
+Button row = frame 358 592 104 40

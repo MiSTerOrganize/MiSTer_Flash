@@ -20,9 +20,12 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use crate::input::{BUTTONS, Raw};
+use crate::input::Raw;
 use crate::link::{HEIGHT, Link, WIDTH};
 use crate::profile;
+
+/// By their names in the core's CONF_STR.
+const BUTTONS: [&str; 11] = ["Right", "Left", "Down", "Up", "A", "B", "X", "Y", "L", "R", "Select"];
 
 #[derive(Default)]
 pub struct Fake {

@@ -18,6 +18,7 @@ on:
     paths:
       - 'docs/**'
       - 'games/**'
+      - 'config/**'
       - '_Other/**'
       - 'version.txt'
 

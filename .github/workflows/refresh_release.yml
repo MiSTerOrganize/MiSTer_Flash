@@ -2,7 +2,7 @@ name: Refresh latest release
 run-name: refresh latest (${{ github.event.head_commit.message || inputs.reason || github.event_name }})
 
 # Keeps a rolling `latest` GitHub Release whose zip asset always matches the
-# shipped files on `main` (RBF + ARM binary + _handler.sh + README).
+# shipped files on `main` (RBF + ARM binary + _handler.sh + README + layouts).
 #
 # Triggers:
 #   * push to main touching a shipped file  -> catches manual RBF / handler /
@@ -28,6 +28,7 @@ on:
       - '_Other/*.rbf'
       - 'games/**'
       - 'docs/**'
+      - 'config/**'
   workflow_dispatch:
     inputs:
       reason:
@@ -63,6 +64,7 @@ jobs:
               BIN,
               "games/Flash/_handler.sh",
               "docs/Flash/README.md",
+              "config/Flash/layouts.txt",
           ]
           rbfs = sorted(glob.glob("_Other/*.rbf"))
           assert len(rbfs) == 1, "expected exactly one RBF, got %r" % rbfs

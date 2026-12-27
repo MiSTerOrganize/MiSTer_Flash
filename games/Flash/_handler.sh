@@ -10,7 +10,7 @@ cd "$GAMEDIR" || exit 1
 
 # Every folder the core uses, every time: nothing else makes them.
 mkdir -p "$GAMEDIR/Games" "$GAMEDIR/Animations" "$REPLAYS" "$LOGDIR" \
-         /media/fat/saves/Flash /media/fat/config
+         /media/fat/saves/Flash /media/fat/config/Flash
 
 # The markers below are left by the player just before it ends. Without one
 # this is a fresh start (core loaded, power on), so a request to record or play
