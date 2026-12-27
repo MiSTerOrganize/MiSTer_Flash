@@ -59,7 +59,7 @@ The core's own menu has **Replay Slot** and **Play Replay** as well.
 
 ## Good to know
 
-- Heavy movies run slower than on a PC. If one does, try a lower **Quality**.
+- Heavy movies run slower than on a PC. If one does, set **Quality** to Low.
 - Ruffle does not support everything Flash could do, so some movies do not work yet.
 - Movies that needed a web server to answer them only work as far as the files in their ZIP allow.
 
@@ -85,6 +85,6 @@ GPL-3.0
 
 <p align="center">
   <a href="https://www.patreon.com/join/MiSTer_Organize">
-    <img src="assets/patreon_banner.png" alt="Support MiSTer Organize on Patreon" width="500">
+    <img src="/assets/patreon_banner.png" alt="Support MiSTer Organize on Patreon" width="500">
   </a>
 </p>

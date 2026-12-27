@@ -90,17 +90,36 @@ owner asked for the SNES audio path.
   arm32v7/debian:bullseye-slim (glibc 2.31), `-C target-cpu=cortex-a9`,
   NEON. No GPU, no winit, no cpal.
 - Frontier standard pieces: `_handler.sh`, Master_Daemon dispatch, `.s0`
-  content mount (SWF), keepalive thread, pause menu, recorder, logs under
+  content mount (SWF or ZIP), pause menu, recorder, logs under
   /media/fat/logs/Flash/.
 
-## 4. CPU renderer scope (first pass)
+### Time
 
-`RenderBackend` methods needed: register_shape (tessellate-free: keep
-DistilledShape paths for tiny-skia), register_bitmap / update_texture,
-submit_frame executing RenderBitmap, RenderShape, DrawRect, DrawLine,
-DrawLineRect, RenderAlphaMask, Blend. Deferred: filters, render_offscreen
-(BitmapData.draw), Context3D/Stage3D, Pixel Bender - each reports
-unsupported, as the null backend does.
+One step of the movie is one SNES picture (60.10 a second), counted by the
+core. Ruffle's clock stands still inside a step, so a movie sees the same
+times on every machine; that and the recorded inputs make a recording exact.
+When drawing takes longer than a picture, the movie catches up without
+drawing; when it is far behind, steps are dropped and it runs slower.
+
+### Threads
+
+- Main, on core 0: the movie's logic and drawing.
+- Sound, on core 1: mixes into the DDR3 ring. It keeps 1,066 samples ahead,
+  and more once a movie has run dry.
+- Card: saving, logging and looking for a new pick. The SD card can stand
+  still for seconds, and the movie must not.
+
+## 4. CPU renderer
+
+- `raster.rs` fills paths on Flash's 4x4 sample grid (1x1 at low quality) with
+  integer blending. It keeps the outlines of parts drawn twice in the same
+  place in a store of limited size (16 MB at most), since scenery stands still
+  and animations go round. That took Madness Interactive's drawing to less
+  than a third.
+- Filters, `BitmapData.draw`, Stage3D (AGAL run on the CPU) and Pixel Bender
+  are done in software too.
+- Ruffle's own image tests: 279 pass, 105 fail, 10 skipped. The failures are
+  mostly edges at low quality, some filters, H.264 video, and text sizes.
 
 ## 5. Order of work
 

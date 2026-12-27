@@ -33,13 +33,34 @@ since 1970 (UTC). Take the newest `game_data` row of a game. The size and
 SHA-256 in that row check the download.
 
 The ZIP holds `content/<host>/<path>`, a copy of the web site the movie came
-from. `game_data.launchCommand` is the address of the movie to start, so it
-also gives its path under `content/`. A few launch commands carry a query
-string, which the movie reads as its parameters.
+from. `game_data.launchCommand` is the address to start: a movie in 151,026
+entries, a web page in about 5,300, a folder in 936, and other things in a few
+hundred. It can carry a query string, which the movie reads as its parameters.
 
-## For the player
+## The downloader
 
-- A movie can load other files from its own site and from others, so the ZIP
-  has to be served as a small web: address -> `content/<host>/<path>`.
-- Starting straight from the ZIP keeps an entry as one file and keeps the
-  name and checksum Flashpoint gives it.
+`flashpoint_grabber.py` (with the other collection tools, not in this
+repository) reads the catalogue and fetches what is asked for: games or
+animations, up to a size, or by title. It can be stopped and started again.
+
+- Each download is checked against the size and SHA-256 in the catalogue.
+- It then writes the start address as the **first line of the ZIP comment**;
+  whatever comment was there follows it. The files inside are untouched, but
+  the ZIP no longer has Flashpoint's checksum.
+- Entries become `Games/<letter>/<Title>.zip` and `Animations/<letter>/...`,
+  with `#` for titles that do not start with A to Z.
+- 7,714 entries carry the catalogue's "Adult" tag; `--no-adult` leaves them out.
+
+## How the player starts a ZIP
+
+The ZIP is served to the movie as a small web: address -> `content/<host>/<path>`.
+
+1. The first line of the comment, if it is an address in the ZIP.
+2. If that is a web page or folder, the first movie the page mentions that the
+   ZIP has, with the variables (flashvars) the page hands it. Pages inside
+   frames are followed, two deep.
+3. With no comment, a guess from the names and sizes of the movies.
+
+`Flash --what <files>` lists what each file would start. A random sample of 40
+page entries (2026-12-26) all gave a movie; that says the page was understood,
+not that every one of those movies plays.
