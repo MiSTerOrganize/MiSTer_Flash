@@ -4,8 +4,6 @@
 
 Plays Flash games and animations on MiSTer FPGA. [Ruffle](https://github.com/ruffle-rs/ruffle), the Flash Player emulator, runs on the ARM side; the FPGA sends out the picture and sound itself, so it works on a CRT as well as over HDMI.
 
-**In development.** It runs on a MiSTer, and there is no release yet.
-
 ## What it does
 
 - **Picture** - 512x224 at 60.10 Hz with the timing of the MiSTer SNES core in its high-resolution mode. The whole stage of the movie is always on the screen.
@@ -14,6 +12,20 @@ Plays Flash games and animations on MiSTer FPGA. [Ruffle](https://github.com/ruf
 - **Controls** - two pads, a mouse and a keyboard. Every pad button can be set for each movie.
 - **Recordings** - eight for each movie. A recording plays back exactly, on any MiSTer.
 - **Saves** - what a game stores is kept for each movie.
+
+## Installing
+
+1. Add this to `downloader.ini` on the SD card, if it is not there yet:
+
+   ```ini
+   [MiSTerOrganize/MiSTer_Frontier]
+   db_url = https://raw.githubusercontent.com/MiSTerOrganize/MiSTer_Frontier/db/db.json.zip
+   ```
+
+   With `filter = flash` below it you get only this core; the other choices are in the [MiSTer Frontier README](https://github.com/MiSTerOrganize/MiSTer_Frontier#choosing-what-to-install-filters).
+2. Run `update_all` from the Scripts menu.
+3. Run `Install_MiSTer_Frontier` from the Scripts menu once. If you already have another Frontier core, you have done this.
+4. Put your movies in `games/Flash/`. None come with the core.
 
 ## Where files go
 
@@ -82,7 +94,7 @@ The core's own menu has **Replay Slot** and **Play Replay** as well.
 ## Credits
 
 - **Ruffle** by the Ruffle contributors (MIT / Apache-2.0)
-- **OpenH264** by Cisco Systems (BSD-2-Clause), for H.264 video
+- **OpenH264** by Cisco Systems (BSD-2-Clause), for H.264 video. It is built from its source here, which Cisco's H.264 patent licence does not cover
 - **SNES core for MiSTer** by srg320 and contributors, for the video and sound timing
 - **Flashpoint Archive**, for saving the movies
 - **MiSTer FPGA** by Sorgelig and contributors
