@@ -124,14 +124,18 @@ fn plain(name: &str) -> String {
     name.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
-/// The lines for a movie, by the longest name that its file's name starts with.
+/// The lines for a movie, by the longest name that its file's name starts with;
+/// one with a = is the whole name.
 pub fn for_movie(layouts: &str, name: &str) -> String {
     let name = plain(name);
     let (mut best, mut found, mut here) = (0, String::new(), false);
     for line in layouts.lines() {
         let line = line.trim();
         if let Some(names) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            let fits = names.split(',').map(plain).filter(|n| name.starts_with(n.as_str())).map(|n| n.len()).max();
+            let fits = match names.strip_prefix('=') {
+                Some(whole) => Some(plain(whole)).filter(|n| *n == name).map(|n| n.len()),
+                None => names.split(',').map(plain).filter(|n| name.starts_with(n.as_str())).map(|n| n.len()).max(),
+            };
             here = fits.is_some_and(|n| n > best);
             if here {
                 best = fits.unwrap_or(0);
@@ -287,6 +291,8 @@ mod tests {
             assert_eq!(of(name), "A = 2\n", "{name}");
         }
         assert_eq!(of("Warthog"), "");
+        let whole = "[=Ace, Go!]\nA = 1\n";
+        assert_eq!((for_movie(whole, "Ace Go").as_str(), for_movie(whole, "Ace Go 2").as_str()), ("A = 1\n", ""));
         assert_eq!(of("The Kill Kar II - Revenge"), "A = 3\n");
         assert_eq!(of("the Kill Kar"), "A = 1\n");
         let known = |name| !for_movie(LAYOUTS, name).is_empty();

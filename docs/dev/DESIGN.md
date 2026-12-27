@@ -116,7 +116,9 @@ drawing; when it is far behind, steps are dropped and it runs slower.
   program, `config/Flash/layouts.txt` with the games we know, which updates
   replace, and `config/Flash/<movie>.txt`, the player's own. The pause menu
   writes that last file and keeps what was put there by hand. The program also
-  carries a copy of `layouts.txt`, for a card without one.
+  carries a copy of `layouts.txt`, for a card without one. Its second half is made
+  by `tools/layouts_from_notes.py` from Flashpoint's descriptions; run that again
+  instead of editing it.
 - A recording holds all of its movie's controls, so other files on another
   card do not change it.
 - `games.rs` can also move a slider's handle with a stick and click a fixed

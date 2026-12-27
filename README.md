@@ -81,6 +81,7 @@ Some games come with their own controls:
 - **Ivan Drago: Justice Enforcer** - A attacks, B, X or Y blocks, LB or RB crouches.
 - **Ball Revamped**, **Goin' Up** and **A Kitty Dream** have their keys on the pad too.
 - **Warthog Launch** - up and down on the D-pad or left stick pick the Warthog's place, the grenades' place, how many grenades, or the Launch button, and left and right change the one with the yellow frame. A launches. A also takes the launch back, and goes to the next level once this one is done.
+- **575 more games** from Flashpoint have the keys that their own descriptions name: usually A jumps and X attacks. Most of these have not been tried one by one, so please report any that are wrong.
 
 ### Pause menu
 

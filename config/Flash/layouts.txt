@@ -6,6 +6,7 @@
 #
 #   [Name]                     how the movie's file name starts; signs, spaces
 #                              and capitals do not matter; the longest name wins
+#   [=Name]                    the movie's whole name
 #   A = Space                  a button and its key. Buttons are those of an Xbox
 #                              pad: Up Down Left Right A B X Y LB RB View
 #   Pad 2 A = F                the same for the second pad
@@ -30,6 +31,11 @@ A on frame 24 = Click 138 315
 [Ball Revamped]
 B = G
 
+[DadGame]
+A = X
+B = Space
+View = C
+
 [Fancy Pants Adventure World 2, Fancy Pants Adventures World 2]
 A = S
 B = Up
@@ -38,6 +44,13 @@ B = Up
 A = S
 B = Up
 X = A
+
+# This one has no jump: J punches, K kicks, Backspace blocks.
+[Flash Bash]
+A = J
+B = K
+X = Backspace
+Y = Backspace
 
 [Goin Up]
 RB = R
@@ -62,10 +75,24 @@ B = Space
 LB = D
 RB = W
 
+[Portal Panic]
+A = A
+B = S
+Y = Space
+View = R
+
 [Mario Combat]
 A = Up
 X = A
 Y = Space
+
+[Renegade Racing]
+Up = W
+Down = S
+Left = A
+Right = D
+LB = A
+RB = D
 
 # Up and down pick a slider or the button, left and right change it. A launches,
 # takes the launch back, and goes on when the level is done.
@@ -81,3 +108,2891 @@ Slider pile_placement.marker = 5 to 105, frame 240 592 116 20
 # One grenade is five pixels.
 Slider n_grenades.marker = 5 to 105 by 5, frame 240 613 116 20
 Button row = frame 358 592 104 40
+
+# ---- From the games' own descriptions, by tools/layouts_from_notes.py ----
+# = is the movie's whole name.
+
+[=!BETA! little bullet hell]
+Up = W
+Down = S
+Left = A
+Right = D
+B = Shift
+A = Z
+Y = Space
+
+[=-Knife-]
+X = A
+B = S
+A = A
+Y = Space
+
+[=000 - Zero Zero Zero]
+A = Z
+B = Space
+
+[=10 Minutes Challenge]
+B = Space
+LB = X
+A = Z
+
+[=3 on 1 Soccer]
+X = D
+A = D
+B = Space
+
+[=30 Days Remain]
+X = Space
+RB = Shift
+
+[=60 Seconds Burger Run]
+A = W
+B = Space
+
+[=_.shard]
+B = Z
+A = Z
+Y = Space
+
+[=A Shady Nightmare!!!]
+X = X
+
+[=A Tale of Colours]
+A = Z
+B = Space
+
+[=A to K]
+Y = K
+A = K
+B = Space
+
+[=Abandoned (Tommy Salomonsson)]
+X = Ctrl
+A = Ctrl
+B = Space
+
+[=Aboe Heart Pluck]
+A = Up
+B = Space
+
+[=Accidental Dirt Bike]
+A = Shift
+B = Space
+
+[=Adventures of Gyro Atoms 2]
+A = A
+B = S
+Y = Space
+
+[=Age of Shurikens]
+Y = K
+X = P
+
+[=Airbattle - Escape From Waterland]
+X = J
+B = K
+A = J
+Y = Space
+
+[=Alchegator]
+B = Z
+X = X
+A = X
+Y = Space
+
+[=Alex's Adventures in Gamersland]
+A = Z
+RB = X
+B = Space
+
+[=Alien Splatter]
+A = S
+X = A
+B = Space
+
+[=Alone Together]
+A = W
+B = S
+Y = Space
+
+[=Alphaland]
+A = X
+B = Space
+
+[=Alvin the Alien - Adventures in Low Earth Orbit]
+X = Space
+B = W
+Y = A
+LB = D
+
+[=Angel & Evil]
+X = Space
+LB = Z
+
+[=Angel of the Battlefield 2]
+B = E
+A = E
+Y = Space
+
+[=Angry Faic vs SBC]
+X = Ctrl
+A = Ctrl
+B = Space
+
+[=Ank Coin]
+A = Up
+B = Space
+
+[=Anodyne Demo]
+B = C
+X = X
+A = X
+Y = Space
+
+[=Arm of Revenge]
+B = Space
+LB = I
+RB = L
+X = Q
+Y = J
+A = Q
+
+[=Armor Hero - High Altitude Battle]
+Up = W
+Down = S
+Left = A
+Right = D
+X = J
+B = K
+A = J
+Y = Space
+
+[=Attack of the Killer Jellyfish]
+X = Space
+LB = T
+
+[=Attack of the Newgrounds]
+B = S
+A = S
+Y = Space
+
+[=Attack of the Ubermothers]
+A = Z
+X = X
+B = Space
+
+[=Avalanche Ascent]
+B = Shift
+A = Shift
+Y = Space
+
+[=Avoid It!]
+X = Space
+
+[=Away3D 4.1.6 Flash Player 11 _ Intermediate MD5 Animations]
+Up = W
+Down = S
+Left = A
+Right = D
+RB = Shift
+
+[=Baby Mummy's Curse]
+A = X
+RB = Y
+X = U
+B = E
+Y = Space
+
+[=Back to the chopper]
+A = Up
+B = Space
+
+[=Bad Bad Mettaurs and the Mega Man Mettaurs]
+A = Z
+X = J
+B = Space
+
+[=Bad Boys (FsebastiamL)]
+A = A
+X = S
+B = Space
+
+[=Bak-Bak-Bakpacker]
+A = Up
+B = Space
+
+[=Balley-Ball's Stupid Adventure]
+A = Up
+B = Space
+
+[=BALListic (BraydenBlack)]
+A = Up
+B = Space
+
+[=BannedStory RPG]
+X = Ctrl
+B = Shift
+A = Ctrl
+Y = Space
+
+[=Barrage]
+X = Ctrl
+
+[=Basic Test Build ver 1]
+Up = W
+Down = S
+Left = A
+Right = D
+X = Space
+
+[=Batman Training Session]
+X = A
+B = S
+A = A
+Y = Space
+
+[=Battle Kart Racing]
+Up = W
+Down = S
+Left = A
+Right = D
+B = Space
+
+[=BattleQuest Alpha Testing]
+X = X
+B = E
+A = X
+Y = Space
+
+[=Beard-O Kills Vol 1]
+X = A
+A = A
+B = Space
+
+[=BeatBlock]
+A = A
+B = Space
+
+[=Beaver Conquest]
+B = A
+
+[=Ben 10 Dragon Blaze]
+A = Z
+B = Space
+
+[=Ben 10 vs Aliens]
+A = X
+B = Space
+
+[=Big Pixel Racing]
+B = Z
+X = Space
+
+[=Big Tail's Revenge]
+X = K
+A = K
+B = Space
+
+[=BinB]
+B = Space
+Y = Shift
+
+[=Bionic Chainsaw Pogo Gorilla]
+A = Z
+X = X
+B = O
+Y = C
+RB = Space
+
+[=Bird Jungle Rescue]
+X = K
+A = K
+B = Space
+
+[=Black Epoch]
+A = D
+X = S
+B = W
+Y = Space
+
+[=Blasteroids (x-pressive)]
+X = X
+A = X
+B = Space
+
+[=Blinky's Escape]
+A = Up
+B = Space
+
+[=Block Disco]
+Up = W
+Down = S
+Left = A
+Right = D
+
+[=Blocks that Grow]
+A = Z
+B = Space
+
+[=Blue Reef Ember]
+B = X
+A = X
+Y = Space
+
+[=BlunderTale]
+B = Z
+X = X
+A = X
+Y = Space
+
+[=Bob's Revenge]
+X = X
+A = X
+B = Space
+
+[=Bomb Diggity]
+A = Z
+B = Space
+
+[=Bombcrash]
+RB = Z
+
+[=Bordy Gordy]
+LB = Enter
+
+[=Box Cooperation]
+LB = X
+X = H
+A = H
+B = Space
+
+[=Brutal]
+A = W
+B = Space
+
+[=Bubba Time]
+A = W
+B = J
+LB = S
+Y = Space
+
+[=Buddy Base II]
+B = A
+X = G
+A = G
+Y = Space
+
+[=Bugnation]
+X = D
+B = A
+Y = S
+A = D
+RB = Space
+
+[=Burger Eater]
+A = Up
+B = Space
+
+[=Buzzin' Attack]
+A = Z
+B = Space
+
+[=BVOVB Bruising Vengeance of the Vintage Boxer]
+LB = X
+RB = I
+A = Z
+B = Space
+
+[=Canthos DEMO]
+X = Ctrl
+
+[=Captain Robert]
+B = X
+A = X
+Y = Space
+
+[=Carbon Auto Theft 3]
+B = X
+LB = Space
+RB = Shift
+A = X
+
+[=Cargo Truck Express]
+RB = Shift
+
+[=Castle Crashing the Beard]
+X = A
+A = A
+B = Space
+
+[=Castlevania - Ninja 外伝]
+A = X
+B = Space
+
+[=Castlevania - Remix of Blood]
+A = S
+X = A
+B = Space
+
+[=Caterbash]
+X = X
+A = X
+B = Space
+
+[=CG Mario]
+X = X
+A = X
+B = Space
+
+[=Chaos Frontier]
+LB = C
+
+[=Chase Burger]
+A = Up
+B = Space
+
+[=Chicken N' Chocolate]
+A = Up
+B = Space
+
+[=Chubbie]
+A = Up
+B = Space
+
+[=Circus Ride]
+A = Shift
+LB = Space
+
+[=City Inspectors]
+A = K
+X = J
+B = Space
+
+[=Cleansing]
+X = X
+A = X
+B = Space
+
+[=Cleansing of the Temple]
+X = X
+A = X
+B = Space
+
+[=Clock Land]
+A = C
+X = D
+B = Space
+
+[=Coast Guard Rush]
+Up = W
+Down = S
+Left = A
+Right = D
+X = Space
+
+[=Combat Shooting]
+A = K
+X = J
+B = Space
+
+[=Commissar Betrayal]
+X = Ctrl
+
+[=Corpses of the III Reich]
+RB = Shift
+
+[=Crayon Poke]
+A = S
+B = D
+Y = Space
+
+[=Crazy Balotelli]
+X = S
+B = A
+LB = R
+A = S
+Y = Space
+
+[=Crazy Soccar]
+X = U
+A = U
+B = Space
+
+[=Crazy Taxi [562363dc]]
+A = Enter
+B = Space
+
+[=Crazy Wheels]
+Up = W
+Down = S
+Left = A
+Right = D
+B = Z
+A = Z
+Y = Space
+
+[=Crusade of Cuisine]
+B = X
+X = C
+Y = Z
+A = C
+RB = Space
+
+[=Cubed]
+A = Z
+B = Space
+
+[=Cultist's Grand Adventure]
+A = Up
+B = Space
+
+[=Cuphead - Puppet From FNaF Fight]
+X = S
+A = S
+B = Space
+
+[=Custom Hero - Basic 3]
+X = Space
+LB = X
+
+[=Cyber Hell 4 - Master Beta]
+A = Up
+B = Space
+
+[=Cyber Hell 6]
+A = Up
+B = Space
+
+[=Cyborg Land Boss]
+X = Space
+B = Z
+
+[=Cyclomaniacs]
+B = B
+A = B
+Y = Space
+
+[=Dad 'n Me]
+B = S
+X = A
+A = A
+Y = Space
+
+[=dagger]
+A = Z
+B = Space
+
+[=Damian - The Hellevator]
+X = A
+A = A
+B = Space
+
+[=Dan Van Pan the Treasure Hunter Man]
+A = Up
+B = Space
+
+[=Dante]
+A = Z
+B = Space
+
+[=Darktopia]
+A = Z
+X = X
+RB = Shift
+LB = C
+B = Space
+
+[=Darnells burn 'em up!]
+LB = D
+
+[=Dart 3D]
+X = X
+B = Z
+A = X
+Y = Space
+
+[=Dead Hell]
+X = J
+B = K
+A = J
+Y = Space
+
+[=Dead Town]
+X = A
+LB = S
+A = A
+B = Space
+
+[=Death Walker]
+A = Up
+B = Space
+
+[=DeConstruction]
+B = Shift
+A = Shift
+Y = Space
+
+[=Defender of the Galaxy]
+X = Space
+B = A
+LB = Z
+RB = Shift
+
+[=Defense Shot - Fighting! Universe X]
+X = M
+A = M
+B = Space
+
+[=Deinos]
+A = X
+X = C
+B = Space
+
+[=Delaware Adventure]
+A = Up
+B = A
+Y = Space
+
+[=Delaware Yuletides]
+A = Up
+B = Space
+
+[=DER LUstige EBenteuer MIT ADOLF]
+X = Shift
+A = Shift
+B = Space
+
+[=Deus Racer II - Vehicle Warfare]
+X = V
+A = V
+B = Space
+
+[=Digislayer Flash Game]
+LB = Space
+A = Ctrl
+
+[=Dino Guardians]
+B = F
+X = K
+A = K
+Y = Space
+
+[=Dino Ice Age]
+B = G
+A = G
+Y = Space
+
+[=Dino Ice Age 2 New Continent]
+B = G
+A = G
+Y = Space
+
+[=Dino Ice Age 3 Dawn of the Age]
+B = G
+A = G
+Y = Space
+
+[=Dino Shift]
+LB = C
+
+[=Displaced (Sets and Settings)]
+X = X
+A = X
+B = Space
+
+[=DK Mine Madness]
+A = Up
+B = Space
+
+[=Domo-Kun's Angry Smashfest]
+X = A
+B = I
+A = A
+Y = Space
+
+[=DONUT GET!]
+X = S
+A = S
+B = Space
+
+[=Double Dimension]
+A = Up
+LB = Space
+
+[=Dough Bro]
+A = Up
+B = Space
+
+[=Downhill Blitz]
+X = C
+
+[=Dragon Gem]
+A = X
+X = C
+B = Z
+Y = Space
+
+[=Dragon Knight - The Quest Begins]
+X = Space
+B = Shift
+
+[=Dragonfly with a damaged sense of balance]
+B = Z
+A = Z
+Y = Space
+
+[=Drive 'em up]
+X = C
+B = X
+A = C
+Y = Space
+
+[=Drugsdrugsdrugs]
+A = Z
+B = Space
+
+[=Duncan's Trousers]
+A = Up
+X = A
+B = Space
+
+[=Dungeon Cleaner]
+B = F
+LB = R
+
+[=Dwarf Planet One]
+A = Up
+B = Z
+Y = Space
+
+[=Eat Nasty Stuff!!!]
+X = Space
+B = Enter
+
+[=Eddy Dog's Cloud Craze]
+X = Ctrl
+A = Ctrl
+B = Space
+
+[=Egyptian Horse]
+A = Up
+B = Space
+
+[=Electric Moon]
+A = Z
+B = X
+X = C
+Y = Space
+
+[=Electronic Endeavors of a Binary Brain]
+X = X
+
+[=Elite Tanks 2]
+X = Space
+
+[=endeavor]
+A = X
+B = Space
+
+[=Epic Battle Fantasy - Adventure Story]
+A = A
+X = S
+Y = W
+B = Space
+
+[=Epic Portal Time]
+Up = W
+Down = S
+Left = A
+Right = D
+B = Space
+
+[=Escape from Helltowers]
+X = Ctrl
+A = Ctrl
+B = Space
+
+[=Escape from the Ruins]
+Y = Z
+A = Z
+B = Space
+
+[=esPoir]
+A = Ctrl
+B = Space
+
+[=Extreme Flashing Fighter]
+X = X
+B = C
+A = X
+Y = Space
+
+[=Fantasy XF]
+A = Up
+X = X
+B = F
+LB = U
+Y = C
+RB = Space
+
+[=Fantasy XF II]
+A = Up
+X = X
+B = F
+LB = U
+Y = Z
+RB = C
+
+[=Fighting engine_]
+B = C
+A = C
+Y = Space
+
+[=Fighting Hero]
+A = C
+B = Space
+
+[=Fires in Funtown]
+RB = D
+
+[=Flash Machines]
+X = D
+Y = A
+LB = Space
+A = D
+
+[=Flash Shark Thing]
+Y = Space
+X = D
+A = D
+
+[=Fly Away Home]
+A = W
+X = D
+B = A
+Y = Z
+RB = Space
+
+[=Football Running Back]
+A = X
+LB = Z
+B = Space
+
+[=Free the Prince!]
+B = Z
+X = X
+A = X
+Y = Space
+
+[=Freigeist]
+Up = W
+Down = S
+Left = A
+Right = D
+LB = Space
+
+[=Fuel Up 2]
+LB = A
+X = S
+B = D
+A = S
+Y = Space
+
+[=Future Knight Remake]
+A = X
+X = K
+B = Q
+Y = A
+RB = Space
+
+[=Fuzzy McFluffenstein 2]
+RB = Shift
+
+[=G0]
+X = F
+A = F
+B = Space
+
+[=Gecko Punk]
+A = Up
+B = Space
+
+[=Gerry's Grueling Garden]
+A = S
+X = A
+B = Space
+
+[=Ghost Demo 0.2]
+A = S
+X = D
+B = Space
+
+[=Ghost Motel 8 - Demon Hunter Training]
+A = Up
+X = Ctrl
+B = Space
+
+[=GigaBuddy]
+A = Up
+B = Space
+
+[=GITD24 Bob the Blob]
+B = V
+A = V
+Y = Space
+
+[=GIXXER 1100 JIGSAW]
+X = Shift
+A = Shift
+B = Space
+
+[=Glacier Hall]
+B = X
+A = X
+Y = Space
+
+[=Glowmonkey Mission One]
+B = S
+
+[=Goal! South Africa]
+X = S
+A = S
+B = Space
+
+[=GOATSUCKER]
+A = Up
+B = Space
+
+[=Goku Run (unknown)]
+A = Up
+B = Space
+
+[=Grand Mystic Quest of Discovery]
+A = Z
+B = Space
+
+[=Gravity Forge]
+B = E
+X = W
+
+[=Greek & Wicked]
+B = X
+A = X
+Y = Space
+
+[=Grunge - The Invasion]
+A = W
+X = D
+B = Space
+
+[=Gunners Ground]
+A = Z
+X = X
+LB = C
+B = Space
+
+[=Hamstix]
+A = Z
+B = Space
+
+[=Handsome2x Werewolf]
+X = Space
+
+[=Harry Potter Knockturn Alley]
+X = S
+A = S
+B = Space
+
+[=Heat Rush Future]
+Y = N
+A = N
+B = Space
+
+[=Hectris]
+B = Space
+LB = C
+
+[=Hidden in the sand]
+A = Up
+B = Space
+
+[=Hobo 3 - Wanted]
+X = A
+B = S
+A = A
+Y = Space
+
+[=Hobo 4 - Total War]
+X = A
+B = S
+A = A
+Y = Space
+
+[=Hobo 6 - Hell]
+X = A
+B = S
+A = A
+Y = Space
+
+[=Hobo 7 - Heaven]
+X = A
+B = S
+A = A
+Y = Space
+
+[=Hobo Prison Brawl]
+X = A
+B = S
+A = A
+Y = Space
+
+[=Homestar]
+X = Space
+
+[=Homestar Hunt]
+X = Space
+LB = Z
+
+[=Huey, Dewey and Louie in Quantum Space Chase]
+X = Ctrl
+B = Space
+A = Ctrl
+
+[=Humbug]
+B = S
+A = S
+Y = Space
+
+[=Huoheian]
+X = X
+A = X
+B = Space
+
+[=I am Not a Witch]
+X = A
+A = A
+B = Space
+
+[=I Think In A Minute Or So I Will Explode]
+LB = C
+
+[=I Vanna Be The Guy 2 (Undertale Crossover)]
+A = Shift
+B = Space
+
+[=I wanna be the Dragon]
+A = Z
+B = Space
+
+[=I wanna be the NICE GUY]
+A = Z
+X = X
+B = Space
+
+[=Icarus (unknown)]
+B = X
+A = X
+Y = Space
+
+[=In The Dark Dark Place]
+A = W
+X = J
+B = K
+Y = Space
+
+[=In Utero]
+X = A
+A = A
+B = Space
+
+[=Indie Ana Jones and the Last Parodies]
+A = Z
+RB = C
+X = X
+B = Space
+
+[=Industrial Truck Racing 2]
+LB = Space
+A = Z
+
+[=Infantata]
+B = Z
+A = Z
+Y = Space
+
+[=Infinite Scroller 2]
+A = Z
+B = Space
+
+[=Interstella Z-Wingers]
+X = Space
+B = Z
+
+[=Interstellar Mission]
+X = K
+B = G
+A = K
+Y = Space
+
+[=Invasion of the Mutant Fruit]
+B = Y
+A = Y
+Y = Space
+
+[=Iron Man Defend Earth]
+X = Space
+RB = Shift
+
+[=Irritable Bowel Psycho]
+Y = D
+X = Space
+
+[=Jack and Kill]
+B = Space
+LB = E
+X = W
+A = W
+
+[=Jelly Castle]
+Up = W
+Down = S
+Left = A
+Right = D
+X = Space
+
+[=Jet Assault]
+Up = W
+Down = S
+Left = A
+Right = D
+X = Space
+
+[=Jetpakz!]
+Y = Ctrl
+A = Ctrl
+B = Space
+
+[=JORDL]
+B = P
+RB = Ctrl
+X = Shift
+A = Shift
+Y = Space
+
+[=Jump (Neodelight)]
+A = Up
+X = Space
+
+[=Jump Mario]
+A = Up
+B = Space
+
+[=Jungle Master]
+A = Ctrl
+B = Space
+
+[=Justin Bieber VS ZombiesFan Episode 1 - Backstage]
+X = X
+B = C
+A = X
+Y = Space
+
+[=Keenan Blaster]
+X = X
+A = X
+B = Space
+
+[=Kill Billfoot]
+A = P
+B = O
+Y = Space
+
+[=Kill ninjas_wizards_overseers_lazers_cannoners_etc]
+X = A
+A = A
+B = Space
+
+[=Kitty Kingdom]
+B = S
+A = S
+Y = Space
+
+[=Kitty's Heart]
+B = S
+A = S
+Y = Space
+
+[=Knee-Deep In Hell]
+Up = W
+Down = S
+Left = A
+Right = D
+B = F
+Y = Q
+RB = Shift
+LB = Space
+A = F
+
+[=Kock Kombat]
+A = Z
+B = Space
+
+[=Kreayshawn the Game]
+A = Z
+X = X
+B = Space
+
+[=Kung Fu Attack!]
+A = X
+X = C
+B = Space
+
+[=Kwing VS Cyberdevil]
+B = X
+A = Z
+Y = Space
+
+[=Kyra's Revenge]
+X = X
+A = X
+B = Space
+
+[=L-U-V Tank]
+X = S
+A = S
+B = Space
+
+[=Laitida - A Blob Adventure]
+X = Ctrl
+A = Ctrl
+B = Space
+
+[=Lamarck's Theory of Evolution]
+B = X
+A = X
+Y = Space
+
+[=Lamarr Is Going Home]
+A = Up
+B = Space
+
+[=Lava Test]
+A = Z
+X = X
+B = Space
+
+[=LBP Flash Interactive]
+B = X
+X = C
+A = C
+Y = Space
+
+[=le Space Adventure part 1]
+A = Z
+X = X
+LB = C
+B = Space
+
+[=League of Evil]
+A = X
+X = C
+B = Space
+
+[=Ledge the Spirit Stone]
+X = S
+LB = W
+A = S
+B = Space
+
+[=Lights Out (JamesAnimations)]
+A = Up
+B = Space
+
+[=Lil' Red Kunoichi]
+A = Up
+B = Space
+
+[=LIMBO - towards safety part 1]
+A = W
+B = Space
+
+[=Linebacker Alley Bonus]
+A = A
+B = Space
+
+[=Log#0099 The lost expedition]
+A = Up
+B = Space
+
+[=Love's First Week]
+B = K
+A = K
+Y = Space
+
+[=Ludic Composition Series #1]
+LB = Z
+
+[=LudumSub]
+A = Z
+B = Space
+
+[=Mad Tanks]
+X = Space
+LB = Enter
+
+[=Madness Lunacy]
+A = S
+X = A
+B = D
+Y = Space
+
+[=Magic Sword]
+Up = W
+Down = S
+Left = A
+Right = D
+A = K
+X = J
+LB = L
+B = Space
+
+[=Magus RPG]
+B = Space
+X = Q
+Y = A
+A = Q
+
+[=Many Many]
+RB = X
+A = Z
+B = Space
+
+[=Maple Story - Latanica]
+B = Z
+X = X
+
+[=Maplestory - Yakuza]
+B = Q
+X = A
+Y = S
+LB = D
+RB = Z
+
+[=Marcin Chowanets Skills On Spiders]
+X = A
+A = A
+B = Space
+
+[=Mario Bombman]
+B = J
+A = J
+Y = Space
+
+[=Mario Christmas Challenge]
+X = X
+A = X
+B = Space
+
+[=Marisu's Adventures in Randomonia]
+A = Z
+X = X
+B = Space
+
+[=Marisu's Adventures in Randomonia (1)]
+A = Z
+X = X
+B = Space
+
+[=Mars Games' Dungeon]
+A = Shift
+X = Space
+
+[=Mason's Bubble Blast]
+X = Space
+B = A
+
+[=Matrix Rampage]
+X = A
+B = S
+A = A
+Y = Space
+
+[=MDogg20 Space Shooter]
+X = Enter
+A = Enter
+B = Space
+
+[=Me and the Martians]
+A = X
+B = Space
+
+[=Megaman Forever]
+A = Up
+X = Space
+
+[=Megaman Zero 1.5]
+A = X
+RB = C
+B = Space
+
+[=Melee Man]
+A = C
+B = Space
+
+[=Mermaid Princess 2]
+Up = W
+Down = S
+Left = A
+Right = D
+B = Space
+
+[=Metal Slug - Run!]
+Up = W
+Down = S
+Left = A
+Right = D
+B = E
+A = E
+Y = Space
+
+[=Metal Slug MX Beta]
+A = Shift
+X = Space
+
+[=Metroid Elements]
+A = Z
+X = X
+B = Space
+
+[=Midway 1942]
+Up = W
+Down = S
+Left = A
+Right = D
+B = K
+X = J
+A = J
+Y = Space
+
+[=MiLife - April - Final Major Project]
+A = Z
+X = X
+B = Space
+
+[=Millennium Pork in Castle Crisis]
+A = Z
+X = X
+B = Space
+
+[=Minecar Mayhem]
+A = Up
+B = Space
+
+[=Mister Fox]
+A = A
+B = Space
+
+[=MLP Bros World 2]
+A = Up
+B = Space
+
+[=Moby Dick - Ahab's Struggle]
+A = Z
+X = X
+B = Space
+
+[=Mole Revenge]
+A = X
+B = C
+RB = Z
+Y = Space
+
+[=Monster Catcher Team]
+X = K
+B = F
+A = K
+Y = Space
+
+[=Morax And Murmur]
+X = A
+LB = S
+A = A
+B = Space
+
+[=Mr Nose's Adventure]
+A = Up
+B = Space
+
+[=Mummy Tombs 2]
+A = J
+X = Space
+B = L
+
+[=Nanobeast]
+X = A
+B = D
+A = A
+Y = Space
+
+[=NASU (YumeNikki Minigame)]
+A = Z
+B = Space
+
+[=Naut Land]
+A = W
+B = Space
+
+[=nebo]
+X = X
+A = X
+B = Space
+
+[=Newgrounds Blam Blaster]
+X = Ctrl
+A = Ctrl
+B = Space
+
+[=Nicky Boom]
+X = C
+B = B
+A = C
+Y = Space
+
+[=Night Lights]
+B = X
+A = X
+Y = Space
+
+[=Night Lights - After Dark]
+B = X
+A = X
+Y = Space
+
+[=Nightmare On Pink Street]
+A = Up
+B = Space
+
+[=Ninja Air Combat]
+X = A
+Y = Space
+A = A
+
+[=Ninja Bag]
+X = A
+A = A
+B = Space
+
+[=Ninja Ben in Mario's World]
+X = X
+A = X
+B = Space
+
+[=Ninja Racer]
+A = Z
+B = Space
+
+[=Ninja Run (sharkpie.com)]
+A = Up
+B = Space
+
+[=Ninja the Explorer]
+X = C
+A = C
+B = Space
+
+[=Ninja Virus]
+A = S
+X = A
+B = Space
+
+[=Ninja Warrior 4 - PR]
+Up = W
+Down = S
+Left = A
+Right = D
+B = E
+
+[=Nocran Space]
+X = X
+A = X
+B = Space
+
+[=Nomi V0.0.1 Alpha Beta]
+A = Z
+RB = X
+B = Space
+
+[=Occident Warrior]
+Up = W
+Down = S
+Left = A
+Right = D
+A = K
+X = J
+LB = L
+B = Space
+
+[=Old Mario Bros]
+A = X
+B = J
+Y = Ctrl
+LB = Space
+
+[=OldStory]
+X = A
+B = Z
+LB = C
+RB = V
+
+[=One Life Only]
+A = X
+B = Space
+
+[=One Piece]
+A = Z
+B = Space
+
+[=Onion Mama]
+B = Space
+X = X
+A = X
+
+[=Only One Chance]
+A = X
+B = Z
+Y = Space
+
+[=Orange Cat Adventure]
+A = W
+B = Space
+
+[=Orb (jmaggard62 _ Josh Maggard; ScreamRawr _)]
+Up = W
+Down = S
+Left = A
+Right = D
+X = Enter
+B = E
+A = Enter
+Y = Space
+
+[=Organise a Game in Ten Days Contest]
+B = F
+A = F
+Y = Space
+
+[=Ourobos]
+A = X
+B = Space
+
+[=Ovrshade]
+LB = Z
+
+[=P.A.I.D. - Post-Apocalyptic Italian Delivery]
+LB = X
+
+[=Pandora's Seed]
+X = D
+Y = S
+RB = A
+A = D
+B = Space
+
+[=Paparazzi Attack]
+A = Up
+B = Space
+
+[=Park My Truck 3]
+B = X
+Y = Space
+A = Z
+
+[=Pencil Wars 2]
+LB = S
+A = Z
+B = Space
+
+[=Penguin Adventure]
+A = Up
+X = Space
+
+[=Perch]
+A = Up
+B = Space
+
+[=Pickaxe Joe]
+X = A
+A = A
+B = Space
+
+[=Pico - Goblin Attack]
+X = A
+A = A
+B = Space
+
+[=Pico Brawler 2012]
+A = F
+X = D
+B = S
+Y = Space
+
+[=Pico of the Dark Ages]
+X = A
+B = D
+LB = S
+A = A
+Y = Space
+
+[=Pinkie Pie's Perilous Platforms!]
+RB = C
+
+[=Pirate Fight]
+A = Z
+B = Space
+
+[=Pixel Dash]
+RB = Z
+
+[=Pixvader]
+X = Space
+B = X
+
+[=Place]
+B = C
+
+[=Plane Destroyer]
+B = Shift
+X = Ctrl
+A = Ctrl
+Y = Space
+
+[=Platform Explorer]
+A = X
+B = Space
+
+[=Platform Game Maker]
+A = Z
+B = Space
+
+[=Platform Game Prototype]
+X = Shift
+
+[=Plough The Skies]
+X = A
+B = S
+A = A
+Y = Space
+
+[=Plumber Beeny Hamster]
+B = M
+A = M
+Y = Space
+
+[=PogoTest]
+Y = W
+A = W
+B = Space
+
+[=Pokéspeedrun]
+A = D
+RB = S
+B = Space
+
+[=Polaroids]
+B = X
+A = X
+Y = Space
+
+[=Polly's Awesome Fartgun Adventure]
+A = X
+B = Space
+
+[=Pony Platforming Project]
+A = Z
+X = X
+B = Space
+
+[=Portal Fighter Saga]
+B = S
+RB = D
+A = S
+Y = Space
+
+[=Potty Racers!]
+A = W
+B = Space
+
+[=Power Rangers Samurai - Monster Land]
+A = S
+B = A
+Y = Space
+
+[=Pragaras]
+B = Z
+A = Z
+Y = Space
+
+[=Project Bomberman]
+B = Space
+X = X
+Y = Q
+LB = A
+A = X
+
+[=Project Eddie]
+X = A
+A = A
+B = Space
+
+[=Pulp Fantasy]
+A = C
+X = X
+B = Space
+
+[=Pumpkin Boy]
+A = Z
+X = Space
+
+[=Pumpkinroll]
+X = W
+B = S
+Y = Shift
+LB = R
+RB = D
+A = W
+
+[=QUAD__]
+Up = W
+Down = S
+Left = A
+Right = D
+B = E
+A = E
+Y = Space
+
+[=Quixote]
+A = X
+B = Space
+
+[=R0B3R7 the Robot]
+B = X
+A = X
+Y = Space
+
+[=Radioactive-Decay - Day1]
+Up = W
+Down = S
+Left = A
+Right = D
+X = P
+B = O
+A = P
+Y = Space
+
+[=Radioactive-Decay - Day2]
+Up = W
+Down = S
+Left = A
+Right = D
+X = P
+B = O
+A = P
+Y = Space
+
+[=Radioactive-Decay - Day3]
+Up = W
+Down = S
+Left = A
+Right = D
+X = P
+B = O
+A = P
+Y = Space
+
+[=Ragnarok Unalign]
+A = A
+X = S
+B = D
+Y = Space
+
+[=Raider Jones]
+A = Up
+X = Space
+
+[=Rainbow Dash Beat 'em Up]
+RB = Ctrl
+
+[=Rangers Together, Samurai Forever]
+A = Z
+B = Space
+
+[=Rascal Ninja]
+A = Ctrl
+B = Space
+
+[=Reach For It]
+X = X
+A = X
+B = Space
+
+[=Reach the Goal]
+Y = D
+LB = C
+A = D
+B = Space
+
+[=Redshift]
+X = A
+LB = S
+B = D
+A = A
+Y = Space
+
+[=Remember Death]
+A = Up
+B = Space
+
+[=Resident Evil Ebola 2]
+X = S
+B = Space
+Y = D
+LB = F
+A = S
+
+[=Retro Redux]
+B = Z
+A = Z
+Y = Space
+
+[=Retroacan]
+A = X
+B = Space
+
+[=RICARDO MILOS BOXING]
+A = Z
+B = Space
+
+[=Robo Run (CodinSoft)]
+LB = C
+
+[=Rock 'N' Load]
+X = A
+B = Enter
+A = A
+Y = Space
+
+[=Rocket Fighter]
+Up = W
+Down = S
+Left = A
+Right = D
+X = J
+B = L
+A = J
+Y = Space
+
+[=Rockt Hero]
+X = J
+B = K
+A = J
+Y = Space
+
+[=Roger des Cavernes]
+B = Space
+X = I
+Y = A
+LB = Z
+RB = C
+A = I
+
+[=Roguebot Rumble]
+A = A
+X = D
+B = S
+Y = Space
+
+[=Roller Rider]
+B = X
+A = X
+Y = Space
+
+[=Ruffle - Another Mission]
+Up = W
+Down = S
+Left = A
+Right = D
+X = H
+A = H
+B = Space
+
+[=Run Lil' Broccoli]
+A = A
+B = S
+Y = Space
+
+[=Sagittarius 2172]
+B = Space
+LB = W
+
+[=Salvager]
+X = Space
+RB = Shift
+
+[=Salvo Holiday Addition]
+Y = D
+X = A
+
+[=Sanguine]
+A = X
+B = Space
+
+[=Save Chieftain]
+A = W
+B = Space
+
+[=School Maze]
+B = Z
+RB = C
+X = X
+A = X
+Y = Space
+
+[=Scooby-Doo! - Creepy Run]
+A = Up
+B = Space
+
+[=Secret Frozen Kitten]
+A = Z
+B = Space
+
+[=Seifu & the Demon Fox Girl]
+X = D
+B = S
+Y = W
+LB = A
+RB = T
+A = D
+
+[=Senilescape]
+A = Up
+B = Space
+
+[=Shape Shooter (Marsyong)]
+A = Z
+B = Space
+
+[=Shattered Way]
+X = Ctrl
+B = Space
+A = Ctrl
+
+[=Sheriff John Bunnell's Fugitive Takedown]
+LB = Z
+
+[=Shmusicup]
+B = X
+A = Z
+Y = Space
+
+[=Siegius Arena]
+B = X
+Y = V
+LB = C
+A = Z
+RB = Space
+
+[=Simanji]
+A = Shift
+LB = Enter
+B = Space
+
+[=Simple Sonic Game]
+A = Up
+B = Space
+
+[=Simple Space Shooter (konang)]
+X = X
+A = X
+B = Space
+
+[=Ski and Banana]
+A = Up
+B = Space
+
+[=Sky Boarder 3]
+X = V
+B = D
+A = V
+Y = Space
+
+[=SkyCaptain]
+B = X
+A = Z
+Y = Space
+
+[=Slappy The Walrus!]
+X = A
+A = A
+B = Space
+
+[=Slaughter Ward]
+X = A
+A = A
+B = Space
+
+[=Slaughterhouse-Five - The Children's Crusade]
+B = Z
+A = Z
+Y = Space
+
+[=Sleeping Mime Story Base]
+B = I
+A = I
+Y = Space
+
+[=Sleepless Knight]
+A = S
+B = Space
+
+[=Sleepless Knight 2]
+A = S
+B = Space
+
+[=Sleepy Giftman]
+B = X
+A = X
+Y = Space
+
+[=Slenderman - The Flash Game]
+RB = Shift
+
+[=Smooch Chase]
+A = Z
+LB = X
+B = Space
+
+[=Snailiad]
+A = Z
+X = X
+B = C
+Y = Space
+
+[=Sneaky Thief II]
+B = B
+Y = Space
+A = B
+
+[=Social Dysphoria The Game]
+B = X
+A = X
+Y = Space
+
+[=Solid Liquids]
+A = Up
+B = Space
+
+[=Soluna]
+X = S
+B = A
+A = S
+Y = Space
+
+[=Sonic Epoch - The Fucking Game]
+A = Up
+X = Space
+
+[=Sonic Frenzy]
+A = Up
+B = Space
+X = P
+
+[=Sonic in Garden]
+A = Up
+B = Space
+
+[=Sonic Jetski Race]
+Y = N
+
+[=Sonic The Shooter]
+A = Up
+B = Space
+
+[=Sonic Truck Wars]
+Y = Z
+A = Z
+B = Space
+
+[=Space Rebel]
+A = Z
+B = Space
+
+[=Spacejacked - Endless Mode]
+Up = W
+Down = S
+Left = A
+Right = D
+X = J
+B = K
+A = J
+Y = Space
+
+[=Spaceship Prototype (Demo)]
+A = Z
+B = Space
+
+[=Spack Invaders]
+X = S
+A = S
+B = Space
+
+[=Spaz Jetter]
+A = S
+X = D
+B = A
+Y = F
+RB = Space
+
+[=Spike Spire]
+A = Z
+B = Space
+
+[=Spindle]
+A = D
+X = A
+B = S
+Y = Space
+
+[=SpongeBob - Weresquirrel]
+A = Up
+Y = Space
+
+[=SpongeBob Hunter]
+B = X
+A = X
+Y = Space
+
+[=Spy A Solution]
+A = Up
+B = Space
+
+[=Squid Jumper I]
+A = Up
+B = Space
+
+[=Star Fly 2 Cosmic Gladiator]
+X = A
+Y = S
+A = A
+B = Space
+
+[=Star Fly III - Interstellar Burst]
+X = A
+A = A
+B = Space
+
+[=StarBright]
+A = Z
+B = Space
+RB = X
+
+[=Stars Aren't Worth This]
+A = A
+B = Space
+
+[=Starship Chopper]
+X = Space
+B = S
+Y = A
+
+[=Stickya Adventurya]
+B = E
+A = E
+Y = Space
+
+[=Stomp Tomato]
+A = W
+B = Space
+
+[=Stoneage Blast]
+A = Z
+B = Space
+
+[=Suck It! Blow It!]
+A = A
+B = X
+Y = Space
+
+[=Super Awesome Action Galaxy Fighter X]
+X = Space
+B = X
+
+[=Super Drift 3D]
+LB = C
+
+[=Super Juggler]
+A = W
+B = Space
+
+[=Super Kentucky Space Battles]
+B = Shift
+A = Shift
+Y = Space
+
+[=Super Mafia Land]
+RB = A
+
+[=Super Mario 63]
+B = Z
+X = X
+A = X
+Y = Space
+
+[=Super Mario Kart]
+X = Ctrl
+A = Ctrl
+B = Space
+
+[=Super Mario Racing 2]
+B = X
+
+[=Super Mario Star Scramble 3]
+A = Z
+X = X
+B = Space
+
+[=Super Pico All-Stars]
+B = X
+A = Z
+Y = Space
+
+[=Super Santa and the Christmas Minions]
+RB = Shift
+
+[=Super Santa Land Episode 1 - Santa Clauss VS Ugly Kins]
+B = S
+
+[=SuperHero Chronicles]
+A = Z
+B = Space
+
+[=Superstylish Barfight]
+X = S
+B = Space
+A = S
+
+[=Tails - Cosmic Rush Demo Version 2.2]
+A = X
+B = Space
+
+[=Tank Man]
+A = S
+X = A
+B = Space
+
+[=Tankmen - Incursion]
+A = S
+X = A
+B = Space
+
+[=TCAP - The Game]
+A = Z
+B = Space
+
+[=Tennis Guru]
+B = W
+A = W
+Y = Space
+
+[=Tetramino's Revenge]
+A = Z
+X = X
+B = Space
+
+[=Tetris Climber]
+A = X
+B = Space
+
+[=The Adventure with Steven Universe]
+A = Up
+B = Space
+
+[=The Ascent (Of Golden Boy)]
+A = Z
+B = Space
+
+[=The Cloud]
+RB = X
+
+[=The Day]
+B = X
+A = X
+Y = Space
+
+[=The Dot Games]
+A = S
+B = Space
+
+[=The Fancy Pants Adventures Sneak Peek!]
+A = S
+B = Space
+
+[=The Fisherman's Wrath]
+Up = W
+Down = S
+Left = A
+Right = D
+B = X
+A = Z
+Y = Space
+
+[=The Haunted House (Adam Wardle)]
+A = X
+X = C
+B = Z
+Y = Space
+
+[=The Hunger Games - The Game]
+B = A
+A = A
+Y = Space
+
+[=The Hut in Ayre Forest]
+A = S
+X = A
+B = Space
+
+[=The King of Fighters - Matchless Fighting]
+Up = W
+Down = S
+Left = A
+Right = D
+
+[=The Labyrinth of Keys]
+A = X
+B = K
+X = W
+Y = Space
+
+[=The Last Minute Battle]
+Up = W
+Down = S
+Left = A
+Right = D
+X = X
+LB = Z
+B = C
+A = X
+Y = Space
+
+[=The Legend of Zelda - Triforce War]
+X = A
+B = S
+Y = D
+A = A
+RB = Space
+
+[=The Librarian Witch]
+A = X
+B = C
+LB = S
+Y = Space
+
+[=The Matrix - Trinity]
+X = X
+B = Z
+Y = Shift
+
+[=The most 5star rated game about cats sitting on tables]
+A = Up
+X = Space
+B = D
+
+[=The Most Useless Game]
+X = Enter
+A = Enter
+B = Space
+
+[=The New Shield Run]
+B = S
+A = S
+Y = Space
+
+[=The NinjaCow Adventure - World 2]
+A = S
+B = Space
+
+[=The Rise of a Knight]
+B = S
+Y = D
+A = S
+RB = Space
+
+[=The Sound of the Universe]
+A = Z
+B = Space
+
+[=The Utonium Residence]
+B = Space
+X = Shift
+A = Shift
+
+[=The Z-Word]
+A = S
+X = D
+B = E
+LB = A
+RB = Space
+Y = F
+
+[=Thelemite]
+A = Y
+X = X
+Y = C
+B = Space
+
+[=They Live - The Game]
+X = S
+B = W
+Y = A
+LB = D
+A = S
+RB = Space
+
+[=They Took Her!]
+B = Space
+A = Z
+
+[=Think Tank (Josh S.; Patrick D)]
+B = A
+A = A
+Y = Space
+
+[=Third War]
+X = Shift
+A = Shift
+B = Space
+
+[=This Bunny Kills]
+X = A
+Y = S
+B = D
+A = A
+RB = Space
+
+[=This Bunny Kills Again]
+X = A
+Y = S
+A = A
+B = Space
+
+[=This Bunny Kills II - Just a Bunny]
+X = D
+B = A
+Y = S
+A = D
+RB = Space
+
+[=This Bunny Kills III - Die HAREder]
+Y = D
+X = A
+B = S
+A = A
+RB = Space
+
+[=Thorvald]
+B = Z
+A = Z
+Y = Space
+
+[=Throw Rocks at Shit - Game of the Year Edition]
+X = A
+B = S
+A = A
+Y = Space
+
+[=Thug the Bunny]
+A = D
+X = A
+B = S
+Y = Space
+
+[=Time Travel Research Facility 2]
+B = Space
+X = A
+Y = S
+A = A
+
+[=Titan Souls Prototype]
+LB = Z
+
+[=TitanComplex]
+X = Ctrl
+B = E
+LB = Space
+A = Ctrl
+
+[=TKFB The Game]
+A = Z
+B = Space
+
+[=Toast of War]
+A = A
+X = S
+B = Space
+RB = Shift
+Y = D
+LB = O
+
+[=Together Alone]
+LB = X
+
+[=Tomato Ketchup]
+A = Up
+B = Space
+
+[=Top Flight Turtle]
+B = C
+A = C
+Y = Space
+
+[=Tower of Kanthor]
+A = X
+X = C
+B = V
+Y = Space
+
+[=Toy Car Adventure]
+Y = Z
+A = Z
+B = Space
+
+[=Train Test]
+A = Z
+X = X
+B = Space
+
+[=Transformer Robot War [3ee845ff]]
+X = A
+A = A
+B = Space
+
+[=TrapDraw]
+B = Shift
+A = Shift
+Y = Space
+
+[=Treasure Hunter (trilithgames)]
+A = Up
+B = Space
+
+[=Tribe World - Voodoo Essentials]
+A = S
+X = A
+B = Space
+
+[=Trippin Kitchen]
+X = A
+B = D
+Y = Space
+A = A
+
+[=Trouble in Platformville]
+A = X
+B = Space
+
+[=TTM - There is Too Many]
+X = A
+Y = S
+A = A
+B = Space
+
+[=Tuper Tario Tros]
+A = X
+RB = C
+LB = Space
+
+[=U-Boat]
+B = Space
+X = U
+A = U
+
+[=UFO - ATK]
+X = X
+B = C
+Y = Space
+A = X
+
+[=Unbalanced Platformer]
+A = W
+B = Space
+
+[=Undermine]
+LB = X
+
+[=Underneath]
+A = X
+B = Space
+
+[=Undertail 18+ Parody]
+B = Z
+A = Z
+Y = Space
+
+[=Untitled (Aesica)]
+A = Z
+X = X
+B = Space
+
+[=Vaulting Adventures]
+A = Enter
+B = Space
+
+[=Vermillion]
+X = A
+Y = S
+A = A
+B = Space
+
+[=very scary maze]
+B = A
+A = A
+Y = Space
+
+[=Violet Black]
+X = X
+B = C
+Y = Z
+A = X
+RB = Space
+
+[=WAIL]
+A = Up
+X = Space
+
+[=Walking Hussie tech demo]
+B = I
+A = I
+Y = Space
+
+[=War of Gump]
+A = Z
+B = Space
+
+[=Weapon of Bush Destruction]
+X = A
+A = A
+B = Space
+
+[=White Rabbit Battle]
+A = C
+X = X
+B = Space
+
+[=White Umbrellas]
+A = Z
+B = X
+Y = Space
+
+[=Why Am I Dead]
+B = E
+A = E
+Y = Space
+
+[=Wilt - Exordium]
+A = A
+B = Space
+
+[=Wolf 'N Swine - Hungry Like The Wolves]
+A = Up
+Y = Space
+
+[=Woodland Adventure]
+B = Z
+RB = X
+A = Z
+Y = Space
+
+[=Xmas Anxiety]
+Up = W
+Down = S
+Left = A
+Right = D
+B = Space
+
+[=Xmas Frenzy]
+A = Up
+B = Space
+
+[=Yakuza Rising]
+RB = C
+B = X
+A = Z
+Y = Space
+
+[=Yet Another Roguelike]
+B = B
+LB = Tab
+A = B
+Y = Space
+
+[=You Deserve a Princess]
+A = V
+B = Space
+
+[=You Know What They Say_]
+A = X
+B = Space
+
+[=You know, that game with the shooting part]
+X = B
+A = B
+B = Space
+
+[=You Only Have One Bomb]
+B = B
+
+[=Your Turn]
+LB = R
+
+[=Zombie Area]
+A = C
+X = X
+B = Space
+
+[=“Week”]
+X = X
+A = X
+B = Space
+
+[=丛林大冒险]
+Up = W
+Down = S
+Left = A
+Right = D
+LB = Space
+
+[=喧嘩番長2]
+A = Z
+X = X
+B = Space
+
+[=花瓶のある日常]
+X = W
+Y = Z
+RB = Space
+B = F
+A = W
+
+[=閃光魔法少女カルタン～とげとげ森のおばけ～]
+Y = Z
+X = X
+A = X
+B = Space
+
+[=드림스토리3]
+A = Z
+B = Space
+
+[=탐험가의 모험]
+A = X
+B = Space
