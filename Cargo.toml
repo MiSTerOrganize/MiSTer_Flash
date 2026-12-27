@@ -20,3 +20,19 @@ log = "0.4"
 [profile.release]
 opt-level = 3
 debug = 1
+
+# The same commit with patches/*.patch applied; tools/ruffle.sh puts it there.
+[patch."https://github.com/ruffle-rs/ruffle"]
+naga-agal = { path = "/opt/ruffle/render/naga-agal" }
+ruffle_core = { path = "/opt/ruffle/core" }
+ruffle_render = { path = "/opt/ruffle/render" }
+ruffle_test_framework = { path = "/opt/ruffle/tests/framework" }
+ruffle_video_software = { path = "/opt/ruffle/video/software" }
+swf = { path = "/opt/ruffle/swf" }
+
+# What MiSTer gets. Slower to build.
+[profile.ship]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

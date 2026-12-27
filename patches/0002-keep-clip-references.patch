@@ -1,0 +1,161 @@
+diff --git a/core/src/avm1.rs b/core/src/avm1.rs
+index 9342f2b..1b4cfec 100644
+--- a/core/src/avm1.rs
++++ b/core/src/avm1.rs
+@@ -19,6 +19,7 @@ mod fscommand;
+ pub(crate) mod globals;
+ mod object;
+ mod object_reference;
++pub(crate) use object_reference::MovieClipReference;
+ mod parameters;
+ mod property;
+ mod property_map;
+diff --git a/core/src/avm1/object_reference.rs b/core/src/avm1/object_reference.rs
+index 4bf8085..3c767a1 100644
+--- a/core/src/avm1/object_reference.rs
++++ b/core/src/avm1/object_reference.rs
+@@ -73,8 +73,17 @@ impl<'gc> MovieClipReference<'gc> {
+     ) -> Option<Self> {
+         // We can't use as_display_object here as we explicitly don't want to convert `SuperObjects`
+         let display_object = object.as_display_object_no_super()?;
+-        let (path, cached) = if let DisplayObject::MovieClip(mc) = display_object {
+-            (mc.path(), display_object.object1()?)
++        let is_clip = matches!(display_object, DisplayObject::MovieClip(_));
++        let (path, cached) = if is_clip {
++            let cached = display_object.object1()?;
++            if let Some(kept) = display_object.clip_reference()
++                && let Some(object) = kept.0.cached_object.get()
++                && let Some(object) = object.upgrade(activation.gc())
++                && Object::ptr_eq(object, cached)
++            {
++                return Some(kept);
++            }
++            (display_object.path(), cached)
+         } else if activation.swf_version() <= 5 {
+             let display_object = Self::process_swf5_references(activation, display_object)?;
+ 
+@@ -87,7 +96,11 @@ impl<'gc> MovieClipReference<'gc> {
+             path: MovieClipPath::new_from_path(activation.gc(), path),
+             cached_object: Some(cached.as_weak()).into(),
+         };
+-        Some(Self(Gc::new(activation.gc(), mc_ref)))
++        let reference = Self(Gc::new(activation.gc(), mc_ref));
++        if is_clip {
++            display_object.keep_clip_reference(activation.gc(), reference);
++        }
++        Some(reference)
+     }
+ 
+     pub fn from_path(gc: &'gc Mutation<'gc>, path: &WStr) -> Self {
+diff --git a/core/src/display_object.rs b/core/src/display_object.rs
+index 2425006..ec07d88 100644
+--- a/core/src/display_object.rs
++++ b/core/src/display_object.rs
+@@ -22,6 +22,7 @@ use ruffle_render::perspective_projection::PerspectiveProjection;
+ use ruffle_render::pixel_bender::PixelBenderShaderHandle;
+ use ruffle_render::transform::{Transform, TransformStack};
+ use std::cell::{Cell, Ref, RefCell, RefMut};
++use std::sync::atomic::{AtomicU32, Ordering};
+ use std::fmt::Debug;
+ use std::hash::Hash;
+ use std::num::NonZero;
+@@ -42,7 +43,7 @@ mod text;
+ mod text_line;
+ mod video;
+ 
+-use crate::avm1::Activation;
++use crate::avm1::{Activation, MovieClipReference};
+ use crate::display_object::bitmap::BitmapWeak;
+ pub use crate::display_object::container::{
+     DisplayObjectContainer, TDisplayObjectContainer, dispatch_added_event_only,
+@@ -253,6 +254,10 @@ pub enum RenderMask<'gc> {
+     Alpha(DisplayObject<'gc>),
+ }
+ 
++/// Goes up whenever an object named in a kept `MovieClipReference` gets
++/// another name or place, which makes all of them out of date.
++static PATHS_CHANGED: AtomicU32 = AtomicU32::new(0);
++
+ #[derive(Clone, Collect)]
+ #[collect(no_drop)]
+ // Ensure this always has the same alignment as its subclasses (needed for `Gc` casts).
+@@ -260,6 +265,11 @@ pub enum RenderMask<'gc> {
+ pub struct DisplayObjectBase<'gc> {
+     cell: RefCell<DisplayObjectBaseMut>,
+     parent: Lock<Option<DisplayObject<'gc>>>,
++
++    /// AVM1's reference to this clip, with the `PATHS_CHANGED` it was made at.
++    clip_reference: Lock<Option<(u32, MovieClipReference<'gc>)>>,
++    /// Whether a kept reference spells out this object's name.
++    named_in_reference: Cell<bool>,
+     place_frame: Cell<u16>,
+     depth: Cell<Depth>,
+     ratio: Cell<u16>,
+@@ -340,6 +350,8 @@ impl Default for DisplayObjectBase<'_> {
+                 cache: None,
+             }),
+             parent: Default::default(),
++            clip_reference: Lock::new(None),
++            named_in_reference: Cell::new(false),
+             place_frame: Default::default(),
+             depth: Default::default(),
+             ratio: Default::default(),
+@@ -388,7 +400,17 @@ impl<'gc> DisplayObjectBase<'gc> {
+         self.depth.get()
+     }
+ 
++    /// This object's name, parent or level is about to change.
++    fn path_changes(&self) {
++        if self.named_in_reference.take() {
++            PATHS_CHANGED.fetch_add(1, Ordering::Relaxed);
++        }
++    }
++
+     fn set_depth(&self, depth: Depth) {
++        if self.parent.get().is_none() {
++            self.path_changes();
++        }
+         self.depth.set(depth);
+     }
+ 
+@@ -632,6 +654,7 @@ impl<'gc> DisplayObjectBase<'gc> {
+     }
+ 
+     fn set_name(this: &Write<Self>, name: AvmString<'gc>) {
++        this.path_changes();
+         unlock!(this, Self, name).set(Some(name));
+     }
+ 
+@@ -679,6 +702,7 @@ impl<'gc> DisplayObjectBase<'gc> {
+     /// You should almost always use `DisplayObject.set_parent` instead, which
+     /// properly handles 'orphan' movie clips
+     fn set_parent_ignoring_orphan_list(this: &Write<Self>, parent: Option<DisplayObject<'gc>>) {
++        this.path_changes();
+         unlock!(this, Self, parent).set(parent)
+     }
+ 
+@@ -1899,6 +1923,24 @@ pub trait TDisplayObject<'gc>:
+         }
+     }
+ 
++    /// The reference kept by `keep_clip_reference`, if its path still holds.
++    #[no_dynamic]
++    fn clip_reference(self) -> Option<MovieClipReference<'gc>> {
++        let (when, reference) = self.base().clip_reference.get()?;
++        (when == PATHS_CHANGED.load(Ordering::Relaxed)).then_some(reference)
++    }
++
++    #[no_dynamic]
++    fn keep_clip_reference(self, mc: &Mutation<'gc>, reference: MovieClipReference<'gc>) {
++        let mut object = Some(DisplayObject::from(self));
++        while let Some(o) = object {
++            o.base().named_in_reference.set(true);
++            object = o.parent();
++        }
++        let when = PATHS_CHANGED.load(Ordering::Relaxed);
++        unlock!(Gc::write(mc, self.base()), DisplayObjectBase, clip_reference).set(Some((when, reference)));
++    }
++
+     /// Returns the Flash 4 slash-syntax path to this display object, e.g. `/foo/clip`.
+     /// Returned by the `_target` property in AVM1.
+     #[no_dynamic]

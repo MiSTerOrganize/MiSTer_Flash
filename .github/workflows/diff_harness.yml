@@ -40,8 +40,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: pc-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
-          restore-keys: pc-${{ hashFiles('Cargo.lock') }}-
+          key: pc-${{ hashFiles('Cargo.lock', 'patches/*') }}-${{ github.sha }}
+          restore-keys: pc-${{ hashFiles('Cargo.lock', 'patches/*') }}-
+      - name: Ruffle with our patches
+        run: sudo mkdir -p /opt/ruffle && sudo chown "$USER" /opt/ruffle && sh tools/ruffle.sh
       # Includes the parsers that read strangers' files (recordings, ZIPs) and
       # the check that the menu's rows cannot make a replay drift.
       - name: Unit tests

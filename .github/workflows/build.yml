@@ -61,15 +61,16 @@ jobs:
             ~/flash_target
             ~/flash_registry
             ~/flash_git
-          key: arm-${{ hashFiles('Cargo.lock', 'tools/docker/Dockerfile.arm') }}-${{ github.sha }}
-          restore-keys: arm-${{ hashFiles('Cargo.lock', 'tools/docker/Dockerfile.arm') }}-
+          key: arm-${{ hashFiles('Cargo.lock', 'tools/docker/Dockerfile.arm', 'patches/*') }}-${{ github.sha }}
+          restore-keys: arm-${{ hashFiles('Cargo.lock', 'tools/docker/Dockerfile.arm', 'patches/*') }}-
       - name: Build
         run: |
           mkdir -p ~/flash_target ~/flash_registry ~/flash_git out
           docker run --rm -v "$PWD":/src -v ~/flash_target:/target -v ~/flash_registry:/usr/local/cargo/registry \
             -v ~/flash_git:/usr/local/cargo/git -e CARGO_TARGET_DIR=/target -w /src flash_arm bash -ec '
-              cargo build --release --locked -p flash_player
-              arm-linux-gnueabihf-strip -o out/Flash /target/armv7-unknown-linux-gnueabihf/release/Flash
+              sh tools/ruffle.sh
+              cargo build --profile ship --locked -p flash_player
+              arm-linux-gnueabihf-strip -o out/Flash /target/armv7-unknown-linux-gnueabihf/ship/Flash
               arm-linux-gnueabihf-objdump -T out/Flash | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail -1 > out/glibc
               # Leave the cache readable for the runner.
               chmod -R a+rwX /target /usr/local/cargo/registry /usr/local/cargo/git'

@@ -6,11 +6,11 @@
 # copy, since the framework writes difference images beside each test.
 export W="${1:-/target}"
 FILTER="${2:-.}"
-RUFFLE=$(ls -d "$CARGO_HOME"/git/checkouts/ruffle-*/35881ef | head -1)
+sh "$(dirname "$0")/../ruffle.sh" || exit 1
 cargo build --release --locked -p reftest -j6 || exit 1
 export T="$W/ruffle_tests"
 if [ ! -f "$T/.copied" ]; then
-    mkdir -p "$T" && cp -r "$RUFFLE/tests/tests/swfs/." "$T/" && touch "$T/.copied" || exit 1
+    mkdir -p "$T" && git -C /opt/ruffle archive HEAD:tests/tests/swfs | tar -x -C "$T" && touch "$T/.copied" || exit 1
 fi
 mkdir -p "$W/ref_images"
 OUT="$W/reftest.txt"

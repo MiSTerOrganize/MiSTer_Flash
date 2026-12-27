@@ -1,0 +1,444 @@
+diff --git a/core/common/src/avm_string.rs b/core/common/src/avm_string.rs
+index 555568d..6f3ba66 100644
+--- a/core/common/src/avm_string.rs
++++ b/core/common/src/avm_string.rs
+@@ -14,3 +14,4 @@ pub use avm_string::AvmString;
+ pub use common::CommonStrings;
+ pub use context::{HasStringContext, StringContext};
+ pub use interner::{AvmAtom, AvmStringInterner};
++pub use repr::name_hash;
+diff --git a/core/common/src/avm_string/avm_string.rs b/core/common/src/avm_string/avm_string.rs
+index 9cb209c..2baf7ea 100644
+--- a/core/common/src/avm_string/avm_string.rs
++++ b/core/common/src/avm_string/avm_string.rs
+@@ -59,6 +59,12 @@ impl<'gc> AvmString<'gc> {
+         Gc::as_ref(self.0).as_wstr()
+     }
+ 
++    /// See [`super::name_hash`].
++    #[inline]
++    pub fn name_hash(&self) -> u32 {
++        self.0.name_hash()
++    }
++
+     pub fn as_interned(&self) -> Option<AvmAtom<'gc>> {
+         if self.0.is_interned() {
+             Some(AvmAtom(self.0))
+diff --git a/core/common/src/avm_string/repr.rs b/core/common/src/avm_string/repr.rs
+index 34e2368..cdea89f 100644
+--- a/core/common/src/avm_string/repr.rs
++++ b/core/common/src/avm_string/repr.rs
+@@ -1,5 +1,7 @@
+ use gc_arena::{Collect, Gc};
+-use ruffle_wstr::{WStr, WString, panic_on_invalid_length, ptr as wptr, wstr_impl_traits};
++use ruffle_wstr::{
++    Units, WStr, WString, panic_on_invalid_length, ptr as wptr, utils, wstr_impl_traits,
++};
+ use std::cell::Cell;
+ use std::ops::Deref;
+ 
+@@ -28,6 +30,10 @@ pub struct AvmStringRepr<'gc> {
+     // len <= chars_used <= capacity.
+     chars_used: Cell<u32>,
+ 
++    // `name_hash` once somebody asked for it; 0 before. The characters of a
++    // string never change, so neither does this.
++    name_hash: Cell<u32>,
++
+     // If Some, the string is Dependent. The owner is assumed to be non-dynamic.
+     owner: Option<Gc<'gc, Self>>,
+ }
+@@ -41,6 +47,7 @@ impl<'gc> AvmStringRepr<'gc> {
+             meta,
+             capacity,
+             chars_used: Cell::new(meta.len32()),
++            name_hash: Cell::new(0),
+             owner: None,
+         }
+     }
+@@ -70,6 +77,7 @@ impl<'gc> AvmStringRepr<'gc> {
+             // SAFETY: `&WStr` references always have valid metadata
+             meta: unsafe { wptr::WStrMetadata::of(wstr) },
+             chars_used: Cell::new(0),
++            name_hash: Cell::new(0),
+             capacity: Cell::new(wptr::WStrMetadata::new32(0, interned)),
+         }
+     }
+@@ -166,6 +174,18 @@ impl<'gc> AvmStringRepr<'gc> {
+         unsafe { &*wptr::from_raw_parts(self.ptr, self.meta) }
+     }
+ 
++    #[inline]
++    pub fn name_hash(&self) -> u32 {
++        match self.name_hash.get() {
++            0 => {
++                let hash = name_hash(self.as_wstr());
++                self.name_hash.set(hash);
++                hash
++            }
++            hash => hash,
++        }
++    }
++
+     pub fn is_interned(&self) -> bool {
+         self.capacity.get().is_wide()
+     }
+@@ -211,3 +231,22 @@ impl Default for AvmStringRepr<'_> {
+ }
+ 
+ wstr_impl_traits!(impl['gc] for AvmStringRepr<'gc>);
++
++/// A hash that is the same for names differing only in case. Never 0.
++pub fn name_hash(s: &WStr) -> u32 {
++    let mix = |h: u32, c: u32| (h ^ c).wrapping_mul(0x0100_0193);
++    let h = match s.units() {
++        Units::Bytes(b) => b.iter().fold(0x811C_9DC5, |h, &c| {
++            let c = if c < 0x80 {
++                c.to_ascii_lowercase().into()
++            } else {
++                utils::swf_to_lowercase(c.into())
++            };
++            mix(h, c.into())
++        }),
++        Units::Wide(w) => w
++            .iter()
++            .fold(0x811C_9DC5, |h, &c| mix(h, utils::swf_to_lowercase(c).into())),
++    };
++    (h ^ h >> 15).wrapping_mul(0x9E37_79B1).max(1)
++}
+diff --git a/core/src/avm1/object.rs b/core/src/avm1/object.rs
+index 12d9df2..3402997 100644
+--- a/core/src/avm1/object.rs
++++ b/core/src/avm1/object.rs
+@@ -449,6 +449,10 @@ pub fn search_prototype<'gc>(
+             return Err(Error::PrototypeRecursionLimit);
+         }
+ 
++        if let Some(value) = p.get_own_plain(name, activation) {
++            return Ok(Some((value, depth)));
++        }
++
+         if let Some(result) = p.call_getter(name, this.into(), activation).transpose() {
+             match result {
+                 Err(Error::PropertyRecursionLimit) => {
+diff --git a/core/src/avm1/object/script_object.rs b/core/src/avm1/object/script_object.rs
+index bc7d1c7..20eb436 100644
+--- a/core/src/avm1/object/script_object.rs
++++ b/core/src/avm1/object/script_object.rs
+@@ -247,6 +247,25 @@ impl<'gc> Object<'gc> {
+             })
+     }
+ 
++    /// The value of a property of this very object, when it is an ordinary
++    /// one: no getter, nothing the display list has to answer. Otherwise
++    /// `None`, and the long way has to be taken.
++    #[inline]
++    pub(crate) fn get_own_plain(
++        self,
++        name: AvmString<'gc>,
++        activation: &Activation<'_, 'gc>,
++    ) -> Option<Value<'gc>> {
++        let read = self.0.borrow();
++        if matches!(read.native, NativeObject::Super(_)) {
++            return None;
++        }
++        read.properties
++            .get(name, activation.is_case_sensitive())
++            .filter(|p| !p.is_virtual() && p.allow_swf_version(activation.swf_version()))
++            .map(|p| p.data())
++    }
++
+     /// Set a named property on the object.
+     pub(super) fn set_local(
+         self,
+diff --git a/core/src/avm1/property_map.rs b/core/src/avm1/property_map.rs
+index ac82a43..1537a1a 100644
+--- a/core/src/avm1/property_map.rs
++++ b/core/src/avm1/property_map.rs
+@@ -4,13 +4,73 @@
+ //! the insertion order of properties, which is necessary for accurate
+ //! enumeration order.
+ 
+-use crate::string::{AvmString, WStr, utils as string_utils};
+-use fnv::FnvBuildHasher;
++use crate::string::{AvmString, WStr, WString, name_hash};
+ use gc_arena::Collect;
+ use indexmap::{Equivalent, IndexMap};
+-use std::hash::{Hash, Hasher};
++use std::hash::{BuildHasherDefault, Hash, Hasher};
+ 
+-type FnvIndexMap<K, V> = IndexMap<K, V, FnvBuildHasher>;
++/// Passes on the hash of a name, which every `AvmString` keeps.
++#[derive(Default)]
++struct NameHasher(u32);
++
++impl Hasher for NameHasher {
++    fn finish(&self) -> u64 {
++        // Tables take bits from both ends.
++        u64::from(self.0) << 32 | u64::from(self.0)
++    }
++
++    fn write(&mut self, _: &[u8]) {
++        unreachable!("only names are hashed");
++    }
++
++    fn write_u32(&mut self, n: u32) {
++        self.0 = n;
++    }
++}
++
++/// What a property can be looked up by.
++pub trait Name {
++    fn hash(&self) -> u32;
++    fn is(&self, key: &AvmString<'_>, case_sensitive: bool) -> bool;
++}
++
++impl Name for AvmString<'_> {
++    #[inline]
++    fn hash(&self) -> u32 {
++        self.name_hash()
++    }
++
++    #[inline]
++    fn is(&self, key: &AvmString<'_>, case_sensitive: bool) -> bool {
++        std::ptr::eq(self.as_wstr(), key.as_wstr()) || self.name_hash() == key.name_hash() && same(self, key, case_sensitive)
++    }
++}
++
++impl Name for &WStr {
++    fn hash(&self) -> u32 {
++        name_hash(self)
++    }
++
++    fn is(&self, key: &AvmString<'_>, case_sensitive: bool) -> bool {
++        same(self, key, case_sensitive)
++    }
++}
++
++impl Name for WString {
++    fn hash(&self) -> u32 {
++        name_hash(self)
++    }
++
++    fn is(&self, key: &AvmString<'_>, case_sensitive: bool) -> bool {
++        same(self, key, case_sensitive)
++    }
++}
++
++fn same(a: &WStr, b: &WStr, case_sensitive: bool) -> bool {
++    if case_sensitive { a == b } else { a.eq_ignore_case(b) }
++}
++
++type FnvIndexMap<K, V> = IndexMap<K, V, BuildHasherDefault<NameHasher>>;
+ 
+ /// A map from property names to values.
+ #[derive(Default, Clone, Debug, Collect)]
+@@ -27,17 +87,17 @@ impl<'gc, V> PropertyMap<'gc, V> {
+         self.0.len()
+     }
+ 
+-    pub fn contains_key<T: AsRef<WStr>>(&self, key: T, case_sensitive: bool) -> bool {
++    pub fn contains_key<T: Name>(&self, key: T, case_sensitive: bool) -> bool {
+         if case_sensitive {
+-            self.0.contains_key(&CaseSensitive(key.as_ref()))
++            self.0.contains_key(&CaseSensitive(&key))
+         } else {
+-            self.0.contains_key(&CaseInsensitive(key.as_ref()))
++            self.0.contains_key(&CaseInsensitive(&key))
+         }
+     }
+ 
+     pub fn entry<'a>(&'a mut self, key: AvmString<'gc>, case_sensitive: bool) -> Entry<'gc, 'a, V> {
+         if case_sensitive {
+-            match self.0.get_index_of(&CaseSensitive(key.as_ref())) {
++            match self.0.get_index_of(&CaseSensitive(&key)) {
+                 Some(index) => Entry::Occupied(OccupiedEntry {
+                     map: &mut self.0,
+                     index,
+@@ -48,7 +108,7 @@ impl<'gc, V> PropertyMap<'gc, V> {
+                 }),
+             }
+         } else {
+-            match self.0.get_index_of(&CaseInsensitive(key.as_ref())) {
++            match self.0.get_index_of(&CaseInsensitive(&key)) {
+                 Some(index) => Entry::Occupied(OccupiedEntry {
+                     map: &mut self.0,
+                     index,
+@@ -62,20 +122,20 @@ impl<'gc, V> PropertyMap<'gc, V> {
+     }
+ 
+     /// Gets the value for the specified property.
+-    pub fn get<T: AsRef<WStr>>(&self, key: T, case_sensitive: bool) -> Option<&V> {
++    pub fn get<T: Name>(&self, key: T, case_sensitive: bool) -> Option<&V> {
+         if case_sensitive {
+-            self.0.get(&CaseSensitive(key.as_ref()))
++            self.0.get(&CaseSensitive(&key))
+         } else {
+-            self.0.get(&CaseInsensitive(key.as_ref()))
++            self.0.get(&CaseInsensitive(&key))
+         }
+     }
+ 
+     /// Gets a mutable reference to the value for the specified property.
+-    pub fn get_mut<T: AsRef<WStr>>(&mut self, key: T, case_sensitive: bool) -> Option<&mut V> {
++    pub fn get_mut<T: Name>(&mut self, key: T, case_sensitive: bool) -> Option<&mut V> {
+         if case_sensitive {
+-            self.0.get_mut(&CaseSensitive(key.as_ref()))
++            self.0.get_mut(&CaseSensitive(&key))
+         } else {
+-            self.0.get_mut(&CaseInsensitive(key.as_ref()))
++            self.0.get_mut(&CaseInsensitive(&key))
+         }
+     }
+ 
+@@ -104,12 +164,12 @@ impl<'gc, V> PropertyMap<'gc, V> {
+         self.0.iter_mut().rev().map(|(k, v)| (k.0, v))
+     }
+ 
+-    pub fn remove<T: AsRef<WStr>>(&mut self, key: T, case_sensitive: bool) -> Option<V> {
++    pub fn remove<T: Name>(&mut self, key: T, case_sensitive: bool) -> Option<V> {
+         // Note that we must use shift_remove to maintain order in case this object is enumerated.
+         if case_sensitive {
+-            self.0.shift_remove(&CaseSensitive(key.as_ref()))
++            self.0.shift_remove(&CaseSensitive(&key))
+         } else {
+-            self.0.shift_remove(&CaseInsensitive(key.as_ref()))
++            self.0.shift_remove(&CaseInsensitive(&key))
+         }
+     }
+ }
+@@ -154,34 +214,33 @@ impl<V> VacantEntry<'_, '_, V> {
+     }
+ }
+ 
+-/// Wraps a str-like type, causing the hash map to use a case insensitive hash and equality.
+-struct CaseInsensitive<T>(T);
++/// Wraps a name, for an equality that ignores case.
++struct CaseInsensitive<'a, T>(&'a T);
+ 
+-impl Hash for CaseInsensitive<&WStr> {
++impl<T: Name> Hash for CaseInsensitive<'_, T> {
+     fn hash<H: Hasher>(&self, state: &mut H) {
+-        swf_hash_string_ignore_case(self.0, state);
++        state.write_u32(self.0.hash());
+     }
+ }
+ 
+-impl<'gc> Equivalent<PropertyName<'gc>> for CaseInsensitive<&WStr> {
++impl<'gc, T: Name> Equivalent<PropertyName<'gc>> for CaseInsensitive<'_, T> {
+     fn equivalent(&self, key: &PropertyName<'gc>) -> bool {
+-        key.0.eq_ignore_case(self.0)
++        self.0.is(&key.0, false)
+     }
+ }
+ 
+-/// Wraps an str-like type, causing the property map to use a case insensitive hash lookup,
+-/// but case sensitive equality.
+-struct CaseSensitive<T>(T);
++/// Wraps a name, for an equality that looks at case. The hash still ignores it.
++struct CaseSensitive<'a, T>(&'a T);
+ 
+-impl Hash for CaseSensitive<&WStr> {
++impl<T: Name> Hash for CaseSensitive<'_, T> {
+     fn hash<H: Hasher>(&self, state: &mut H) {
+-        swf_hash_string_ignore_case(self.0, state);
++        state.write_u32(self.0.hash());
+     }
+ }
+ 
+-impl<'gc> Equivalent<PropertyName<'gc>> for CaseSensitive<&WStr> {
++impl<'gc, T: Name> Equivalent<PropertyName<'gc>> for CaseSensitive<'_, T> {
+     fn equivalent(&self, key: &PropertyName<'gc>) -> bool {
+-        key.0 == self.0
++        self.0.is(&key.0, true)
+     }
+ }
+ 
+@@ -196,12 +255,6 @@ struct PropertyName<'gc>(AvmString<'gc>);
+ 
+ impl Hash for PropertyName<'_> {
+     fn hash<H: Hasher>(&self, state: &mut H) {
+-        swf_hash_string_ignore_case(self.0.as_ref(), state);
++        state.write_u32(self.0.name_hash());
+     }
+ }
+-
+-fn swf_hash_string_ignore_case<H: Hasher>(s: &WStr, state: &mut H) {
+-    s.iter()
+-        .for_each(|c| string_utils::swf_to_lowercase(c).hash(state));
+-    state.write_u8(0xff);
+-}
+diff --git a/core/src/avm1/scope.rs b/core/src/avm1/scope.rs
+index 5660a1d..5164b5a 100644
+--- a/core/src/avm1/scope.rs
++++ b/core/src/avm1/scope.rs
+@@ -141,6 +141,14 @@ impl<'gc> Scope<'gc> {
+                 _ => Some(scope.values),
+             };
+ 
++            // Most variables are found right here.
++            if let Some(values) = values
++                && !values.as_display_object().is_some_and(|clip| clip.avm1_removed())
++                && let Some(value) = values.get_own_plain(name, activation)
++            {
++                return Ok(CallableValue::Callable(values, value));
++            }
++
+             if let Some(values) = values
+                 && values.has_property(activation, name)
+             {
+diff --git a/core/src/player.rs b/core/src/player.rs
+index 5566a44..7ef9ceb 100644
+--- a/core/src/player.rs
++++ b/core/src/player.rs
+@@ -306,6 +306,19 @@ impl<'gc> GcRootData<'gc> {
+ 
+ type GcArena = gc_arena::Arena<Rootable![GcRoot<'_>]>;
+ 
++/// An arena that collects garbage less often than by default: a cycle starts
++/// once twice as much was allocated as is alive, not half as much. On a slow
++/// CPU that is worth the memory.
++fn new_arena(root: impl for<'gc> FnOnce(&'gc Mutation<'gc>) -> GcRoot<'gc>) -> GcArena {
++    let arena = GcArena::new(root);
++    arena.metrics().set_pacing(gc_arena::metrics::Pacing {
++        sleep_factor: 2.0,
++        min_sleep: 16384,
++        ..Default::default()
++    });
++    arena
++}
++
+ #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+ enum RunState {
+     Playing,
+@@ -3092,7 +3105,7 @@ impl PlayerBuilder {
+                 debug_ui: Default::default(),
+ 
+                 // GC data
+-                gc_arena: Rc::new(RefCell::new(GcArena::new(|gc_context| {
++                gc_arena: Rc::new(RefCell::new(new_arena(|gc_context| {
+                     Self::create_gc_root(
+                         gc_context,
+                         player_version,
+diff --git a/wstr/src/ops.rs b/wstr/src/ops.rs
+index 8e28317..7731b56 100644
+--- a/wstr/src/ops.rs
++++ b/wstr/src/ops.rs
+@@ -118,6 +118,17 @@ pub fn str_eq(left: &WStr, right: &WStr) -> bool {
+ }
+ 
+ pub fn str_eq_ignore_case(left: &WStr, right: &WStr) -> bool {
++    if left.len() != right.len() {
++        return false;
++    }
++    if core::ptr::eq(left, right) {
++        return true;
++    }
++    if let (Units::Bytes(a), Units::Bytes(b)) = (left.units(), right.units()) {
++        return core::iter::zip(a, b).all(|(&a, &b)| {
++            a == b || utils::swf_to_lowercase(a.into()) == utils::swf_to_lowercase(b.into())
++        });
++    }
+     let left = left.iter().map(utils::swf_to_lowercase);
+     let right = right.iter().map(utils::swf_to_lowercase);
+     left.eq(right)

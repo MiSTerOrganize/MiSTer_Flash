@@ -121,6 +121,15 @@ drawing; when it is far behind, steps are dropped and it runs slower.
 - Ruffle's own image tests: 279 pass, 105 fail, 10 skipped. The failures are
   mostly edges at low quality, some filters, H.264 video, and text sizes.
 
+### Changes to Ruffle
+
+`tools/ruffle.sh` puts the pinned Ruffle in `/opt/ruffle` with `patches/*.patch`, and `Cargo.toml` takes it from there.
+
+- 0001: names keep their case-insensitive hash, plain property lookups search once, and memory is cleaned up less often.
+- 0002: a clip keeps the reference scripts use for it, instead of spelling out its path every time.
+
+Check a patch with `tools/reftest/scripts.sh` (1,570 script tests; the results must match a build without it).
+
 ## 5. Order of work
 
 1. CPU renderer on the PC: render SWFs headless to PNG, compare against

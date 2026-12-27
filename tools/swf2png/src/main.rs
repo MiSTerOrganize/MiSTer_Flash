@@ -3,7 +3,7 @@
 //! usage: swf2png <file.swf> <out_dir> [frames=60] [every=10]
 //!                [--out WxH] [--logical WxH] [--quality low|medium|high|best]
 //!                [--no-png] [--script "FRAME:ACTION;..."] [--mash SEED]
-//!                [--profile FILE]
+//!                [--profile FILE] [--from FRAME, where timing and profile start]
 //!
 //! Script actions: `click X,Y` (logical stage pixels), `move X,Y`, `down KEY`,
 //! `up KEY`, `tap KEY`. KEY is Left, Right, Up, Down, Space, Enter, Ctrl, Shift,
@@ -132,6 +132,7 @@ fn main() {
     let mut script = String::new();
     let mut profile_path = None;
     let mut mash_seed = None;
+    let mut from = 1;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -144,6 +145,7 @@ fn main() {
             "--no-png" => save = false,
             "--profile" => profile_path = Some(PathBuf::from(args.next().expect("--profile FILE"))),
             "--script" => script = args.next().expect("--script TEXT"),
+            "--from" => from = args.next().expect("--from FRAME").parse().expect("frame"),
             "--mash" => mash_seed = Some(args.next().expect("--mash SEED").parse().expect("seed")),
             _ => positional.push(a),
         }
@@ -189,12 +191,14 @@ fn main() {
     events.sort_by_key(|(frame, _)| *frame);
     let mut events = events.into_iter().peekable();
 
-    if profile_path.is_some() {
-        profile::start();
-    }
-    let mut logic = Vec::with_capacity(frames as usize);
-    let mut draw = Vec::with_capacity(frames as usize);
+    let (mut logic, mut draw) = (Vec::new(), Vec::new());
     for frame in 1..=frames {
+        if frame == from {
+            (logic, draw) = (Vec::new(), Vec::new());
+            if profile_path.is_some() {
+                profile::start();
+            }
+        }
         let t = Instant::now();
         while let Some((_, event)) = events.next_if(|(f, _)| *f <= frame) {
             lock.handle_event(event);
@@ -224,7 +228,7 @@ fn main() {
     let late = whole.iter().filter(|t| **t > budget).count();
     let (avg, p95, worst) = stats(whole);
     println!(
-        "{}: {frames} frames, movie rate {rate:.1} fps, avg {avg:.2} ms/frame \
+        "{}: frames {from}-{frames}, movie rate {rate:.1} fps, avg {avg:.2} ms/frame \
          (logic {logic_avg:.2}, draw {draw_avg:.2}), p95 {p95:.2}, worst {worst:.2} ms, \
          {late} over the {:.1} ms budget",
         swf.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),

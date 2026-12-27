@@ -221,14 +221,43 @@ fn pixels(target: &mut sk::Pixmap) -> &mut [u32] {
     bytemuck::cast_slice_mut(target.data_mut())
 }
 
+/// Split a mask into stretches that are all shut (left out), all open, or
+/// something between, so the first two can be drawn without looking at it.
+fn mask_runs(mask: &[u8], mut f: impl FnMut(std::ops::Range<usize>, bool)) {
+    let kind = |i: usize| match mask.get(i..i + 4) {
+        Some(&[a, b, c, d]) => match u32::from_ne_bytes([a, b, c, d]) {
+            0 => 0,
+            u32::MAX => 1,
+            _ => 2,
+        },
+        _ => 2,
+    };
+    let mut at = 0;
+    while at < mask.len() {
+        let (from, k) = (at, kind(at));
+        at += 4;
+        while at < mask.len() && kind(at) == k {
+            at += 4;
+        }
+        if k != 0 {
+            f(from..at.min(mask.len()), k == 1);
+        }
+    }
+}
+
 fn blend_solid(row: &mut [u32], color: u32, cov: u32, mask: Option<&[u8]>) {
     if let Some(mask) = mask {
-        for (d, m) in row.iter_mut().zip(mask) {
-            let m = u32::from(*m);
-            if m != 0 {
-                *d = over(scale(color, cov * (m + (m >> 7)) >> 8), *d);
+        mask_runs(mask, |part, open| {
+            if open {
+                return blend_solid(&mut row[part], color, cov, None);
             }
-        }
+            for (d, m) in row[part.clone()].iter_mut().zip(&mask[part]) {
+                let m = u32::from(*m);
+                if m != 0 {
+                    *d = over(scale(color, cov * (m + (m >> 7)) >> 8), *d);
+                }
+            }
+        });
         return;
     }
     let color = if cov == 256 { color } else { scale(color, cov) };
@@ -243,12 +272,17 @@ fn blend_solid(row: &mut [u32], color: u32, cov: u32, mask: Option<&[u8]>) {
 
 fn blend_line(row: &mut [u32], line: &[u32], cov: u32, mask: Option<&[u8]>) {
     if let Some(mask) = mask {
-        for ((d, s), m) in row.iter_mut().zip(line).zip(mask) {
-            let m = u32::from(*m);
-            if m != 0 {
-                *d = over(scale(*s, cov * (m + (m >> 7)) >> 8), *d);
+        mask_runs(mask, |part, open| {
+            if open {
+                return blend_line(&mut row[part.clone()], &line[part], cov, None);
             }
-        }
+            for ((d, s), m) in row[part.clone()].iter_mut().zip(&line[part.clone()]).zip(&mask[part]) {
+                let m = u32::from(*m);
+                if m != 0 {
+                    *d = over(scale(*s, cov * (m + (m >> 7)) >> 8), *d);
+                }
+            }
+        });
     } else if cov == 256 {
         for (d, s) in row.iter_mut().zip(line) {
             match s >> 24 {
