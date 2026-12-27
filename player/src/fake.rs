@@ -11,13 +11,17 @@
 //!   `100 shot name`  write the picture on screen to `name.png`
 //!   `200 end`        write `sound.raw` and stop
 //! Files go to `FLASH_OUT`, with `trace`: a checksum of the movie's own picture
-//! after each step that was drawn.
+//! after each step that was drawn. What each picture cost is printed at the end,
+//! and `FLASH_PROFILE=<file>[,<ms>]` says where the time went (only in pictures
+//! that took longer than that many ms), for `tools/swf2png/symbolize.sh`.
+//! `FLASH_START=<seconds>` sets the clock, which makes runs repeatable.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use crate::input::{BUTTONS, Raw};
 use crate::link::{HEIGHT, Link, WIDTH};
+use crate::profile;
 
 #[derive(Default)]
 pub struct Fake {
@@ -35,6 +39,9 @@ struct State {
     raw: Raw,
     sound: Vec<u8>,
     trace: String,
+    /// Logic and drawing of each picture, in nanoseconds.
+    costs: Vec<(u64, u64)>,
+    samples: usize,
 }
 
 impl Fake {
@@ -49,7 +56,22 @@ impl Fake {
             })
             .collect();
         let out = std::env::var_os("FLASH_OUT").map_or_else(|| ".".into(), PathBuf::from);
+        if std::env::var_os("FLASH_PROFILE").is_some() {
+            profile::start();
+        }
         Some(Fake { events, out, state: Mutex::default() })
+    }
+
+    /// What the last picture cost.
+    pub fn took(&self, logic: u64, draw: u64) {
+        let s = &mut *self.state.lock().unwrap();
+        s.costs.push((logic, draw));
+        if let Some((_, over)) = std::env::var("FLASH_PROFILE").ok().as_deref().and_then(|p| p.split_once(',')) {
+            if logic + draw < over.parse::<u64>().expect("milliseconds") * 1_000_000 {
+                profile::keep(s.samples);
+            }
+            s.samples = profile::count();
+        }
     }
 
     pub fn trace(&self, step: u64, picture: &[u8]) {
@@ -95,6 +117,18 @@ impl Fake {
                 ["end"] => {
                     std::fs::write(self.out.join("sound.raw"), &s.sound).expect("write the sound");
                     std::fs::write(self.out.join("trace"), &s.trace).expect("write the trace");
+                    if let Ok(p) = std::env::var("FLASH_PROFILE") {
+                        profile::finish(p.split(',').next().unwrap().as_ref()).expect("write the profile");
+                    }
+                    let ms = |ns: u64| ns as f64 / 1e6;
+                    let mut slow: Vec<_> = s.costs.iter().enumerate().collect();
+                    slow.sort_by_key(|(_, c)| std::cmp::Reverse(c.0 + c.1));
+                    for (n, c) in slow.iter().take(10) {
+                        eprint!("{n}: {:.0}+{:.0}  ", ms(c.0), ms(c.1));
+                    }
+                    let n = s.costs.len().max(1) as f64;
+                    let whole = s.costs.iter().fold((0, 0), |a, c| (a.0 + c.0, a.1 + c.1));
+                    eprintln!("ms\naverage {:.2}+{:.2} ms", ms(whole.0) / n, ms(whole.1) / n);
                     eprintln!("end of script");
                     std::process::exit(0);
                 }

@@ -1,0 +1,485 @@
+diff --git a/core/src/avm2/object.rs b/core/src/avm2/object.rs
+index ff146c55..ddd98157 100644
+--- a/core/src/avm2/object.rs
++++ b/core/src/avm2/object.rs
+@@ -937,7 +937,7 @@ impl Eq for Object<'_> {}
+ 
+ impl Hash for Object<'_> {
+     fn hash<H: Hasher>(&self, state: &mut H) {
+-        self.as_ptr().hash(state);
++        self.base().number().hash(state);
+     }
+ }
+ 
+diff --git a/core/src/avm2/object/class_object.rs b/core/src/avm2/object/class_object.rs
+index a9ed61c7..0aa98cf7 100644
+--- a/core/src/avm2/object/class_object.rs
++++ b/core/src/avm2/object/class_object.rs
+@@ -854,7 +854,7 @@ impl Eq for ClassObject<'_> {}
+ 
+ impl Hash for ClassObject<'_> {
+     fn hash<H: Hasher>(&self, state: &mut H) {
+-        self.as_ptr().hash(state);
++        self.base().number().hash(state);
+     }
+ }
+ 
+diff --git a/core/src/avm2/object/script_object.rs b/core/src/avm2/object/script_object.rs
+index a4485efe..c087edbc 100644
+--- a/core/src/avm2/object/script_object.rs
++++ b/core/src/avm2/object/script_object.rs
+@@ -16,7 +16,7 @@ use gc_arena::{
+     Collect, DynamicRoot, Gc, GcWeak, Mutation, Rootable,
+     lock::{Lock, RefLock},
+ };
+-use std::cell::{Ref, RefMut};
++use std::cell::{Cell, Ref, RefMut};
+ use std::fmt::Debug;
+ 
+ /// A class instance allocator that allocates `ScriptObject`s.
+@@ -72,6 +72,11 @@ pub struct ScriptObjectData<'gc> {
+     /// Implicit prototype of this script object.
+     proto: Lock<Option<Object<'gc>>>,
+ 
++    /// This object's number, from the first time it was used as a key. The order
++    /// of a Dictionary follows from its keys' hashes; addresses would make that
++    /// different from one run to the next.
++    number: Cell<u32>,
++
+     /// The `Class` that this is an instance of.
+     instance_class: Class<'gc>,
+ 
+@@ -166,6 +171,7 @@ impl<'gc> ScriptObjectData<'gc> {
+             values: RefLock::new(Default::default()),
+             slots,
+             bound_methods: RefLock::new(Vec::new()),
++            number: Cell::new(0),
+             proto: Lock::new(proto),
+             instance_class,
+             vtable: Lock::new(vtable),
+@@ -177,6 +183,19 @@ impl<'gc> ScriptObjectData<'gc> {
+ pub struct ScriptObjectWrapper<'gc>(pub Gc<'gc, ScriptObjectData<'gc>>);
+ 
+ impl<'gc> ScriptObjectWrapper<'gc> {
++    /// This object's number, for hashing.
++    pub fn number(&self) -> u32 {
++        thread_local! {
++            static LAST: Cell<u32> = const { Cell::new(0) };
++        }
++        let number = &self.0.number;
++        if number.get() == 0 {
++            LAST.set(LAST.get().wrapping_add(1).max(1));
++            number.set(LAST.get());
++        }
++        number.get()
++    }
++
+     /// Retrieve the values stored directly on this ScriptObjectData.
+     pub fn values(&self) -> Ref<'_, DynamicMap<DynamicKey<'gc>, Value<'gc>>> {
+         self.0.values.borrow()
+diff --git a/core/src/avm2/vtable.rs b/core/src/avm2/vtable.rs
+index ea299b01..f5299d4d 100644
+--- a/core/src/avm2/vtable.rs
++++ b/core/src/avm2/vtable.rs
+@@ -14,7 +14,7 @@ use crate::string::{AvmString, StringContext};
+ use gc_arena::barrier::{field, unlock};
+ use gc_arena::lock::Lock;
+ use gc_arena::{Collect, Gc, Mutation};
+-use std::collections::HashMap;
++use fnv::FnvHashMap as HashMap;
+ 
+ #[derive(Collect, Clone, Copy)]
+ #[collect(no_drop)]
+@@ -271,8 +271,8 @@ impl<'gc> VTable<'gc> {
+         // (and it's far from the only verification check we lack anyway)
+ 
+         let mut resolved_traits = PropertyMap::new();
+-        let mut slot_metadata_table = HashMap::new();
+-        let mut disp_metadata_table = HashMap::new();
++        let mut slot_metadata_table = HashMap::default();
++        let mut disp_metadata_table = HashMap::default();
+         let mut slot_table = Vec::new();
+         let mut method_table = Vec::new();
+ 
+diff --git a/core/src/bitmap/operations.rs b/core/src/bitmap/operations.rs
+index 4db9211a..8d1cacb9 100644
+--- a/core/src/bitmap/operations.rs
++++ b/core/src/bitmap/operations.rs
+@@ -275,74 +275,52 @@ pub fn perlin_noise<'gc>(
+         if base.1 == 0.0 { 0.0 } else { 1.0 / base.1 },
+     );
+ 
+-    for y in 0..write.height() {
+-        for x in 0..write.width() {
+-            let px = x as f64;
+-            let py = y as f64;
++    // Which of the noise channels goes to which colour. The grayscale mode has
++    // one for all three, and one for alpha.
++    // Otherwise, Flash seems to pass the `color_channel` parameter to
++    // `turbulence` somewhat strangely. It's not always r=0, g=1, b=2, a=3;
++    // instead, it skips incrementing the parameter after channels that are not
++    // included in `channel_options`.
++    let mut channels = 0;
++    let mut from = [None; 4];
++    if grayscale {
++        from = [Some(0), Some(0), Some(0), None];
++        channels = 1;
++        if channel_options.contains(ChannelOptions::ALPHA) {
++            from[3] = Some(1);
++            channels = 2;
++        }
++    } else {
++        for (c, from) in from.iter_mut().enumerate() {
++            // `c` is always in 0..4, so `1 << c` is never actually truncated here
++            if channel_options.contains(ChannelOptions::from_bits_truncate(1 << c)) {
++                *from = Some(channels);
++                channels += 1;
++            }
++        }
++    }
++    let size = (write.width() as f64, write.height() as f64);
++    let mut row = vec![[0.0; 4]; write.width() as usize];
+ 
++    for y in 0..write.height() {
++        turb.row(
++            channels,
++            y as f64,
++            base_freq,
++            num_octaves,
++            fractal_noise,
++            stitch,
++            size,
++            &offsets,
++            &mut row,
++        );
++        for (x, sums) in row.iter().enumerate() {
++            let x = x as u32;
+             let mut noise = [0.0; 4];
+-
+-            // grayscale mode is different enough to warrant its own branch
+-            if grayscale {
+-                noise[0] = turb.turbulence(
+-                    0,
+-                    (px, py),
+-                    base_freq,
+-                    num_octaves,
+-                    fractal_noise,
+-                    stitch,
+-                    (0.0, 0.0),
+-                    (write.width() as f64, write.height() as f64),
+-                    &offsets,
+-                );
+-
+-                noise[1] = noise[0];
+-                noise[2] = noise[0];
+-
+-                noise[3] = if channel_options.contains(ChannelOptions::ALPHA) {
+-                    turb.turbulence(
+-                        1,
+-                        (px, py),
+-                        base_freq,
+-                        num_octaves,
+-                        fractal_noise,
+-                        stitch,
+-                        (0.0, 0.0),
+-                        (write.width() as f64, write.height() as f64),
+-                        &offsets,
+-                    )
+-                } else {
+-                    1.0
+-                };
+-            } else {
+-                // Flash seems to pass the `color_channel` parameter to `turbulence`
+-                // somewhat strangely. It's not always r=0, g=1, b=2, a=3; instead,
+-                // it skips incrementing the parameter after channels that are
+-                // not included in `channel_options`.
+-                let mut channel = 0;
+-
+-                for (c, noise_c) in noise.iter_mut().enumerate() {
+-                    // this will work both in fractal_sum and turbulence "modes",
+-                    // because of the saturating conversion to u8
+-                    *noise_c = if c == 3 { 1.0 } else { -1.0 };
+-
+-                    // `c` is always in 0..4, so `1 << c` is never actually truncated here
+-                    let c = ChannelOptions::from_bits_truncate(1 << c);
+-                    if channel_options.contains(c) {
+-                        *noise_c = turb.turbulence(
+-                            channel,
+-                            (px, py),
+-                            base_freq,
+-                            num_octaves,
+-                            fractal_noise,
+-                            stitch,
+-                            (0.0, 0.0),
+-                            (write.width() as f64, write.height() as f64),
+-                            &offsets,
+-                        );
+-                        channel += 1;
+-                    }
+-                }
++            for (c, noise_c) in noise.iter_mut().enumerate() {
++                // this will work both in fractal_sum and turbulence "modes",
++                // because of the saturating conversion to u8
++                *noise_c = from[c].map_or(if c == 3 { 1.0 } else { -1.0 }, |i| sums[i]);
+             }
+ 
+             let mut color = [0_u8; 4];
+diff --git a/core/src/bitmap/turbulence.rs b/core/src/bitmap/turbulence.rs
+index 340b92b8..5b35ece6 100644
+--- a/core/src/bitmap/turbulence.rs
++++ b/core/src/bitmap/turbulence.rs
+@@ -113,83 +113,25 @@ impl Turbulence {
+         }
+     }
+ 
+-    fn noise2(
+-        &self,
+-        color_channel: usize,
+-        vec: (f64, f64),
+-        stitch_info: Option<StitchInfo>,
+-    ) -> f64 {
+-        let t = vec.0 + PERLIN_N as f64;
+-        let mut bx0 = t as i32;
+-        let mut bx1 = bx0 + 1;
+-        let rx0 = t - (t as i32) as f64;
+-        let rx1 = rx0 - 1.0;
+-
+-        let t = vec.1 + PERLIN_N as f64;
+-        let mut by0 = t as i32;
+-        let mut by1 = by0 + 1;
+-        let ry0 = t - (t as i32) as f64;
+-        let ry1 = ry0 - 1.0;
+-
+-        // If stitching, adjust lattice points accordingly.
+-        if let Some(stitch_info) = stitch_info {
+-            if bx0 >= stitch_info.wrap_x {
+-                bx0 -= stitch_info.width;
+-            }
+-            if bx1 >= stitch_info.wrap_x {
+-                bx1 -= stitch_info.width;
+-            }
+-            if by0 >= stitch_info.wrap_y {
+-                by0 -= stitch_info.height;
+-            }
+-            if by1 >= stitch_info.wrap_y {
+-                by1 -= stitch_info.height;
+-            }
+-        }
+-
+-        bx0 &= BM;
+-        bx1 &= BM;
+-        by0 &= BM;
+-        by1 &= BM;
+-
+-        let i = self.lattice_selector[bx0 as usize];
+-        let j = self.lattice_selector[bx1 as usize];
+-        let b00 = self.lattice_selector[(i + by0) as usize];
+-        let b10 = self.lattice_selector[(j + by0) as usize];
+-        let b01 = self.lattice_selector[(i + by1) as usize];
+-        let b11 = self.lattice_selector[(j + by1) as usize];
+-
+-        let sx = s_curve(rx0);
+-        let sy = s_curve(ry0);
+-
+-        let q = self.gradient[color_channel][b00 as usize];
+-        let u = rx0 * q[0] + ry0 * q[1];
+-        let q = self.gradient[color_channel][b10 as usize];
+-        let v = rx1 * q[0] + ry0 * q[1];
+-        let a = lerp(sx, u, v);
+-
+-        let q = self.gradient[color_channel][b01 as usize];
+-        let u = rx0 * q[0] + ry1 * q[1];
+-        let q = self.gradient[color_channel][b11 as usize];
+-        let v = rx1 * q[0] + ry1 * q[1];
+-        let b = lerp(sx, u, v);
+-
+-        lerp(sy, a, b)
+-    }
+-
++    /// One row of a picture: for every pixel, the noise of the first
++    /// `channels` channels. This is the reference implementation's
++    /// `turbulence()` and `noise2()` with the loops turned inside out, so that
++    /// whatever is the same from one pixel to the next is worked out once. Each
++    /// pixel goes through the same operations in the same order, so the result
++    /// is the same to the last bit.
+     #[expect(clippy::too_many_arguments)]
+-    pub fn turbulence(
++    pub fn row(
+         &self,
+-        color_channel: usize,
+-        point: (f64, f64),
++        channels: usize,
++        y: f64,
+         mut base_freq: (f64, f64),
+         num_octaves: usize,
+         fractal_sum: bool,
+         do_stitching: bool,
+-        tile_pos: (f64, f64),
+         tile_size: (f64, f64),
+         octave_offsets: &[(f64, f64)],
+-    ) -> f64 {
++        out: &mut [[f64; 4]],
++    ) {
+         let mut stitch_info: Option<StitchInfo> = None; // Not stitching when None.
+         // Adjust the base frequencies if necessary for stitching.
+         if do_stitching {
+@@ -219,30 +161,79 @@ impl Turbulence {
+             stitch_info = Some(StitchInfo {
+                 width: w,
+                 height: h,
+-                wrap_x: (tile_pos.0 * base_freq.0) as i32 + PERLIN_N + w,
+-                wrap_y: (tile_pos.1 * base_freq.1) as i32 + PERLIN_N + h,
++                wrap_x: PERLIN_N + w,
++                wrap_y: PERLIN_N + h,
+             });
+         }
+-        let mut sum = 0.0;
++        out.fill([0.0; 4]);
+         let mut ratio = 1.0;
+-        for octave in 0..num_octaves {
+-            let offset = octave_offsets.get(octave).unwrap();
+-            let vec = (
+-                (point.0 + offset.0) * base_freq.0 * ratio,
+-                (point.1 + offset.1) * base_freq.1 * ratio,
+-            );
+-            let noise = self.noise2(color_channel, vec, stitch_info);
+-            sum += if fractal_sum { noise } else { noise.abs() } / ratio;
++        for offset in &octave_offsets[..num_octaves] {
++            let t = (y + offset.1) * base_freq.1 * ratio + PERLIN_N as f64;
++            let ry0 = t - (t as i32) as f64;
++            let ry1 = ry0 - 1.0;
++            let sy = s_curve(ry0);
++            let mut by0 = t as i32;
++            let mut by1 = by0.wrapping_add(1);
++            if let Some(stitch_info) = stitch_info {
++                if by0 >= stitch_info.wrap_y {
++                    by0 = by0.wrapping_sub(stitch_info.height);
++                }
++                if by1 >= stitch_info.wrap_y {
++                    by1 = by1.wrapping_sub(stitch_info.height);
++                }
++            }
++            by0 &= BM;
++            by1 &= BM;
++
++            // Dividing by a power of two is exact this way too.
++            let share = 1.0 / ratio;
++            let mut cell = None;
++            // For each channel the four corners' gradients: the x part, and the
++            // y part already multiplied.
++            let mut corners = [[[0.0; 2]; 4]; 4];
++            for (x, sum) in out.iter_mut().enumerate() {
++                let t = (x as f64 + offset.0) * base_freq.0 * ratio + PERLIN_N as f64;
++                let whole = t as i32;
++                let rx0 = t - whole as f64;
++                let rx1 = rx0 - 1.0;
++                if cell != Some(whole) {
++                    cell = Some(whole);
++                    let mut bx0 = whole;
++                    let mut bx1 = bx0.wrapping_add(1);
++                    if let Some(stitch_info) = stitch_info {
++                        if bx0 >= stitch_info.wrap_x {
++                            bx0 = bx0.wrapping_sub(stitch_info.width);
++                        }
++                        if bx1 >= stitch_info.wrap_x {
++                            bx1 = bx1.wrapping_sub(stitch_info.width);
++                        }
++                    }
++                    let i = self.lattice_selector[(bx0 & BM) as usize];
++                    let j = self.lattice_selector[(bx1 & BM) as usize];
++                    let at = [(i + by0, ry0), (j + by0, ry0), (i + by1, ry1), (j + by1, ry1)]
++                        .map(|(b, ry)| (self.lattice_selector[b as usize] as usize, ry));
++                    for (corners, gradient) in corners.iter_mut().zip(&self.gradient) {
++                        *corners = at.map(|(b, ry)| [gradient[b][0], ry * gradient[b][1]]);
++                    }
++                }
++                let sx = s_curve(rx0);
++                for (sum, [p, q, r, s]) in sum[..channels].iter_mut().zip(&corners) {
++                    let a = lerp(sx, rx0 * p[0] + p[1], rx1 * q[0] + q[1]);
++                    let b = lerp(sx, rx0 * r[0] + r[1], rx1 * s[0] + s[1]);
++                    let noise = lerp(sy, a, b);
++                    *sum += if fractal_sum { noise } else { noise.abs() } * share;
++                }
++            }
++
+             ratio *= 2.0;
+             if let Some(ref mut stitch_info) = stitch_info {
+                 // Update stitch values. Subtracting PerlinN before the multiplication and
+                 // adding it afterward simplifies to subtracting it once.
+-                stitch_info.width *= 2;
+-                stitch_info.wrap_x = 2 * stitch_info.wrap_x - PERLIN_N;
+-                stitch_info.height *= 2;
+-                stitch_info.wrap_y = 2 * stitch_info.wrap_y - PERLIN_N;
++                stitch_info.width = stitch_info.width.wrapping_mul(2);
++                stitch_info.wrap_x = stitch_info.wrap_x.wrapping_mul(2).wrapping_sub(PERLIN_N);
++                stitch_info.height = stitch_info.height.wrapping_mul(2);
++                stitch_info.wrap_y = stitch_info.wrap_y.wrapping_mul(2).wrapping_sub(PERLIN_N);
+             }
+         }
+-        sum
+     }
+ }
+diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/movie_clip.rs
+index 19466bc2..020eddf8 100644
+--- a/core/src/display_object/movie_clip.rs
++++ b/core/src/display_object/movie_clip.rs
+@@ -51,7 +51,7 @@ use smallvec::SmallVec;
+ use std::borrow::Cow;
+ use std::cell::{Cell, OnceCell, Ref, RefCell, RefMut};
+ use std::cmp::max;
+-use std::collections::HashMap;
++use fnv::FnvHashMap as HashMap;
+ use swf::extensions::ReadSwfExt;
+ use swf::{ClipEventFlag, DefineBitsLossless, FrameLabelData, TagCode, UTF_8};
+ 
+@@ -4801,7 +4801,7 @@ impl<'gc> MovieClipShared<'gc> {
+         let tags = write.eager_tags.remove(&frame);
+         // Optimization: free memory when the last tag is removed.
+         if tags.is_some() && write.eager_tags.is_empty() {
+-            write.eager_tags = HashMap::new();
++            write.eager_tags = HashMap::default();
+         }
+         tags
+     }
+diff --git a/core/src/library.rs b/core/src/library.rs
+index b89702eb..384064df 100644
+--- a/core/src/library.rs
++++ b/core/src/library.rs
+@@ -17,7 +17,7 @@ use ruffle_wstr::{WStr, WString};
+ use crate::backend::ui::{FontDefinition, UiBackend};
+ use crate::font::DefaultFont;
+ use fnv::{FnvHashMap, FnvHashSet};
+-use std::collections::HashMap;
++use fnv::FnvHashMap as HashMap;
+ 
+ #[derive(Clone, Collect)]
+ #[collect(no_drop)]
+@@ -42,7 +42,7 @@ impl Default for Avm2ClassRegistry<'_> {
+ impl<'gc> Avm2ClassRegistry<'gc> {
+     pub fn new() -> Self {
+         Self {
+-            class_map: HashMap::new(),
++            class_map: HashMap::default(),
+         }
+     }
+ 
+@@ -106,8 +106,8 @@ impl<'gc> MovieLibrary<'gc> {
+     pub fn new(swf: SwfMovie<'gc>) -> Self {
+         Self {
+             swf,
+-            characters: HashMap::new(),
+-            imported_assets: HashMap::new(),
++            characters: HashMap::default(),
++            imported_assets: HashMap::default(),
+             export_characters: Avm1PropertyMap::new(),
+             jpeg_tables: None,
+             fonts: Default::default(),
+@@ -379,7 +379,7 @@ struct MovieLibraries<'gc>(HashMap<SwfMovie<'gc>, MovieLibrary<'gc>>);
+ 
+ impl<'gc> MovieLibraries<'gc> {
+     fn new() -> Self {
+-        Self(HashMap::new())
++        Self(HashMap::default())
+     }
+ 
+     fn get(&self, key: SwfMovie<'gc>) -> Option<&MovieLibrary<'gc>> {

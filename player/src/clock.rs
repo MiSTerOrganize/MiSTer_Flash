@@ -59,6 +59,15 @@ unsafe extern "C" fn clock_gettime(clock: libc::clockid_t, out: *mut libc::times
     0
 }
 
+/// Rust's hash tables start from random numbers, and the order of their entries
+/// follows from that. With the same numbers every time, so does what a movie
+/// does that goes by such an order.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn getrandom(out: *mut libc::c_void, len: libc::size_t, _: libc::c_uint) -> libc::ssize_t {
+    unsafe { std::ptr::write_bytes(out.cast::<u8>(), 0x5A, len) };
+    len as _
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Instant, SystemTime, UNIX_EPOCH};

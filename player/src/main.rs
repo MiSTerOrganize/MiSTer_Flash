@@ -21,6 +21,8 @@ mod link;
 mod menu;
 mod movie;
 mod osd;
+#[path = "../../tools/swf2png/src/profile.rs"]
+mod profile;
 mod sound;
 mod take;
 
@@ -41,6 +43,9 @@ use ruffle_core::tag_utils::SwfMovieData;
 use ruffle_core::{FloatDuration, Player, PlayerBuilder, StageScaleMode};
 use ruffle_render::quality::StageQuality;
 use ruffle_render_tinyskia::TinySkiaRenderBackend;
+use tracing_subscriber::filter::{LevelFilter, Targets};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 use backends::{Files, Pointer, Saves, Sound, Ui};
 use input::{Controls, Raw, STAGE, Translator, pad};
@@ -59,6 +64,8 @@ const CATCH_UP: u16 = 5;
 /// The same after a picture that was on time: one busy moment is caught up with
 /// in full. Always allowing this many would show a heavy movie as a slide show.
 const CATCH_UP_ONCE: u16 = 10;
+/// The most time to spend on catching up before looking at the pads again.
+const TOO_LONG: u64 = 120_000_000;
 
 fn root(path: &str) -> PathBuf {
     std::env::var_os("FLASH_ROOT").map_or_else(|| "/media/fat".into(), PathBuf::from).join(path)
@@ -233,6 +240,7 @@ struct App {
     pick_time: Option<SystemTime>,
     /// Another pick was made since; the card thread looks for one.
     new_pick: Arc<AtomicBool>,
+    looked: u64,
     /// For saving on the way out.
     player: Option<Arc<Mutex<Player>>>,
 }
@@ -264,6 +272,18 @@ impl App {
         if STOP.load(Ordering::Relaxed) {
             self.leave(None);
         }
+        // Another file picked in the MiSTer menu? The card thread looks.
+        if now_ns() - self.looked > 500_000_000 {
+            self.looked = now_ns();
+            let (old, new) = (self.pick_time, self.new_pick.clone());
+            card::later(move || {
+                let (time, path) = picked();
+                new.store(path.is_some() && time != old, Ordering::Relaxed);
+            });
+        }
+        if self.new_pick.load(Ordering::Relaxed) {
+            self.leave(Some("flash_hotswap_marker"));
+        }
         let (raw, requests) = self.link.inputs(&mut self.reader);
         if let Some(slot) = requests.slot {
             self.state.slot = slot;
@@ -285,15 +305,6 @@ impl App {
     fn quit(&self) -> ! {
         let _ = std::fs::remove_file(root("config/Flash.s0"));
         self.leave(None)
-    }
-
-    fn picked_again(&self) -> bool {
-        let (old, new) = (self.pick_time, self.new_pick.clone());
-        card::later(move || {
-            let (time, path) = picked();
-            new.store(path.is_some() && time != old, Ordering::Relaxed);
-        });
-        self.new_pick.load(Ordering::Relaxed)
     }
 
     /// Starts the movie over to record or play a slot.
@@ -345,9 +356,6 @@ impl App {
             if requests.reset {
                 self.leave(Some("flash_reset_marker"));
             }
-            if self.last_vblank % 16 == 0 && self.picked_again() {
-                self.leave(Some("flash_hotswap_marker"));
-            }
         }
     }
 
@@ -378,6 +386,9 @@ impl App {
         self.state.controls = Controls::from_text(&std::fs::read_to_string(&controls_file).unwrap_or_default());
 
         let mut start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
+        if let Some(s) = std::env::var("FLASH_START").ok().and_then(|s| s.parse::<u64>().ok()) {
+            start = s * 1_000_000_000;
+        }
         let mut zone = Local::now().offset().fix().local_minus_utc();
         let (first, _) = self.link.inputs(&mut self.reader);
         let mut rate = if first.slow_audio { 32_000 } else { 32_070 };
@@ -445,7 +456,7 @@ impl App {
         // Keys let go of while the menu was open.
         let mut late_keys: Vec<u16> = Vec::new();
         let (mut fps, mut drawn, mut fps_from) = (0, 0, now_ns());
-        let (mut polls, mut timing) = (0u32, Timing::default());
+        let mut timing = Timing::default();
         let mut pointed = None;
         let mut late = true;
 
@@ -456,10 +467,6 @@ impl App {
             }
             if requests.play {
                 self.try_play(movie);
-            }
-            polls += 1;
-            if polls % 32 == 0 && self.picked_again() {
-                self.leave(Some("flash_hotswap_marker"));
             }
 
             let pause = menu::pause_pressed(&raw, &self.old);
@@ -493,7 +500,7 @@ impl App {
                 *pad &= !(*ignored | pad::PAUSE);
             }
             let began = now_ns();
-            let count = passed.min(if late { CATCH_UP } else { CATCH_UP_ONCE });
+            let mut count = passed.min(if late { CATCH_UP } else { CATCH_UP_ONCE });
             late = passed > CATCH_UP;
             for i in 0..count {
                 if i > 0 {
@@ -524,6 +531,19 @@ impl App {
                     self.stop_recording(&take, &path);
                 }
                 session.step(&now, &self.state.controls, &mut self.sound);
+                if session.step == 1 {
+                    // It read the whole movie in. Go on from here instead of
+                    // skipping the pictures that took.
+                    self.last_vblank = self.link.vblank();
+                    break;
+                }
+                // Catching up is no use when the steps themselves are too slow;
+                // it only makes the player deaf.
+                if now_ns() - began > TOO_LONG {
+                    count = i + 1;
+                    late = true;
+                    break;
+                }
             }
             let logic = now_ns();
             let new = session.draw(&mut self.picture);
@@ -545,6 +565,9 @@ impl App {
                 pointed = pointer;
             }
             drawn += u32::from(new);
+            if let Some(fake) = &self.link.fake {
+                fake.took(logic - began, now_ns() - logic);
+            }
             timing.add(logic - began, now_ns() - logic, std::mem::take(&mut self.sound.waited), passed, count);
         }
     }
@@ -689,6 +712,14 @@ fn main() {
         .with_writer(|| card::Log)
         .with_ansi(false)
         .with_max_level(tracing::Level::INFO)
+        .finish()
+        .with(
+            // These have something to say about nearly every sound and click.
+            Targets::new()
+                .with_default(LevelFilter::INFO)
+                .with_target("symphonia", LevelFilter::ERROR)
+                .with_target("ruffle_core::focus_tracker", LevelFilter::WARN),
+        )
         .init();
     // Flash --what <files>: say what each would start, for checking a collection.
     let mut args = std::env::args_os().skip(1);
@@ -742,6 +773,7 @@ fn main() {
         old: Raw::default(),
         pick_time,
         new_pick: Arc::default(),
+        looked: 0,
         player: None,
         link,
     };
