@@ -317,7 +317,7 @@ mod tests {
         assert!(err(&good[..good.len() - 1]).contains("truncated"));
         assert!(err(b"hello").contains("not a valid"));
         let mut newer = good.clone();
-        newer[10] = 2;
+        newer[10] = ENGINE as u8 + 1;
         assert!(err(&newer).contains("newer"));
     }
 

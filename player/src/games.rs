@@ -121,7 +121,8 @@ impl Pad {
     pub fn step(&mut self, player: &mut Player, raw: &Raw, controls: &Controls, pointer: (f64, f64)) {
         let Some(game) = controls.game else { return };
         let ours = |bit: u32| controls.keys[0][bit.trailing_zeros() as usize] == Action::Game;
-        let now = raw.pads[0];
+        // For one player, whichever pad the MiSTer took to be the first.
+        let now = raw.pads[0] | raw.pads[1];
         let pressed = now & !self.old;
         self.old = now;
         for (b, held) in self.held.iter_mut().enumerate() {
