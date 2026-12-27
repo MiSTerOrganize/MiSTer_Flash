@@ -1,0 +1,33 @@
+name: Build Benchmarks
+
+# The speed test, for running by hand on a MiSTer:
+#   taskset 0x01 ./swf2png movie.swf /tmp/out 300 300 --no-png --profile /tmp/prof
+# It prints the milliseconds each picture took. Not shipped.
+
+on:
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: 'Build label'
+        required: false
+        type: string
+
+run-name: ${{ inputs.reason || 'benchmarks' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile
+        run: |
+          docker build -t flash_arm - < tools/docker/Dockerfile.arm
+          mkdir -p bench_out
+          docker run --rm -v "$PWD":/src -e CARGO_TARGET_DIR=/target -w /src flash_arm bash -ec '
+            cargo build --release --locked -p swf2png
+            cp /target/armv7-unknown-linux-gnueabihf/release/swf2png bench_out/swf2png_bench'
+          file bench_out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmarks
+          path: bench_out/*

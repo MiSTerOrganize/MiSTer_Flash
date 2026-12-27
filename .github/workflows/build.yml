@@ -1,0 +1,265 @@
+name: Build MiSTer ARM
+run-name: "${{ inputs.reason || (github.event_name == 'workflow_dispatch' && github.ref_name) || '' }}"
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    # None of these change the ARM binary, and a rebuild would send every user a
+    # new copy of it for nothing. tools/docker is not in the list: it is the
+    # compiler.
+    paths-ignore:
+      - 'docs/**'
+      - 'fpga/**'
+      - 'tools/harness/**'
+      - 'tools/reftest/**'
+      - 'tools/compare/**'
+      - 'tools/swf2png/**'
+      - 'README.md'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: 'Build label (shown as the run title in the Actions tab)'
+        required: false
+        type: string
+
+jobs:
+  build-arm:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # These run in diff_harness.yml too, but that is a separate workflow and
+      # cannot hold a build back. Here a failure stops the binary from shipping.
+      - name: Gate - CI staleness guard
+        run: python3 -m pip install --quiet pyyaml && python3 tools/harness/test_ci_staleness_guard.py
+      # Reads the date of each file's last commit, which a shallow checkout does
+      # not have. Skipped until the first RBF is in the repo.
+      - name: Gate - RBF and ARM binary ship together (main and tags)
+        if: (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && hashFiles('version.txt') != ''
+        run: |
+          git fetch --unshallow --filter=blob:none || true
+          python3 tools/harness/test_rbf_arm_contract.py
+
+      - name: Compiler image
+        run: |
+          ok=0
+          # snapshot.debian.org drops connections now and then.
+          for try in 1 2 3 4; do
+            if docker build -t flash_arm - < tools/docker/Dockerfile.arm; then ok=1; break; fi
+            echo "WARN: attempt $try failed; waiting $((try * 20)) s"; sleep $((try * 20))
+          done
+          [ "$ok" = 1 ] || { echo "::error::could not build the compiler image"; exit 1; }
+      - name: Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/flash_target
+            ~/flash_registry
+            ~/flash_git
+          key: arm-${{ hashFiles('Cargo.lock', 'tools/docker/Dockerfile.arm') }}-${{ github.sha }}
+          restore-keys: arm-${{ hashFiles('Cargo.lock', 'tools/docker/Dockerfile.arm') }}-
+      - name: Build
+        run: |
+          mkdir -p ~/flash_target ~/flash_registry ~/flash_git out
+          docker run --rm -v "$PWD":/src -v ~/flash_target:/target -v ~/flash_registry:/usr/local/cargo/registry \
+            -v ~/flash_git:/usr/local/cargo/git -e CARGO_TARGET_DIR=/target -w /src flash_arm bash -ec '
+              cargo build --release --locked -p flash_player
+              arm-linux-gnueabihf-strip -o out/Flash /target/armv7-unknown-linux-gnueabihf/release/Flash
+              arm-linux-gnueabihf-objdump -T out/Flash | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail -1 > out/glibc
+              # Leave the cache readable for the runner.
+              chmod -R a+rwX /target /usr/local/cargo/registry /usr/local/cargo/git'
+          file out/Flash
+          ls -l out/Flash
+          echo "needs $(cat out/glibc)"
+          # The MiSTer has 2.31. A newer one would start on no MiSTer at all.
+          [ "$(printf 'GLIBC_2.31\n%s\n' "$(cat out/glibc)" | sort -V | tail -1)" = GLIBC_2.31 ] \
+            || { echo "::error::the binary needs a newer glibc than the MiSTer has"; exit 1; }
+
+      - name: Commit fresh ARM binary back to repo
+        # Not before version.txt exists: it comes with the first RBF that was
+        # tested on a MiSTer, and a binary without one is no use to anybody.
+        # Until then test builds come from the artifact below.
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && hashFiles('version.txt') != ''
+        # 🛑 NO continue-on-error here. It used to carry it, with the honest
+        # reason "don't lose the artifact upload if push races" -- but it also
+        # swallowed the retry loop's own `exit 1`, the one written so a stale
+        # ship chain cannot look green. GitHub marked the step failed and the
+        # JOB success, so an exhausted commit-back reported GREEN while the
+        # binary never reached main: exactly the silent staleness the loop
+        # exists to prevent, and a divergence from OpenBOR, which never had it.
+        #
+        # The artifact concern was real and is fixed where it belongs -- on the
+        # packaging and upload steps, which now run with if: always().
+        env:
+          # For the staleness guard's `gh api` ancestry query. Read-only use of
+          # the repo's own token; the DB/release dispatches below still use the
+          # cross-repo PAT, which GITHUB_TOKEN cannot replace.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Save the freshly-built binary outside the worktree so we can
+          # always restore it after any rebase/conflict, no matter what
+          # state main is in.
+          mkdir -p /tmp/ci-binary
+          cp out/Flash /tmp/ci-binary/Flash
+          git config user.email "ci@misterorganize"
+          git config user.name "MiSTer Organize CI"
+          # Diagnostic-marker gate (added 2026-05-25 per feedback_no_diagnostic_binaries_in_db.md):
+          # Universal hybrid-core rule. If any source path that contributes to the final
+          # binary carries TEMPORARY / SUB-PROFILE / DIAG instrumentation, the rebuilt binary is
+          # for research only and MUST NOT land on main (where DB rebuild would pick up
+          # its hash and ship it via db.json to end users). Binary still uploads as
+          # workflow artifact below for manual deploy testing.
+          # No 2>/dev/null: grep exits 2 on a missing path, which `if` reads
+          # exactly like "no markers found", so moving a folder would turn this gate
+          # into a silent pass. Assert the paths exist, then let grep speak.
+          for p in player render_tinyskia; do
+            [ -e "$p" ] || { echo "::error::diagnostic gate cannot scan '$p' (missing) — refusing to commit blind"; exit 1; }
+          done
+          if grep -rqE "TEMPORARY PROFILE|TEMPORARY DIAG|TEMPORARY SUB-PROFILE|REVERT AFTER MEASURED" player render_tinyskia; then
+            echo "[CI gate] Diagnostic markers detected in the source — SKIPPING binary commit-back."
+            echo "[CI gate] Binary built successfully and uploads as workflow artifact for manual deploy."
+            echo "[CI gate] Will commit binary back automatically once diagnostic markers are removed."
+            exit 0
+          fi
+          # Try up to 5 times — if main moved (sibling CI raced ahead),
+          # reset to origin/main, overwrite the binary with OUR fresh one,
+          # commit, push. Avoid `git pull --rebase` because the binary
+          # merge conflict cannot be auto-resolved.
+          PUSH_OK=0
+          NOTHING_TO_DO=0
+          STALE=0
+          for i in 1 2 3 4 5; do
+            git fetch origin main
+            git reset --hard origin/main
+            # --- Staleness guard --------------------------------------------
+            # The re-apply above is right that a build must never be LOST, but
+            # it never asks whether the tip already carries a NEWER binary. Two
+            # builds overlap whenever pushes land close together, and they do
+            # NOT finish in start order. Measured 2026-08-04 on OpenBOR_7533:
+            # the 0ea791c build ran 00:46->01:15 while the d4815ef build ran
+            # 00:52->01:07, so the OLDER source finished LAST, re-applied its
+            # binary over the newer one, and main shipped a stale binary until
+            # an unrelated build happened to heal it. Same loop, same exposure
+            # here -- and the sibling of the 2026-07-21 race noted above, which
+            # was this identical reset-to-tip window shipping a mismatched
+            # binary+bios pair.
+            #
+            # Ancestry is asked of the API rather than the local clone:
+            # actions/checkout is depth-1, so `git merge-base` has no history to
+            # reason over. compare/{base}...{head} reports "ahead" when head is
+            # ahead of base.
+            #
+            # FAILS OPEN on every uncertainty -- no marker commit, unparseable
+            # message, API error, unrelated histories. The guard may only skip a
+            # push it is certain is stale; when unsure it must defer to the old
+            # behaviour, because wrongly skipping loses a build silently.
+            TIP_SRC=$(gh api "repos/${{ github.repository }}/commits?path=games/Flash/Flash&per_page=1" \
+                        --jq '.[0].commit.message' 2>/dev/null \
+                      | sed -n '1s/^CI: rebuild ARM binary for \([0-9a-f]\{40\}\)$/\1/p')
+            if [ -n "$TIP_SRC" ] && [ "$TIP_SRC" != "${{ github.sha }}" ]; then
+              REL=$(gh api "repos/${{ github.repository }}/compare/${{ github.sha }}...$TIP_SRC" \
+                      --jq '.status' 2>/dev/null || echo unknown)
+              if [ "$REL" = "ahead" ]; then
+                echo "[staleness guard] main already carries a binary built from $TIP_SRC,"
+                echo "  which is AHEAD of this run's source ${{ github.sha }}."
+                echo "  This build is stale -- refusing to overwrite a newer binary."
+                echo "  It is still uploaded as a workflow artifact if you need it."
+                STALE=1
+                break
+              fi
+              echo "[staleness guard] tip binary source $TIP_SRC is '$REL' vs this run -- proceeding."
+            fi
+            cp /tmp/ci-binary/Flash games/Flash/Flash
+            chmod +x games/Flash/Flash
+            # Staged first: a plain `git diff` does not see a file that is new.
+            git add games/Flash/Flash
+            if git diff --cached --quiet; then
+              echo "ARM binary unchanged — nothing to commit."
+              NOTHING_TO_DO=1
+              break
+            fi
+            git commit -m "CI: rebuild ARM binary for ${{ github.sha }}"
+            if git push; then
+              echo "Push succeeded on attempt $i."
+              PUSH_OK=1
+              break
+            fi
+            echo "Push failed (attempt $i), resyncing and retrying..."
+            sleep 2
+          done
+          # Exhausting the loop used to leave the job GREEN with no binary on
+          # main -- a silently stale ship chain. Fail loudly instead.
+          if [ "$PUSH_OK" != "1" ] && [ "$NOTHING_TO_DO" != "1" ] && [ "$STALE" != "1" ]; then
+            echo "::error::Binary commit-back failed after 5 attempts. The binary is still available as a workflow artifact; deploy manually or re-run."
+            exit 1
+          fi
+          # Trigger MiSTer_Frontier DB rebuild on successful binary push so
+          # db.json reflects the new hash promptly (prevents update_all hash-
+          # mismatch failures in the window between binary push and daily cron).
+          # Requires MISTER_FRONTIER_DISPATCH_TOKEN secret (classic PAT,
+          # workflow scope, no expiration -- threat model justifies this:
+          # token only triggers workflow_dispatch on MiSTer_Frontier).
+          # If unset, just warns (daily cron handles propagation slower).
+          # A private repo's files cannot be fetched, so there is nothing to publish.
+          if [ "$PUSH_OK" = "1" ] && [ "${{ github.event.repository.private }}" != "true" ]; then
+            if [ -n "${{ secrets.MISTER_FRONTIER_DISPATCH_TOKEN }}" ]; then
+              # CDN PROPAGATION GATE. build_db.py FETCHES the
+              # raw.githubusercontent URLs in external_files.csv -- it does not
+              # read a checkout -- so dispatching the instant `git push`
+              # returns races propagation and db.json can record the PREVIOUS
+              # hash for a file this run just replaced. Measured 2026-08-24:
+              # commit-back 23:26:19Z, rebuild 23:26:22Z; the binary had
+              # propagated, bios.p8 had not, and db.json shipped a stale bios
+              # hash -- the update_all failure of 2026-05-26, where the
+              # downloader DELETES the mismatched file. Full reasoning and the
+              # per-POP caveat: .github/scripts/cdn_ready.sh
+              #
+              # NOT exit 1 on timeout, deliberately: the ship itself SUCCEEDED
+              # (binary pushed, correct). Failing the job would report a good
+              # ship as broken. Skipping is the safe direction -- the daily
+              # cron then publishes from a long-since-propagated CDN.
+              #
+              # rc 2 is a usage error, NOT propagation lag; keep them apart or
+              # the next reader chases a CDN that is fine.
+              CDN_RC=0
+              bash .github/scripts/cdn_ready.sh games/Flash/Flash || CDN_RC=$?
+              if [ "$CDN_RC" = "2" ]; then
+                echo "::error::cdn_ready.sh usage error (rc=2) -- a CI bug in the call, not propagation. Skipping the DB dispatch; the daily cron will publish."
+              elif [ "$CDN_RC" != "0" ]; then
+                echo "::error::raw.githubusercontent has not served this run's files after ~2.5 min. SKIPPING the DB rebuild dispatch so db.json cannot record stale hashes. The push IS on main and correct -- only propagation lagged. The daily DB cron will publish it; to ship sooner, re-run 'Build Custom Database' on MiSTer_Frontier once the raw URLs serve the new bytes."
+              else
+                echo "Triggering MiSTer_Frontier DB rebuild..."
+                GH_TOKEN="${{ secrets.MISTER_FRONTIER_DISPATCH_TOKEN }}" \
+                  gh workflow run "Build Custom Database" -R MiSTerOrganize/MiSTer_Frontier \
+                  || echo "WARN: DB dispatch failed (token may be expired)"
+              fi
+              # Refresh the rolling 'latest' GitHub Release so its zip asset
+              # matches the just-committed binary. The commit-back push above
+              # used GITHUB_TOKEN, which does NOT re-trigger refresh_release's
+              # `on: push`, so we dispatch it explicitly (same PAT as the DB
+              # rebuild). Manual RBF/handler/README pushes hit its on:push path
+              # trigger directly. Content-gated -> a redundant fire is a no-op.
+              echo "Triggering rolling 'latest' release refresh..."
+              GH_TOKEN="${{ secrets.MISTER_FRONTIER_DISPATCH_TOKEN }}" \
+                gh workflow run refresh_release.yml -R ${{ github.repository }} \
+                || echo "WARN: refresh_release dispatch failed"
+            else
+              echo "WARN: MISTER_FRONTIER_DISPATCH_TOKEN not set -- skipping DB auto-dispatch."
+              echo "      Add this PAT secret to close the db.json staleness window."
+            fi
+          fi
+
+      - name: Upload artifact
+        # Also when the commit above lost its race, so the build is not lost.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiSTer-Flash
+          path: |
+            out/Flash
+            games/Flash/_handler.sh

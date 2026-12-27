@@ -1,0 +1,51 @@
+name: Diff Harness
+
+# Finds bugs without a MiSTer: unit tests, Ruffle's own picture tests against
+# this renderer, and the whole player against a pretend FPGA. Not shipped.
+
+on:
+  push:
+    paths:
+      - '.github/workflows/build.yml'
+      - '.github/workflows/diff_harness.yml'
+      - 'player/**'
+      - 'render_tinyskia/**'
+      - 'tools/**'
+      - 'Cargo.*'
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: 'Run label'
+        required: false
+        type: string
+
+run-name: ${{ inputs.reason || 'diff-harness' }}
+
+jobs:
+  harness:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: CI staleness-guard tests (commit-back cannot ship stale)
+        run: python3 -m pip install --quiet pyyaml && python3 tools/harness/test_ci_staleness_guard.py
+      - name: Install what the build needs
+        run: |
+          sudo apt-get update && sudo apt-get install -y libclang-dev libasound2-dev default-jre-headless
+          rustup toolchain install 1.100 --profile minimal && rustup default 1.100
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: pc-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: pc-${{ hashFiles('Cargo.lock') }}-
+      # Includes the parsers that read strangers' files (recordings, ZIPs) and
+      # the check that the menu's rows cannot make a replay drift.
+      - name: Unit tests
+        run: cargo test --release --locked -p flash_player -p ruffle_render_tinyskia
+      - name: Whole player - record, replay elsewhere, take over, broken files
+        run: |
+          cargo build --release --locked -p flash_player
+          python3 tools/harness/make_test_swf.py test.swf
+          python3 tools/harness/test_player.py target/release/Flash test.swf "$RUNNER_TEMP/player" strict
