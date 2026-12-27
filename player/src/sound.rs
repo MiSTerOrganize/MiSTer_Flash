@@ -25,10 +25,26 @@ const RING_FILL: u32 = 2048;
 /// Samples over which sound stops or starts, so that it does not click.
 const FADE: usize = 64;
 
-/// One mixed value at `volume` (0 to 100), kept within what 16 bits can hold.
-fn finish(mixed: f32, volume: u32) -> i16 {
-    // `as` stops at the ends of the range.
-    (mixed * volume as f32 * (32768.0 / 100.0)) as i16
+/// Turns sound that is too loud down for a moment instead of cutting its tops
+/// off, which would be heard as a rasp.
+struct Limiter {
+    gain: f32,
+}
+
+impl Limiter {
+    /// Back to full loudness in about a tenth of a second.
+    const RECOVER: f32 = 1.0 / 3207.0;
+
+    /// Two channels at `volume` (0 to 100), as 16 bits.
+    fn finish(&mut self, mixed: [f32; 2], volume: u32) -> [i16; 2] {
+        let peak = mixed[0].abs().max(mixed[1].abs());
+        self.gain = (self.gain + Self::RECOVER).min(1.0);
+        if peak * self.gain > 1.0 {
+            self.gain = 1.0 / peak;
+        }
+        let by = self.gain * volume as f32 * (32767.0 / 100.0);
+        mixed.map(|s| (s * by) as i16)
+    }
 }
 
 /// Sound on its way to the FPGA.
@@ -138,6 +154,7 @@ impl SoundThread {
                 let mut mixed: Vec<f32> = Vec::new();
                 let mut buffer = Vec::new();
                 let mut feed = Feed::default();
+                let mut limiter = Limiter { gain: 1.0 };
                 loop {
                     match inbox.recv_timeout(Duration::from_millis(8)) {
                         Ok(Job::Start(m)) => mixer = Some(m),
@@ -150,8 +167,8 @@ impl SoundThread {
                             let _ = finished.send(());
                             let volume = level.load(Ordering::Relaxed);
                             buffer.clear();
-                            buffer.extend(mixed.iter().map(|&s| finish(s, volume)));
-                            feed.add(link.audio_level() as usize, buffer.as_chunks::<2>().0);
+                            buffer.extend(mixed.as_chunks::<2>().0.iter().map(|&f| limiter.finish(f, volume)));
+                            feed.add(link.audio_level() as usize, &buffer);
                         }
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => return,
@@ -221,9 +238,21 @@ mod tests {
     }
 
     #[test]
-    fn too_loud_stops_at_the_top() {
-        assert_eq!([1.2, -1.2, 0.5, 0.0].map(|s| finish(s, 100)), [i16::MAX, i16::MIN, 16384, 0]);
-        assert_eq!(finish(1.2, 50), 19660);
+    fn too_loud_is_turned_down() {
+        let mut limiter = Limiter { gain: 1.0 };
+        assert_eq!(limiter.finish([0.5, -0.5], 100), [16383, -16383]);
+        // A tone half as loud again as fits. Cut off, 53% of it would sit at
+        // the top; its shape stays, so little more does than of any tone (4%).
+        let tone = |i: i32| (i as f32 * 0.1).sin() * 1.5;
+        let out: Vec<_> = (0..32070).map(|i| limiter.finish([tone(i), 0.0], 100)[0]).collect();
+        let top = out[1000..].iter().filter(|s| s.unsigned_abs() > 32700).count();
+        assert!(top < 31070 / 10, "{top}");
+        assert!(out.iter().any(|&s| s > 32000) && out.windows(2).all(|w| (i32::from(w[1]) - i32::from(w[0])).abs() < 6000));
+        // And back to normal.
+        for _ in 0..4000 {
+            limiter.finish([0.0; 2], 100);
+        }
+        assert_eq!(limiter.finish([0.5, -0.5], 50), [8191, -8191]);
     }
 
     #[test]
