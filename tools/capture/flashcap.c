@@ -102,7 +102,7 @@ int main(int argc, char **argv) {
     uint32_t heard = *read, last = 0, pictures = 0, missed = 0, late = 0, total = 0, gaps = 0;
     while (clock_s() < end && pictures < most) {
         uint32_t played = *read, now_at = (clock_s() - start) * 32070;
-        if (played - heard >= 1024) {
+        if (played - heard >= 256) {
             if (played - heard > RING - 1024) { late++; heard = played - 512; }
             // One stretch after another, unless the clock says there was a gap.
             uint32_t n = played - heard, at = now_at > n ? now_at - n : 0;

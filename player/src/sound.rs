@@ -2,6 +2,7 @@
 //! a sound has got to depends only on the steps, never on how fast the machine
 //! is. That is what lets a recording replay exactly.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::Arc;
@@ -11,10 +12,86 @@ use ruffle_core::backend::audio::AudioMixerProxy;
 
 use crate::link::Link;
 
-/// Keep about a thirtieth of a second in hand. A movie that runs dry gets more,
-/// up to a twelfth: its slow pictures take that long to draw.
-const PRIME: u32 = 1066;
-const PRIME_MOST: u32 = 2666;
+/// Silence before the first sound, and after running dry: a thirtieth of a
+/// second. The steps a slow picture held up arrive on top of it, so a movie
+/// that needs more in hand gets it by itself.
+const PRIME: usize = 1066;
+/// What should be left at the emptiest moment.
+const LOW: usize = 535;
+/// Look back this many steps (ten seconds) before giving some of it up.
+const WINDOW: u32 = 600;
+/// Samples in the FPGA's ring; the rest waits here, where there is room.
+const RING_FILL: u32 = 2048;
+/// Samples over which sound stops or starts, so that it does not click.
+const FADE: usize = 64;
+
+/// One mixed value at `volume` (0 to 100), kept within what 16 bits can hold.
+fn finish(mixed: f32, volume: u32) -> i16 {
+    // `as` stops at the ends of the range.
+    (mixed * volume as f32 * (32768.0 / 100.0)) as i16
+}
+
+/// Sound on its way to the FPGA.
+#[derive(Default)]
+struct Feed {
+    queue: VecDeque<[i16; 2]>,
+    lowest: usize,
+    steps: u32,
+    /// Samples still to leave out, or to add if negative.
+    extra: i32,
+    last: [i16; 2],
+}
+
+impl Feed {
+    /// Adds one step's sound. `level` is what the FPGA still has.
+    fn add(&mut self, level: usize, samples: &[[i16; 2]]) {
+        let left = level + self.queue.len();
+        let dry = left == 0;
+        if dry {
+            let part = |s: i16, n: usize| (i32::from(s) * n as i32 / FADE as i32) as i16;
+            for i in 0..PRIME {
+                self.queue.push_back(self.last.map(|s| part(s, FADE.saturating_sub(i + 1))));
+            }
+            (self.steps, self.extra) = (0, 0);
+            self.queue.extend(samples.iter().enumerate().map(|(i, f)| f.map(|s| part(s, i.min(FADE)))));
+        } else {
+            // The movie's clock and the sound chip's are not quite the same,
+            // and nobody wants more delay than needed. A step made up to two
+            // samples shorter or longer is a change in pitch no one can hear.
+            let by = self.extra.clamp(-2, 2);
+            self.extra -= by;
+            stretch(samples, by, &mut self.queue);
+        }
+        self.last = *self.queue.back().unwrap_or(&[0; 2]);
+
+        self.lowest = if self.steps == 0 { usize::MAX } else { self.lowest.min(left) };
+        self.steps += 1;
+        if self.steps > WINDOW {
+            self.steps = 0;
+            self.extra = if self.lowest > LOW * 3 / 2 || self.lowest < LOW / 2 {
+                self.lowest as i32 - LOW as i32
+            } else {
+                0
+            };
+        }
+    }
+}
+
+/// Appends `samples` made `by` shorter.
+fn stretch(samples: &[[i16; 2]], by: i32, to: &mut VecDeque<[i16; 2]>) {
+    let n = samples.len();
+    if by == 0 || n < 16 {
+        to.extend(samples);
+        return;
+    }
+    let m = (n as i32 - by) as usize;
+    for i in 0..m {
+        let at = i * (n - 1) * 256 / (m - 1);
+        let (k, f) = (at / 256, (at % 256) as i32);
+        let (a, b) = (samples[k], samples[(k + 1).min(n - 1)]);
+        to.push_back([0, 1].map(|c| ((i32::from(a[c]) * (256 - f) + i32::from(b[c]) * f) / 256) as i16));
+    }
+}
 
 enum Job {
     Start(AudioMixerProxy),
@@ -56,22 +133,33 @@ impl SoundThread {
                     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -15) };
                 }
                 let mut mixer: Option<AudioMixerProxy> = None;
+                // Mixed as f32: added up as i16, loud sounds together would
+                // wrap from the highest value to the lowest, a loud crack.
+                let mut mixed: Vec<f32> = Vec::new();
                 let mut buffer = Vec::new();
-                let mut hold = PRIME / 2; // the first fill makes it PRIME
+                let mut feed = Feed::default();
                 loop {
-                    match inbox.recv_timeout(Duration::from_millis(30)) {
+                    match inbox.recv_timeout(Duration::from_millis(8)) {
                         Ok(Job::Start(m)) => mixer = Some(m),
                         Ok(Job::Mix(n)) => {
-                            buffer.clear();
-                            buffer.resize(n * 2, 0i16);
+                            mixed.clear();
+                            mixed.resize(n * 2, 0.0);
                             if let Some(m) = &mixer {
-                                m.mix(&mut buffer);
+                                m.mix(&mut mixed);
                             }
                             let _ = finished.send(());
-                            play(&link, &buffer, level.load(Ordering::Relaxed), &mut hold);
+                            let volume = level.load(Ordering::Relaxed);
+                            buffer.clear();
+                            buffer.extend(mixed.iter().map(|&s| finish(s, volume)));
+                            feed.add(link.audio_level() as usize, buffer.as_chunks::<2>().0);
                         }
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                    let room = RING_FILL.saturating_sub(link.audio_level()) as usize;
+                    let n = room.min(feed.queue.len());
+                    if n > 0 {
+                        link.push_audio(feed.queue.drain(..n));
                     }
                     link.keep_alive();
                 }
@@ -100,22 +188,81 @@ impl SoundThread {
     }
 }
 
-fn play(link: &Link, samples: &[i16], volume: u32, hold: &mut u32) {
-    let level = link.audio_level();
-    if level == 0 {
-        *hold = (*hold + PRIME / 2).min(PRIME_MOST);
-        link.push_audio(std::iter::repeat_n([0, 0], *hold as usize));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STEP: usize = 535;
+
+    /// Plays a tone through `late(step)` steps' delay; returns what was heard.
+    fn run(steps: usize, late: impl Fn(usize) -> usize) -> (Vec<i16>, usize) {
+        let mut feed = Feed::default();
+        let (mut heard, mut made, mut dry) = (Vec::new(), 0, 0);
+        let tone = |i: usize| ((i as f64 * 0.05).sin() * 12000.0) as i16;
+        for step in 0..steps {
+            // Steps made while a picture was slow come together after it.
+            while made + late(step) <= step {
+                let block: Vec<_> = (0..STEP).map(|i| [tone(made * STEP + i); 2]).collect();
+                feed.add(0, &block);
+                made += 1;
+            }
+            for _ in 0..STEP {
+                match feed.queue.pop_front() {
+                    Some(s) => heard.push(s[0]),
+                    None => { dry += 1; heard.push(*heard.last().unwrap_or(&0)) }
+                }
+            }
+        }
+        (heard, dry)
     }
-    // The movie's clock and the sound chip's are not quite the same: leave out
-    // or repeat a sample now and then.
-    let frames = samples.as_chunks::<2>().0;
-    let scaled = frames.iter().map(|f| f.map(|s| (i32::from(s) * volume as i32 / 100) as i16));
-    if level > *hold * 3 / 2 {
-        link.push_audio(scaled.skip(2));
-    } else if level != 0 && level < *hold / 2 {
-        let again = frames.first().map(|f| f.map(|s| (i32::from(s) * volume as i32 / 100) as i16));
-        link.push_audio(again.into_iter().chain(scaled));
-    } else {
-        link.push_audio(scaled);
+
+    fn worst_jump(heard: &[i16]) -> i32 {
+        heard.windows(2).map(|w| (i32::from(w[1]) - i32::from(w[0])).abs()).max().unwrap()
+    }
+
+    #[test]
+    fn too_loud_stops_at_the_top() {
+        assert_eq!([1.2, -1.2, 0.5, 0.0].map(|s| finish(s, 100)), [i16::MAX, i16::MIN, 16384, 0]);
+        assert_eq!(finish(1.2, 50), 19660);
+    }
+
+    #[test]
+    fn steady_sound_is_smooth() {
+        let (heard, dry) = run(3000, |_| 0);
+        assert_eq!(dry, 0);
+        assert!(worst_jump(&heard) < 700, "{}", worst_jump(&heard));
+    }
+
+    #[test]
+    fn one_slow_picture_costs_one_gap_at_most() {
+        // Every second one picture takes six steps.
+        let (heard, dry) = run(6000, |s| (s % 60).saturating_sub(54));
+        assert!(dry < 4 * STEP, "{dry}");
+        // The end of the run, long after the first gap, has none.
+        assert!(worst_jump(&heard) < 700, "{}", worst_jump(&heard));
+    }
+
+    #[test]
+    fn delay_goes_away_again() {
+        // One very slow moment, then a minute without.
+        let mut feed = Feed::default();
+        feed.queue.extend([[0i16; 2]; 6000]);
+        for _ in 0..12000 {
+            feed.add(0, &[[100; 2]; STEP]);
+            feed.queue.drain(..STEP);
+        }
+        assert!(feed.queue.len() < LOW * 2, "{}", feed.queue.len());
+        assert!(feed.queue.len() > LOW / 2, "{}", feed.queue.len());
+    }
+
+    #[test]
+    fn stretching_keeps_the_ends() {
+        let samples: Vec<_> = (0..STEP as i16).map(|i| [i * 10, -i]).collect();
+        for by in [-2, 2] {
+            let mut to = VecDeque::new();
+            stretch(&samples, by, &mut to);
+            assert_eq!(to.len() as i32, STEP as i32 - by);
+            assert_eq!((to[0], *to.back().unwrap()), (samples[0], samples[STEP - 1]));
+        }
     }
 }
