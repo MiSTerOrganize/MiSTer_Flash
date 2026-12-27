@@ -104,6 +104,15 @@ assign DDRAM_WE       = we;
 
 //------------------------------------------------------------- line buffers
 // Two lines: one on screen, the next one being filled.
+// Read data, one clock later: it comes from the far side of the chip, and the
+// sound memory below needs it to hold still.
+reg [63:0] dout;
+reg        dout_ready;
+always @(posedge clk) begin
+	dout       <= DDRAM_DOUT;
+	dout_ready <= DDRAM_DOUT_READY;
+end
+
 (* ramstyle = "M10K" *) reg [63:0] line[0:511];
 reg         line_we;
 reg   [8:0] line_wa;
@@ -167,7 +176,7 @@ reg         half;                              // second burst of a line
 reg   [7:0] fetch_y;
 reg         want_line = 0, want_ctrl = 0, want_aud = 0;
 reg  [31:0] aud_pos = 0;                       // samples taken from the ring
-wire [31:0] aud_avail = DDRAM_DOUT[31:0] - aud_pos;
+wire [31:0] aud_avail = dout[31:0] - aud_pos;
 reg   [2:0] in_n;
 
 wire line_tick = dot_ce && h_cnt == 9'd276;    // the picture has just ended
@@ -238,10 +247,10 @@ always @(posedge clk) begin
 			end
 		end
 
-		LINE_D: if (DDRAM_DOUT_READY) begin
+		LINE_D: if (dout_ready) begin
 			line_we <= 1;
 			line_wa <= {fetch_y[0], half, cnt[6:0]};
-			line_wd <= DDRAM_DOUT;
+			line_wd <= dout;
 			cnt     <= cnt + 1'd1;
 			if (&cnt[6:0]) begin
 				cnt <= 0;
@@ -254,16 +263,16 @@ always @(posedge clk) begin
 			end
 		end
 
-		CTRL_D: if (DDRAM_DOUT_READY) begin
-			arm_slot  <= DDRAM_DOUT[34:32];
-			arm_seq   <= DDRAM_DOUT[47:40];
+		CTRL_D: if (dout_ready) begin
+			arm_slot  <= dout[34:32];
+			arm_seq   <= dout[47:40];
 			arm_valid <= 1;
-			frame_no  <= DDRAM_DOUT[31:2];
-			if (DDRAM_DOUT[31:2] != frame_no) stale <= 0;
+			frame_no  <= dout[31:2];
+			if (dout[31:2] != frame_no) stale <= 0;
 			else if (stale != STALE) stale <= stale + 1'd1;
-			show    <= DDRAM_DOUT[31:2] != 0 && DDRAM_DOUT[1:0] != 2'd3 &&
-			           (DDRAM_DOUT[31:2] != frame_no || stale != STALE);
-			if (DDRAM_DOUT[1:0] != 2'd3) buf_sel <= DDRAM_DOUT[1:0];
+			show    <= dout[31:2] != 0 && dout[1:0] != 2'd3 &&
+			           (dout[31:2] != frame_no || stale != STALE);
+			if (dout[1:0] != 2'd3) buf_sel <= dout[1:0];
 			in_n  <= 0;
 			state <= INPUTS;
 		end
@@ -298,9 +307,9 @@ always @(posedge clk) begin
 			state <= LAST_WR;
 		end
 
-		AUDW_D: if (DDRAM_DOUT_READY) begin
+		AUDW_D: if (dout_ready) begin
 			state <= IDLE;
-			if (aud_avail > 32'd4096) aud_pos <= {DDRAM_DOUT[31:4], 4'd0};
+			if (aud_avail > 32'd4096) aud_pos <= {dout[31:4], 4'd0};
 			else if (aud_avail >= 32'd16) begin
 				addr  <= RING + aud_pos[11:1];
 				burst <= 8'd8;
@@ -310,8 +319,8 @@ always @(posedge clk) begin
 			end
 		end
 
-		AUD_D: if (DDRAM_DOUT_READY) begin
-			afifo[af_w[4:0]] <= DDRAM_DOUT;
+		AUD_D: if (dout_ready) begin
+			afifo[af_w[4:0]] <= dout;
 			af_w <= af_w + 1'd1;
 			cnt  <= cnt + 1'd1;
 			if (cnt[2:0] == 3'd7) begin
