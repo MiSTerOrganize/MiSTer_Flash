@@ -73,6 +73,38 @@ pub struct Requests {
 
 pub struct Reader(Seen);
 
+/// Copies to memory shared with the FPGA. The processor does not cache it, so
+/// it is much faster with 64 bytes to an instruction than 8.
+///
+/// # Safety
+/// `to` must be 8-byte aligned and have room for `pixels`, whose length must be
+/// a multiple of 64.
+unsafe fn copy_out(to: *mut u8, pixels: &[u8]) {
+    assert_eq!(pixels.len() % 64, 0);
+    #[cfg(target_arch = "arm")]
+    unsafe {
+        std::arch::asm!(
+            "2:",
+            "pld [{from}, #256]",
+            "vld1.8 {{d0-d3}}, [{from}]!",
+            "vld1.8 {{d4-d7}}, [{from}]!",
+            "vstmia {to}!, {{d0-d7}}",
+            "subs {left}, {left}, #64",
+            "bhi 2b",
+            from = inout(reg) pixels.as_ptr() => _,
+            to = inout(reg) to => _,
+            left = inout(reg) pixels.len() => _,
+            out("d0") _, out("d1") _, out("d2") _, out("d3") _,
+            out("d4") _, out("d5") _, out("d6") _, out("d7") _,
+            options(nostack),
+        );
+    }
+    #[cfg(not(target_arch = "arm"))]
+    for (i, p) in pixels.as_chunks::<8>().0.iter().enumerate() {
+        unsafe { to.cast::<u64>().add(i).write_volatile(u64::from_ne_bytes(*p)) };
+    }
+}
+
 impl Link {
     pub fn open(fake: Option<crate::fake::Fake>) -> io::Result<Self> {
         let base = unsafe {
@@ -228,10 +260,7 @@ impl Link {
         let on_screen = self.read(STATUS) >> 16 & 3;
         let next = (0..3).find(|b| *b != on_screen && *b != c.buffer).unwrap();
         unsafe {
-            let to = self.base.add(FRAMES + next as usize * FRAME_SIZE).cast::<u64>();
-            for (i, p) in pixels.as_chunks::<8>().0.iter().enumerate() {
-                to.add(i).write_volatile(u64::from_ne_bytes(*p));
-            }
+            copy_out(self.base.add(FRAMES + next as usize * FRAME_SIZE), pixels);
         }
         fence(Ordering::SeqCst);
         c.buffer = next;

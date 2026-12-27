@@ -4,6 +4,7 @@
 //!                [--out WxH] [--logical WxH] [--quality low|medium|high|best]
 //!                [--no-png] [--script "FRAME:ACTION;..."] [--mash SEED]
 //!                [--profile FILE] [--from FRAME, where timing and profile start]
+//!                [--over MS, profile only the logic of frames where it took longer]
 //!
 //! Script actions: `click X,Y` (logical stage pixels), `move X,Y`, `down KEY`,
 //! `up KEY`, `tap KEY`. KEY is Left, Right, Up, Down, Space, Enter, Ctrl, Shift,
@@ -131,6 +132,7 @@ fn main() {
     let mut save = true;
     let mut script = String::new();
     let mut profile_path = None;
+    let mut over = None;
     let mut mash_seed = None;
     let mut from = 1;
     let mut args = std::env::args().skip(1);
@@ -143,6 +145,7 @@ fn main() {
                 quality = q.parse().unwrap_or_else(|_| panic!("unknown quality {q}"));
             }
             "--no-png" => save = false,
+            "--over" => over = Some(args.next().and_then(|s| s.parse::<f64>().ok()).expect("--over MS")),
             "--profile" => profile_path = Some(PathBuf::from(args.next().expect("--profile FILE"))),
             "--script" => script = args.next().expect("--script TEXT"),
             "--from" => from = args.next().expect("--from FRAME").parse().expect("frame"),
@@ -199,17 +202,26 @@ fn main() {
                 profile::start();
             }
         }
+        let samples = profile::count();
         let t = Instant::now();
         while let Some((_, event)) = events.next_if(|(f, _)| *f <= frame) {
             lock.handle_event(event);
         }
+        // The player takes 60 steps a second; most have no frame to run.
         lock.run_frame();
         lock.update_timers(frame_time);
-        lock.audio_mut().tick();
+        for _ in 1..(60.0 / rate).round() as u32 {
+            lock.tick(FloatDuration::ZERO);
+        }
         logic.push(t.elapsed());
+        let short = over.is_some_and(|ms| t.elapsed().as_secs_f64() * 1000.0 < ms);
+        let samples = if short { samples } else { profile::count() };
         let t = Instant::now();
         lock.render();
         draw.push(t.elapsed());
+        if over.is_some() {
+            profile::keep(samples);
+        }
         if save && (frame % every == 0 || frame == frames) {
             let backend: &mut dyn std::any::Any = lock.renderer_mut();
             let backend = backend
@@ -222,6 +234,14 @@ fn main() {
         profile::finish(path).expect("write profile");
     }
     let whole: Vec<Duration> = logic.iter().zip(&draw).map(|(a, b)| *a + *b).collect();
+    let mut slow: Vec<usize> = (0..whole.len()).collect();
+    slow.sort_by_key(|i| std::cmp::Reverse(whole[*i]));
+    let slow: Vec<String> = slow
+        .iter()
+        .take(12)
+        .map(|i| format!("{}: {:.1}+{:.1}", from + *i as u32, logic[*i].as_secs_f64() * 1000.0, draw[*i].as_secs_f64() * 1000.0))
+        .collect();
+    println!("slowest frames (logic+draw ms): {}", slow.join(", "));
     let (logic_avg, _, _) = stats(logic);
     let (draw_avg, _, _) = stats(draw);
     let budget = Duration::from_secs_f64(1.0 / rate);

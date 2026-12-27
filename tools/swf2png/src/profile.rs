@@ -45,6 +45,16 @@ pub fn start() {
     timer(1000);
 }
 
+/// How many samples there are.
+pub fn count() -> usize {
+    COUNT.load(Ordering::Relaxed)
+}
+
+/// Forgets all samples but the first `n`.
+pub fn keep(n: usize) {
+    COUNT.store(n, Ordering::Relaxed);
+}
+
 pub fn finish(path: &Path) -> std::io::Result<()> {
     timer(0);
     // The executable is the first mapping; other code (libc) is reported as 0.

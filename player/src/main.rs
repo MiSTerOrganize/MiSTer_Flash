@@ -443,6 +443,7 @@ impl App {
         let mut late_keys: Vec<u16> = Vec::new();
         let (mut fps, mut drawn, mut fps_from) = (0, 0, now_ns());
         let (mut polls, mut timing) = (0u32, Timing::default());
+        let mut pointed = None;
 
         loop {
             let (passed, mut raw, requests) = self.wait();
@@ -523,11 +524,17 @@ impl App {
                 fps = (u64::from(drawn) * 1_000_000_000).div_ceil(now_ns() - fps_from) as u32;
                 (drawn, fps_from) = (0, now_ns());
             }
-            if new || changed || session.shows_pointer() {
+            // A pointer that has not moved needs no new picture.
+            let pointer = session.shows_pointer().then(|| {
+                let (x, y) = session.translator.pointer;
+                (x.to_bits(), y.to_bits(), session.pointer.hand.get())
+            });
+            if new || changed || pointer != pointed {
                 self.compose(&session, fps);
+                pointed = pointer;
             }
             drawn += u32::from(new);
-            timing.add(logic - began, now_ns() - logic, passed, count);
+            timing.add(logic - began, now_ns() - logic, std::mem::take(&mut self.sound.waited), passed, count);
         }
     }
 
@@ -637,6 +644,8 @@ fn replays() -> PathBuf {
 struct Timing {
     logic: u64,
     draw: u64,
+    /// Part of `logic`.
+    sound: u64,
     worst: u64,
     loops: u32,
     pictures: u32,
@@ -644,9 +653,10 @@ struct Timing {
 }
 
 impl Timing {
-    fn add(&mut self, logic: u64, draw: u64, passed: u16, steps: u16) {
+    fn add(&mut self, logic: u64, draw: u64, sound: u64, passed: u16, steps: u16) {
         self.logic += logic;
         self.draw += draw;
+        self.sound += sound;
         self.worst = self.worst.max(logic + draw);
         self.loops += 1;
         self.pictures += u32::from(passed);
@@ -655,8 +665,8 @@ impl Timing {
             let ms = |ns: u64| ns as f64 / 1e6;
             let n = f64::from(self.loops);
             tracing::info!(
-                "{} loops in {} pictures: logic {:.1} ms, drawing {:.1} ms, worst {:.1} ms, {} steps dropped",
-                self.loops, self.pictures, ms(self.logic) / n, ms(self.draw) / n, ms(self.worst), self.dropped
+                "{} loops in {} pictures: logic {:.1} ms (waiting for sound {:.1}), drawing {:.1} ms, worst {:.1} ms, {} steps dropped",
+                self.loops, self.pictures, ms(self.logic) / n, ms(self.sound) / n, ms(self.draw) / n, ms(self.worst), self.dropped
             );
             *self = Self::default();
         }

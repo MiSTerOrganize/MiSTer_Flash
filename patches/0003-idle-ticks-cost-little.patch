@@ -1,0 +1,156 @@
+diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/movie_clip.rs
+index bf42d71..19466bc 100644
+--- a/core/src/display_object/movie_clip.rs
++++ b/core/src/display_object/movie_clip.rs
+@@ -2325,7 +2325,8 @@ impl<'gc> MovieClip<'gc> {
+                 .iter()
+                 .copied()
+                 .any(|handler| {
+-                    let handler = AvmString::new_utf8(activation.gc(), handler);
++                    let handler = WStr::from_units(handler.as_bytes());
++                    let handler = activation.strings().intern_static(handler).into();
+                     object.has_property(&mut activation, handler)
+                 })
+         } else {
+diff --git a/core/src/net_connection.rs b/core/src/net_connection.rs
+index 2a601a4..34be2ec 100644
+--- a/core/src/net_connection.rs
++++ b/core/src/net_connection.rs
+@@ -125,6 +125,10 @@ impl Default for NetConnections<'_> {
+ }
+ 
+ impl<'gc> NetConnections<'gc> {
++    pub fn is_empty(&self) -> bool {
++        self.connections.is_empty()
++    }
++
+     pub fn connect_to_local<O: Into<NetConnectionObject<'gc>>>(
+         context: &mut UpdateContext<'gc>,
+         target: O,
+diff --git a/core/src/player.rs b/core/src/player.rs
+index 7ef9ceb..9c65552 100644
+--- a/core/src/player.rs
++++ b/core/src/player.rs
+@@ -350,6 +350,9 @@ pub struct Player {
+     run_state: RunState,
+     needs_render: bool,
+ 
++    /// Input came since the last tick.
++    input_since_tick: bool,
++
+     renderer: Box<dyn RenderBackend>,
+     audio: Box<dyn AudioBackend>,
+     navigator: Box<dyn NavigatorBackend>,
+@@ -623,13 +626,27 @@ impl Player {
+         });
+         self.frame_accumulator += FloatDuration::from_secs(audio_skew);
+ 
++        // Between two frames most ticks have nothing to do. `update` is not free:
++        // it looks for what is under the mouse, which takes going through every
++        // clip on the stage and running scripts for some.
++        let (workers, connected) = self.mutate_with_update_context(|context| {
++            let connected = !context.sockets.is_empty()
++                || !context.net_connections.is_empty()
++                || !context.stream_manager.is_empty();
++            (!context.avm2.pending_worker_updates.is_empty(), connected)
++        });
+         self.update_sockets();
+         self.update_net_connections();
+-        self.update_workers();
+-        self.update_timers(dt);
+-        self.update(|context| {
+-            StreamManager::tick(context, dt);
+-        });
++        if workers {
++            self.update_workers();
++        }
++        let timers_ran = self.update_timers(dt);
++        let input = std::mem::take(&mut self.input_since_tick);
++        if frame > 0 || input || workers || connected || timers_ran {
++            self.update(|context| {
++                StreamManager::tick(context, dt);
++            });
++        }
+         self.audio.tick();
+     }
+ 
+@@ -1067,6 +1084,7 @@ impl Player {
+     /// Handle an event sent into the player from the external windowing system
+     /// or an HTML element.
+     pub fn handle_event(&mut self, event: PlayerEvent) -> bool {
++        self.input_since_tick = true;
+         match event {
+             PlayerEvent::FocusGained | PlayerEvent::FocusLost => self.handle_focus_event(event),
+             PlayerEvent::KeyDown { .. }
+@@ -2434,9 +2452,13 @@ impl Player {
+ 
+     /// Update all AVM-based timers (such as created via setInterval).
+     /// Returns the approximate amount of time until the next timer tick.
+-    pub fn update_timers(&mut self, dt: FloatDuration) {
++    ///
++    /// Returns whether any ran.
++    pub fn update_timers(&mut self, dt: FloatDuration) -> bool {
++        let due = self.mutate_with_update_context(|context| context.timers.any_due_in(dt));
+         self.time_til_next_timer =
+             self.mutate_with_update_context(|context| Timers::update_timers(context, dt));
++        due
+     }
+ 
+     /// Update connected Sockets.
+@@ -3094,6 +3116,7 @@ impl PlayerBuilder {
+                     RunState::Suspended
+                 },
+                 needs_render: true,
++                input_since_tick: false,
+                 self_reference: self_ref.clone(),
+                 load_behavior: self.load_behavior,
+                 spoofed_url: self.spoofed_url.clone(),
+diff --git a/core/src/socket.rs b/core/src/socket.rs
+index a080c43..9e5f550 100644
+--- a/core/src/socket.rs
++++ b/core/src/socket.rs
+@@ -73,6 +73,10 @@ pub struct Sockets<'gc> {
+ }
+ 
+ impl<'gc> Sockets<'gc> {
++    pub fn is_empty(&self) -> bool {
++        self.sockets.is_empty()
++    }
++
+     pub fn empty() -> Self {
+         let (sender, receiver) = unbounded();
+ 
+diff --git a/core/src/streams.rs b/core/src/streams.rs
+index 44a8988..5aca1ad 100644
+--- a/core/src/streams.rs
++++ b/core/src/streams.rs
+@@ -88,6 +88,10 @@ impl Default for StreamManager<'_> {
+ }
+ 
+ impl<'gc> StreamManager<'gc> {
++    pub fn is_empty(&self) -> bool {
++        self.active_streams.is_empty()
++    }
++
+     pub fn new() -> Self {
+         StreamManager {
+             active_streams: Vec::new(),
+diff --git a/core/src/timer.rs b/core/src/timer.rs
+index abb1160..de54c23 100644
+--- a/core/src/timer.rs
++++ b/core/src/timer.rs
+@@ -33,6 +33,14 @@ pub struct Timers<'gc> {
+ }
+ 
+ impl<'gc> Timers<'gc> {
++    /// Whether `update_timers` would run any timer.
++    pub fn any_due_in(&self, dt: FloatDuration) -> bool {
++        let time = self
++            .cur_time
++            .wrapping_add((dt.as_millis() * Self::TIMER_SCALE) as u64);
++        self.timers.peek().is_some_and(|t| t.tick_time < time)
++    }
++
+     /// Ticks all timers and runs necessary callbacks.
+     pub fn update_timers(context: &mut UpdateContext<'gc>, dt: FloatDuration) -> Option<f64> {
+         context.timers.cur_time = context

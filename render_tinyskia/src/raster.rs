@@ -265,8 +265,30 @@ fn blend_solid(row: &mut [u32], color: u32, cov: u32, mask: Option<&[u8]>) {
         row.fill(color);
         return;
     }
-    for d in row {
-        *d = over(color, *d);
+    over_all(row, |_| color);
+}
+
+/// `over` for a whole row, eight pixels at a time so that the compiler can use
+/// vector instructions. `source` gives the pixel to put over pixel `i`.
+#[inline(always)]
+fn over_all(row: &mut [u32], source: impl Fn(usize) -> u32) {
+    let (eights, rest) = row.as_chunks_mut::<8>();
+    let done = eights.len() * 8;
+    for (n, d) in eights.iter_mut().enumerate() {
+        let s: [u32; 8] = std::array::from_fn(|i| source(n * 8 + i));
+        let mut under = [0; 8];
+        for i in 0..8 {
+            under[i] = scale255(d[i], 255 - (s[i] >> 24));
+        }
+        let (s, under): ([u8; 32], [u8; 32]) = (bytemuck::cast(s), bytemuck::cast(under));
+        let mut sum = [0; 32];
+        for i in 0..32 {
+            sum[i] = s[i].saturating_add(under[i]);
+        }
+        *d = bytemuck::cast(sum);
+    }
+    for (i, d) in rest.iter_mut().enumerate() {
+        *d = over(source(done + i), *d);
     }
 }
 
@@ -284,17 +306,17 @@ fn blend_line(row: &mut [u32], line: &[u32], cov: u32, mask: Option<&[u8]>) {
             }
         });
     } else if cov == 256 {
-        for (d, s) in row.iter_mut().zip(line) {
-            match s >> 24 {
-                255 => *d = *s,
-                0 => {}
-                _ => *d = over(*s, *d),
+        // Pictures are mostly solid with see-through surroundings.
+        for (d, s) in row.chunks_mut(8).zip(line.chunks(8)) {
+            let (all, any) = s.iter().fold((u32::MAX, 0), |(all, any), p| (all & p, any | p));
+            if all >> 24 == 255 {
+                d.copy_from_slice(s);
+            } else if any >> 24 != 0 {
+                over_all(d, |i| s[i]);
             }
         }
     } else {
-        for (d, s) in row.iter_mut().zip(line) {
-            *d = over(scale(*s, cov), *d);
-        }
+        over_all(row, |i| scale(line[i], cov));
     }
 }
 
@@ -1178,5 +1200,29 @@ mod tests {
         let g = Gradient::new(ts, Some(0.0), Spread::Pad, lut()).unwrap();
         let out = draw(&whole, sk::FillRule::Winding, true, &Source::Gradient(&g));
         assert!(out[20] & 255 < 10 && out[0] & 255 > 245);
+    }
+
+    /// The eight-at-a-time loops against one pixel at a time.
+    #[test]
+    fn rows_match_single_pixels() {
+        let mut seed = 1u32;
+        let mut pixel = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let a = [0, 255, seed >> 24][(seed >> 8) as usize % 3];
+            scale255(seed | 0xFF00_0000, a)
+        };
+        for length in [1, 7, 8, 9, 40, 300] {
+            for cov in [256, 128, 3] {
+                let row: Vec<u32> = (0..length).map(|_| pixel()).collect();
+                let line: Vec<u32> = (0..length).map(|_| pixel()).collect();
+                let s = |p| if cov == 256 { p } else { scale(p, cov) };
+                let mut got = row.clone();
+                blend_line(&mut got, &line, cov, None);
+                assert_eq!(got, row.iter().zip(&line).map(|(d, l)| over(s(*l), *d)).collect::<Vec<_>>());
+                let mut got = row.clone();
+                blend_solid(&mut got, line[0], cov, None);
+                assert_eq!(got, row.iter().map(|d| over(s(line[0]), *d)).collect::<Vec<_>>());
+            }
+        }
     }
 }

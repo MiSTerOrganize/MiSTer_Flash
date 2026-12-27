@@ -27,6 +27,8 @@ pub struct SoundThread {
     waiting: bool,
     /// 0 to 100.
     pub volume: Arc<AtomicU32>,
+    /// How long the movie has waited for sounds to be mixed, in nanoseconds.
+    pub waited: u64,
 }
 
 /// Puts the calling thread on one processor core.
@@ -49,6 +51,9 @@ impl SoundThread {
             .spawn(move || {
                 if link.fake.is_none() {
                     pin(1);
+                    // MiSTer's own program is always busy on this core, and
+                    // the movie cannot go on until its sounds are mixed.
+                    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -15) };
                 }
                 let mut mixer: Option<AudioMixerProxy> = None;
                 let mut buffer = Vec::new();
@@ -72,7 +77,7 @@ impl SoundThread {
                 }
             })
             .expect("start the sound thread");
-        SoundThread { jobs, done, waiting: false, volume }
+        SoundThread { jobs, done, waiting: false, volume, waited: 0 }
     }
 
     pub fn play(&mut self, mixer: AudioMixerProxy) {
@@ -88,7 +93,9 @@ impl SoundThread {
     /// Call before the movie runs again.
     pub fn wait(&mut self) {
         if std::mem::take(&mut self.waiting) {
+            let from = crate::now_ns();
             let _ = self.done.recv();
+            self.waited += crate::now_ns() - from;
         }
     }
 }
