@@ -68,7 +68,7 @@ Change them in the pause menu under **Options**, **Controls**, which also has th
 Some games come with their own controls:
 
 - **Alien Hominid** - A jumps, X shoots.
-- **Warthog Launch** - the left stick or D-pad moves the Warthog, the right stick the grenades, LB and RB take one away or add one. A launches, takes the launch back, and goes to the next level once this one is done. X launches or takes back whatever happened.
+- **Warthog Launch** - up and down on the D-pad or left stick pick the Warthog's place, the grenades' place, how many grenades, or the Launch button, and left and right change the one with the yellow frame. A launches. A also takes the launch back, and goes to the next level once this one is done. Short cuts: the right stick moves the grenades, LB and RB take one away or add one.
 
 ### Pause menu
 

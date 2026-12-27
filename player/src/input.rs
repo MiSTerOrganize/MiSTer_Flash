@@ -2,7 +2,7 @@
 
 use ruffle_core::events::{MouseButton, MouseWheelDelta, PlayerEvent};
 
-use crate::games::{self, Game, Stick};
+use crate::games::{self, Game};
 use crate::keys;
 
 /// Pad bits, in the order the core's CONF_STR lists its buttons.
@@ -256,7 +256,7 @@ impl Translator {
         // Pixels a step at the edge; the stage is 293 wide. Slower on something
         // that can be clicked, so that it is easy to stop there.
         let edge = [2.0, 3.2, 5.0][usize::from(controls.speed)] * if hand { 0.5 } else { 1.0 };
-        let taken = controls.game.is_some_and(|g| g.slides.iter().any(|s| s.stick == Stick::Right));
+        let taken = controls.game.is_some_and(|g| !g.slides.is_empty());
         let [rx, ry] = [raw.sticks[2], raw.sticks[3]].map(|v| if taken { 0.0 } else { games::push(v) * edge });
         let dx = rx + f64::from(raw.mouse[0]) * 0.5;
         let dy = ry + f64::from(raw.mouse[1]) * 0.5;

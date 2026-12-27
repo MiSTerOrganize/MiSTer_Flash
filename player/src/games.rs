@@ -22,6 +22,20 @@ pub struct Game {
     pub presses: &'static [Press],
     pub slides: &'static [Slide],
     pub nudges: &'static [Nudge],
+    pub rows: &'static [Row],
+}
+
+/// One of several things that up and down pick between; left and right change
+/// the one that is picked. It has a frame around it.
+#[derive(Debug, PartialEq)]
+pub struct Row {
+    /// The handle it moves; none for a button.
+    pub clip: Option<&'static str>,
+    pub ends: (f64, f64),
+    /// Pixels at a time, or 0 to slide.
+    pub by: f64,
+    /// Left, top, width and height in the movie's pixels.
+    pub frame: [f64; 4],
 }
 
 /// A click somewhere in the movie, in its own pixels.
@@ -33,10 +47,9 @@ pub struct Press {
     pub when: Option<(&'static str, u16)>,
 }
 
-/// A handle that a stick moves sideways, `speed` pixels a step at the edge.
+/// A handle that the right stick moves sideways, `speed` pixels a step at the edge.
 #[derive(Debug, PartialEq)]
 pub struct Slide {
-    pub stick: Stick,
     pub clip: &'static str,
     pub ends: (f64, f64),
     pub speed: f64,
@@ -51,36 +64,35 @@ pub struct Nudge {
     pub by: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Stick {
-    /// The D-pad does the same.
-    Left,
-    /// Then it does not move the pointer.
-    Right,
-}
-
 const HANDLE: (f64, f64) = (5.0, 105.0);
 
 pub const GAMES: [Game; 2] = [
-    Game { name: "alienhominid", controls: "1 B = S\n1 Y = A", presses: &[], slides: &[], nudges: &[] },
-    // Left stick: the Warthog. Right stick: the grenades. L and R: how many.
-    // Xbox A launches, takes it back, and goes on when the level is done.
+    Game { name: "alienhominid", controls: "1 B = S\n1 Y = A", presses: &[], slides: &[], nudges: &[], rows: &[] },
+    // The Halo 3 bonus disc is said to work like this: up and down pick a slider or the button,
+    // left and right change it, Xbox A launches. A also takes the launch back
+    // and goes on when the level is done. Short cuts: right stick for the
+    // grenades, L and R for how many.
     Game {
         name: "warthoglaunch",
-        controls: "1 Right = None\n1 Left = None\n1 B = Game\n1 Y = Game\n1 L = Game\n1 R = Game",
+        controls: "1 Right = None\n1 Left = None\n1 Down = None\n1 Up = None\n1 B = Game\n1 Y = Game\n1 L = Game\n1 R = Game",
         presses: &[
             Press { button: pad::B, at: (475.0, 610.0), when: Some(("next_level", 2)) },
             Press { button: pad::B, at: (410.0, 610.0), when: None },
             Press { button: pad::Y, at: (410.0, 610.0), when: None },
         ],
         slides: &[
-            Slide { stick: Stick::Left, clip: "hog_placement.marker", ends: HANDLE, speed: 1.0 },
-            Slide { stick: Stick::Right, clip: "pile_placement.marker", ends: HANDLE, speed: 1.0 },
+            Slide { clip: "pile_placement.marker", ends: HANDLE, speed: 1.0 },
         ],
         // One grenade is five pixels.
         nudges: &[
             Nudge { button: pad::L, clip: "n_grenades.marker", ends: HANDLE, by: -5.0 },
             Nudge { button: pad::R, clip: "n_grenades.marker", ends: HANDLE, by: 5.0 },
+        ],
+        rows: &[
+            Row { clip: Some("hog_placement.marker"), ends: HANDLE, by: 0.0, frame: [12.0, 594.0, 218.0, 36.0] },
+            Row { clip: Some("pile_placement.marker"), ends: HANDLE, by: 0.0, frame: [240.0, 592.0, 116.0, 20.0] },
+            Row { clip: Some("n_grenades.marker"), ends: HANDLE, by: 5.0, frame: [240.0, 613.0, 116.0, 20.0] },
+            Row { clip: None, ends: HANDLE, by: 0.0, frame: [358.0, 592.0, 104.0, 40.0] },
         ],
     },
 ];
@@ -104,6 +116,18 @@ fn clip<'gc>(root: DisplayObject<'gc>, path: &str, context: &ruffle_core::contex
     })
 }
 
+/// A held button counts once, then after half a second eight times a second.
+fn repeats(held: u32) -> bool {
+    held == 1 || (held > 30 && held % 8 == 0)
+}
+
+/// Takes what a movie can show, twentieths of a pixel, out of `rest`.
+fn whole_twips(rest: &mut f64) -> f64 {
+    let whole = (*rest * 20.0).trunc() / 20.0;
+    *rest -= whole;
+    whole
+}
+
 /// What is going on between steps.
 #[derive(Default)]
 pub struct Pad {
@@ -114,6 +138,11 @@ pub struct Pad {
     down: Option<((f64, f64), u32)>,
     /// What is left of movements smaller than a twip.
     rest: Vec<f64>,
+    /// The row that is picked, and what is left of its movement.
+    row: usize,
+    row_rest: f64,
+    /// Its frame on the stage: left, top, width, height.
+    pub frame: Option<[f64; 4]>,
 }
 
 impl Pad {
@@ -132,28 +161,47 @@ impl Pad {
         let mut moves: Vec<(&str, (f64, f64), f64)> = Vec::new();
         self.rest.resize(game.slides.len(), 0.0);
         for (slide, rest) in game.slides.iter().zip(&mut self.rest) {
-            let mut by = push(raw.sticks[if slide.stick == Stick::Left { 0 } else { 2 }]);
-            if slide.stick == Stick::Left && raw.sticks[..2].iter().all(|v| v.unsigned_abs() < 35) {
-                let on = |bit| f64::from(u8::from(now & bit != 0));
-                by = (on(pad::RIGHT) - on(pad::LEFT)) * 0.4;
-            }
-            *rest += by * slide.speed;
-            let whole = (*rest * 20.0).trunc() / 20.0;
+            *rest += push(raw.sticks[2]) * slide.speed;
+            let whole = whole_twips(rest);
             if whole != 0.0 {
-                *rest -= whole;
                 moves.push((slide.clip, slide.ends, whole));
+            }
+        }
+        if !game.rows.is_empty() {
+            let [x, y] = [raw.sticks[0], raw.sticks[1]];
+            // A stick pushed mostly sideways changes, mostly up or down picks.
+            let stick = x.unsigned_abs().max(y.unsigned_abs()) >= 35;
+            let (across, along) = (!stick || x.unsigned_abs() >= y.unsigned_abs(),
+                !stick || y.unsigned_abs() > x.unsigned_abs());
+            let n = game.rows.len();
+            if along && pressed & (pad::UP | pad::DOWN) != 0 {
+                self.row = (self.row + if pressed & pad::DOWN != 0 { 1 } else { n - 1 }) % n;
+                self.row_rest = 0.0;
+            }
+            let row = &game.rows[self.row];
+            let on = |bit: u32| f64::from(u8::from(now & bit != 0));
+            let side = on(pad::RIGHT) - on(pad::LEFT);
+            if let Some(clip) = row.clip.filter(|_| across && side != 0.0) {
+                if row.by == 0.0 {
+                    self.row_rest += if stick { push(x) } else { side * 0.4 };
+                    let whole = whole_twips(&mut self.row_rest);
+                    moves.push((clip, row.ends, whole));
+                } else if repeats(self.held[if side > 0.0 { 0 } else { 1 }]) {
+                    moves.push((clip, row.ends, side * row.by));
+                }
             }
         }
         for nudge in game.nudges.iter().filter(|n| ours(n.button)) {
             let held = self.held[nudge.button.trailing_zeros() as usize];
-            // Once, then after half a second eight times a second.
-            if held == 1 || (held > 30 && held % 8 == 0) {
+            if repeats(held) {
                 moves.push((nudge.clip, nudge.ends, nudge.by));
             }
         }
 
+        let mut there = false;
         let press = player.mutate_with_update_context(|context| {
             let root = context.stage.root_clip()?;
+            there = game.rows.first().and_then(|r| r.clip).is_some_and(|c| clip(root, c, context).is_some());
             for (path, ends, by) in moves {
                 if let Some(handle) = clip(root, path, context) {
                     let x = (handle.x().to_pixels() + by).clamp(ends.0, ends.1);
@@ -167,6 +215,17 @@ impl Pad {
             })
         });
 
+        let (w, h) = (f64::from(player.movie_width()), f64::from(player.movie_height()));
+        let (sw, sh) = (f64::from(STAGE.0), f64::from(STAGE.1));
+        // The movie is as big as fits, in the middle.
+        let scale = (sw / w).min(sh / h);
+        let place = |x: f64, y: f64| ((sw - w * scale) / 2.0 + x * scale, (sh - h * scale) / 2.0 + y * scale);
+        self.frame = there.then(|| {
+            let [x, y, w, h] = game.rows[self.row].frame;
+            let (x, y) = place(x, y);
+            [x, y, w * scale, h * scale]
+        });
+
         if let Some((at, left)) = &mut self.down {
             *left -= 1;
             if *left == 0 {
@@ -176,11 +235,7 @@ impl Pad {
                 player.handle_event(PlayerEvent::MouseMove { x: pointer.0, y: pointer.1 });
             }
         } else if let Some(press) = press {
-            let (w, h) = (f64::from(player.movie_width()), f64::from(player.movie_height()));
-            let (sw, sh) = (f64::from(STAGE.0), f64::from(STAGE.1));
-            // The movie is as big as fits, in the middle.
-            let scale = (sw / w).min(sh / h);
-            let (x, y) = ((sw - w * scale) / 2.0 + press.at.0 * scale, (sh - h * scale) / 2.0 + press.at.1 * scale);
+            let (x, y) = place(press.at.0, press.at.1);
             player.handle_event(PlayerEvent::MouseMove { x, y });
             player.handle_event(PlayerEvent::MouseDown { x, y, button: MouseButton::Left, index: None });
             self.down = Some(((x, y), 4));

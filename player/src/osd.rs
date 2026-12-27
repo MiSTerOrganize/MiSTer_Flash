@@ -133,6 +133,17 @@ impl Canvas<'_> {
         }
     }
 
+    /// Around what is picked: left, top, width and height on the stage.
+    pub fn frame(&mut self, at: [f64; 4], stage: (u32, u32)) {
+        let (across, down) = (WIDTH as f64 / f64::from(stage.0), HEIGHT as f64 / f64::from(stage.1));
+        let [x, w] = [at[0] * across, at[2] * across].map(|v| v.round() as usize);
+        let [y, h] = [at[1] * down, at[3] * down].map(|v| v.round() as usize);
+        self.fill(x, y, w, 1, YELLOW);
+        self.fill(x, y + h - 1, w, 1, YELLOW);
+        self.fill(x, y, 2, h, YELLOW);
+        self.fill(x + w - 2, y, 2, h, YELLOW);
+    }
+
     /// The mouse pointer; `x` and `y` are on the stage.
     pub fn pointer(&mut self, x: f64, y: f64, stage: (u32, u32), hand: bool) {
         // Outline then inside, one byte per row, leftmost dot in the top bit.

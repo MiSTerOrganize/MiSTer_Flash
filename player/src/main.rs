@@ -365,12 +365,16 @@ impl App {
 
     fn compose(&mut self, session: &Session, fps: u32) {
         let pointer = session.shows_pointer();
-        if self.notice.is_none() && !self.state.fps && !pointer {
+        let frame = session.pad.frame;
+        if self.notice.is_none() && !self.state.fps && !pointer && frame.is_none() {
             self.link.show(&self.picture);
             return;
         }
         self.shown.copy_from_slice(&self.picture);
         let mut c = Canvas(&mut self.shown);
+        if let Some(frame) = frame {
+            c.frame(frame, STAGE);
+        }
         if pointer {
             let (x, y) = session.translator.pointer;
             c.pointer(x, y, STAGE, session.pointer.hand.get());
