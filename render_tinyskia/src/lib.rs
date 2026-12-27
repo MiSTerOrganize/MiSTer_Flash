@@ -128,7 +128,7 @@ enum ShapeCommand {
         path: sk::Path,
         rule: sk::FillRule,
         paint: Paint,
-        runs: raster::RunCache,
+        part: raster::Part,
     },
     Stroke {
         path: sk::Path,
@@ -138,7 +138,7 @@ enum ShapeCommand {
         miter_limit: f32,
         scale_mode: LineScaleMode,
         paint: Paint,
-        runs: raster::RunCache,
+        part: raster::Part,
     },
 }
 
@@ -335,14 +335,14 @@ impl TinySkiaRenderBackend {
     /// Fill one part of a shape, reusing its runs if it has not moved.
     fn fill_part(
         &mut self,
-        runs: &raster::RunCache,
+        part: &raster::Part,
         at: &raster::Placement,
         path: Option<&sk::Path>,
         outline: impl FnOnce() -> Option<(sk::Path, sk::Transform)>,
         source: &Source<'_>,
     ) {
         let target = self.layers.last_mut().expect("no target layer");
-        self.raster.fill_cached(target, self.masks.last(), runs, at, path, outline, self.anti_alias, source);
+        self.raster.fill_cached(target, self.masks.last(), part, at, path, outline, self.anti_alias, source);
     }
 
     fn stroke(&mut self, path: &sk::Path, source: &Source<'_>, stroke: &sk::Stroke, ts: sk::Transform) {
@@ -352,11 +352,11 @@ impl TinySkiaRenderBackend {
         }
     }
 
-    fn add_to_mask(&mut self, path: &sk::Path, runs: Option<&raster::RunCache>, ts: sk::Transform) {
+    fn add_to_mask(&mut self, path: &sk::Path, part: Option<&raster::Part>, ts: sk::Transform) {
         if let MaskState::DrawMask(mask) = &mut self.mask_state {
             // Flash unions mask shapes; non-zero winding gives that for
             // overlapping layers (same choice as Ruffle's canvas backend).
-            self.raster.cover(mask, runs, path, ts, self.anti_alias);
+            self.raster.cover(mask, part, path, ts, self.anti_alias);
         }
     }
 
@@ -445,14 +445,14 @@ impl TinySkiaRenderBackend {
         let ct = &transform.color_transform;
         for command in &shape.0 {
             match command {
-                ShapeCommand::Fill { path, rule, paint, runs } => {
+                ShapeCommand::Fill { path, rule, paint, part } => {
                     let at = raster::Placement {
                         ts: device,
                         object: sk::Transform::identity(),
                         width: 0.0,
                         winding: *rule == sk::FillRule::Winding,
                     };
-                    with_source(paint, ct, device, |source| self.fill_part(runs, &at, Some(path), || None, source));
+                    with_source(paint, ct, device, |source| self.fill_part(part, &at, Some(path), || None, source));
                 }
                 ShapeCommand::Stroke {
                     path,
@@ -462,7 +462,7 @@ impl TinySkiaRenderBackend {
                     miter_limit,
                     scale_mode,
                     paint,
-                    runs,
+                    part,
                 } => {
                     let width = line_scales.transform_width(*width, *scale_mode);
                     let stroke = sk::Stroke {
@@ -481,7 +481,7 @@ impl TinySkiaRenderBackend {
                         let detail = sk::PathStroker::compute_resolution_scale(&base);
                         Some((logical_path.stroke(&stroke, detail)?, base))
                     };
-                    with_source(paint, ct, device, |source| self.fill_part(runs, &at, None, outline, source));
+                    with_source(paint, ct, device, |source| self.fill_part(part, &at, None, outline, source));
                 }
             }
         }
@@ -730,8 +730,8 @@ impl CommandHandler for TinySkiaRenderBackend {
                 // Strokes do not contribute to masks in Flash.
                 let device = self.device(&transform.matrix);
                 for command in &shape.0 {
-                    if let ShapeCommand::Fill { path, runs, .. } = command {
-                        self.add_to_mask(path, Some(runs), device);
+                    if let ShapeCommand::Fill { path, part, .. } = command {
+                        self.add_to_mask(path, Some(part), device);
                     }
                 }
             }
@@ -869,7 +869,7 @@ fn convert_shape(
                     path: sk_path,
                     rule,
                     paint,
-                    runs: Default::default(),
+                    part: Default::default(),
                 });
             }
             DrawPath::Stroke {
@@ -907,7 +907,7 @@ fn convert_shape(
                     miter_limit,
                     scale_mode,
                     paint,
-                    runs: Default::default(),
+                    part: Default::default(),
                 });
             }
         }

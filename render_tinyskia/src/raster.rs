@@ -7,8 +7,10 @@
 //!
 //! Coverage and alpha scales run 0..=256, so 256 means "all of it".
 
-use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tiny_skia as sk;
 
 /// Gradient positions use 20 fraction bits.
@@ -42,6 +44,7 @@ pub struct Raster {
     cover: Vec<i32>,
     marks: Vec<u32>,
     line: Vec<u32>,
+    kept: Kept,
 }
 
 /// A run of equal coverage on one line.
@@ -63,21 +66,101 @@ pub struct Placement {
     pub winding: bool,
 }
 
-/// The runs of a shape that keeps being drawn in the same place, so that
-/// scenery need not be worked out again every frame.
-#[derive(Default, Debug)]
-pub struct RunCache(RefCell<Cached>);
-
-#[derive(Default, Debug)]
-struct Cached {
-    /// Where the shape was drawn last, the picture's size and smoothing.
-    last: Option<(Placement, (u32, u32), bool)>,
-    /// The runs there, kept from the second draw on.
-    runs: Option<Vec<Run>>,
+impl Placement {
+    /// A number that stands for this part drawn here in a picture of this size.
+    fn key(&self, part: &Part, size: (u32, u32), smooth: bool) -> u64 {
+        let (t, o) = (&self.ts, &self.object);
+        let floats = [t.sx, t.kx, t.ky, t.sy, t.tx, t.ty, o.sx, o.kx, o.ky, o.sy, o.tx, o.ty, self.width];
+        let flags = u32::from(self.winding) | u32::from(smooth) << 1;
+        let mut key = 0u64;
+        for word in floats.map(f32::to_bits).into_iter().chain([part.0 as u32, size.0, size.1, flags]) {
+            key = (key ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            key ^= key >> 32;
+        }
+        key
+    }
 }
 
-/// Shapes with more runs than this are not kept (8 bytes each).
-const MAX_RUNS: usize = 32768;
+/// One fill or stroke of a shape; tells its runs from those of the others.
+#[derive(Debug)]
+pub struct Part(usize);
+
+impl Default for Part {
+    fn default() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// The keys are mixed well enough already.
+#[derive(Default)]
+struct AsIs(u64);
+
+impl Hasher for AsIs {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("only u64 keys");
+    }
+    fn write_u64(&mut self, key: u64) {
+        self.0 = key;
+    }
+}
+
+/// How many runs (8 bytes each) and places to remember. Twice this at most.
+const MAX_RUNS: usize = 1 << 20;
+const MAX_PLACES: usize = 1 << 15;
+
+/// The runs of shapes that were drawn in the same place more than once.
+/// Scenery stands still and animations go round, so most drawing is a repeat.
+///
+/// Each half fills up in turn and then replaces the older one, which lets go
+/// of whatever has not been drawn for a while.
+#[derive(Default)]
+struct Kept {
+    new: Half,
+    old: Half,
+}
+
+#[derive(Default)]
+struct Half {
+    /// Places drawn once so far.
+    seen: HashSet<u64, BuildHasherDefault<AsIs>>,
+    runs: HashMap<u64, Rc<[Run]>, BuildHasherDefault<AsIs>>,
+    size: usize,
+}
+
+impl Kept {
+    fn get(&mut self, key: u64) -> Option<Rc<[Run]>> {
+        if let Some(runs) = self.new.runs.get(&key) {
+            return Some(runs.clone());
+        }
+        let runs = self.old.runs.remove(&key)?;
+        self.put(key, runs.clone());
+        Some(runs)
+    }
+
+    fn put(&mut self, key: u64, runs: Rc<[Run]>) {
+        if self.new.size + runs.len() > MAX_RUNS || self.new.runs.len() >= MAX_PLACES {
+            self.old = std::mem::take(&mut self.new);
+        }
+        self.new.size += runs.len();
+        self.new.runs.insert(key, runs);
+    }
+
+    /// Whether this place was drawn before; remembers that it is now.
+    fn seen(&mut self, key: u64) -> bool {
+        if self.new.seen.remove(&key) || self.old.seen.remove(&key) {
+            return true;
+        }
+        if self.new.seen.len() >= MAX_PLACES {
+            self.old.seen = std::mem::take(&mut self.new.seen);
+        }
+        self.new.seen.insert(key);
+        false
+    }
+}
 
 pub enum Source<'a> {
     Solid(u32),
@@ -450,11 +533,11 @@ impl Raster {
         }
     }
 
-    /// `scan` for a shape that may be where it was last time. `outline` makes
+    /// `scan` for a shape that may have been in this place before. `outline` makes
     /// the path to fill and its transform.
     fn scan_cached(
         &mut self,
-        cache: &RunCache,
+        part: &Part,
         at: &Placement,
         outline: impl FnOnce() -> Option<(sk::Path, sk::Transform)>,
         path: Option<&sk::Path>,
@@ -462,17 +545,14 @@ impl Raster {
         smooth: bool,
         mut emit: impl FnMut(usize, usize, usize, u32),
     ) {
-        let mut cache = cache.0.borrow_mut();
-        let now = Some((*at, size, smooth));
-        let same = cache.last == now;
-        if same && let Some(runs) = &cache.runs {
-            for r in runs {
+        let key = at.key(part, size, smooth);
+        if let Some(runs) = self.kept.get(key) {
+            for r in runs.iter() {
                 emit(r.y.into(), r.x0.into(), r.x1.into(), r.cov.into());
             }
             return;
         }
-        cache.last = now;
-        cache.runs = None;
+        let keep = size.0.max(size.1) < 65536 && self.kept.seen(key);
         let made;
         let (path, ts) = match path {
             Some(path) => (path, at.ts),
@@ -487,14 +567,13 @@ impl Raster {
         let rule = if at.winding { sk::FillRule::Winding } else { sk::FillRule::EvenOdd };
         let mut runs = Vec::new();
         self.scan(path, ts, size, rule, smooth, |y, x0, x1, cov| {
-            if same && runs.len() <= MAX_RUNS {
+            if keep {
                 runs.push(Run { y: y as u16, x0: x0 as u16, x1: x1 as u16, cov: cov as u16 });
             }
             emit(y, x0, x1, cov);
         });
-        if same && runs.len() <= MAX_RUNS && size.0.max(size.1) < 65536 {
-            runs.shrink_to_fit();
-            cache.runs = Some(runs);
+        if keep && runs.len() <= MAX_RUNS / 8 {
+            self.kept.put(key, runs.into());
         }
     }
 
@@ -521,7 +600,7 @@ impl Raster {
         &mut self,
         target: &mut sk::Pixmap,
         mask: Option<&sk::Mask>,
-        cache: &RunCache,
+        part: &Part,
         at: &Placement,
         path: Option<&sk::Path>,
         outline: impl FnOnce() -> Option<(sk::Path, sk::Transform)>,
@@ -530,7 +609,7 @@ impl Raster {
     ) {
         let size = (target.width(), target.height());
         self.paint(target, mask, source, |raster, emit| {
-            raster.scan_cached(cache, at, outline, path, size, smooth, emit);
+            raster.scan_cached(part, at, outline, path, size, smooth, emit);
         });
     }
 
@@ -575,7 +654,7 @@ impl Raster {
     pub fn cover(
         &mut self,
         mask: &mut sk::Mask,
-        cache: Option<&RunCache>,
+        part: Option<&Part>,
         path: &sk::Path,
         ts: sk::Transform,
         smooth: bool,
@@ -593,10 +672,10 @@ impl Raster {
                 }
             }
         };
-        match cache {
-            Some(cache) => {
+        match part {
+            Some(part) => {
                 let at = Placement { ts, object: sk::Transform::identity(), width: 0.0, winding: true };
-                self.scan_cached(cache, &at, || None, Some(path), size, smooth, emit);
+                self.scan_cached(part, &at, || None, Some(path), size, smooth, emit);
             }
             None => self.scan(path, ts, size, sk::FillRule::Winding, smooth, emit),
         }
@@ -1021,20 +1100,31 @@ mod tests {
     #[test]
     fn kept_shapes_draw_the_same() {
         let path = sk::PathBuilder::from_circle(10.0, 10.0, 7.3).unwrap();
-        let cache = RunCache::default();
+        let part = Part::default();
         let mut raster = Raster::default();
         // Settle, get replayed, move, settle again, shrink the picture.
-        for (x, size) in [(0.0, 32), (0.0, 32), (0.0, 32), (3.4, 32), (3.4, 32), (3.4, 32), (3.4, 12), (3.4, 12), (3.4, 12)] {
+        for (x, size) in [(0.0, 32), (0.0, 32), (0.0, 32), (3.4, 32), (3.4, 32), (3.4, 32), (3.4, 12), (3.4, 12), (3.4, 12), (0.0, 32), (3.4, 32)] {
             let ts = sk::Transform::from_translate(x, 0.0);
             let source = Source::Solid(0xFF20_4060);
             let mut plain = sk::Pixmap::new(size, size).unwrap();
             raster.fill(&mut plain, None, &path, ts, sk::FillRule::Winding, true, &source);
             let mut kept = sk::Pixmap::new(size, size).unwrap();
             let at = Placement { ts, object: sk::Transform::identity(), width: 0.0, winding: true };
-            raster.fill_cached(&mut kept, None, &cache, &at, Some(&path), || None, true, &source);
+            raster.fill_cached(&mut kept, None, &part, &at, Some(&path), || None, true, &source);
             assert!(plain.data() == kept.data() && plain.data().iter().any(|b| *b != 0), "x {x}, size {size}");
         }
-        assert!(cache.0.borrow().runs.is_some());
+        // Three places, all still there after the shape left them.
+        assert_eq!(raster.kept.new.runs.len(), 3);
+        // Another part in the same place is not mixed up with it, and the store stays small.
+        let at = Placement { ts: sk::Transform::identity(), object: sk::Transform::identity(), width: 0.0, winding: true };
+        assert!(raster.kept.get(at.key(&part, (32, 32), true)).is_some());
+        assert!(raster.kept.get(at.key(&Part::default(), (32, 32), true)).is_none());
+        for key in 0..100_000 {
+            raster.kept.seen(key);
+            raster.kept.put(key, vec![Run { y: 0, x0: 0, x1: 1, cov: 256 }; 100].into());
+        }
+        let kept = &raster.kept;
+        assert!(kept.new.size + kept.old.size <= 2 * MAX_RUNS && kept.new.seen.len() + kept.old.seen.len() <= 2 * MAX_PLACES);
     }
 
     #[test]
