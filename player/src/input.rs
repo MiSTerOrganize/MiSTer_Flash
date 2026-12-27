@@ -20,12 +20,24 @@ pub mod pad {
 /// The stage as the movie sees it: square pixels, 4:3 less the overscan.
 pub const STAGE: (u32, u32) = (293, 224);
 
+/// The left stick as D-pad bits. `held` is what it gave last time: a direction
+/// is let go of nearer the middle than it is taken, so it does not flicker.
+pub fn stick_as_pad(x: i8, y: i8, held: u32) -> u32 {
+    let on = |v: i8, bit: u32| {
+        let v = i32::from(v);
+        if v > if held & bit != 0 { 35 } else { 50 } { bit } else { 0 }
+    };
+    let back = |v: i8| v.saturating_neg();
+    on(x, pad::RIGHT) | on(back(x), pad::LEFT) | on(y, pad::DOWN) | on(back(y), pad::UP)
+}
+
 /// One step's worth of input, as it comes from the FPGA. This is what a
 /// recording holds.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Raw {
     pub pads: [u32; 2],
-    /// Pad 1's left stick x, y, then its right stick.
+    /// Pad 1's left stick x, y, which is in `pads` as directions already, then
+    /// its right stick, which moves the pointer.
     pub sticks: [i8; 4],
     pub mouse: [i16; 2],
     pub wheel: i8,
@@ -205,9 +217,9 @@ impl Translator {
             // Slow near the middle for aiming, 6 pixels a step at the edge.
             v.signum() * past * past * 6.0
         };
-        let [lx, ly, rx, ry] = raw.sticks.map(stick);
-        let dx = lx + rx + f64::from(raw.mouse[0]) * 0.5;
-        let dy = ly + ry + f64::from(raw.mouse[1]) * 0.5;
+        let [_, _, rx, ry] = raw.sticks.map(stick);
+        let dx = rx + f64::from(raw.mouse[0]) * 0.5;
+        let dy = ry + f64::from(raw.mouse[1]) * 0.5;
         if dx != 0.0 || dy != 0.0 {
             self.pointer.0 = (self.pointer.0 + dx).clamp(0.0, f64::from(STAGE.0 - 1));
             self.pointer.1 = (self.pointer.1 + dy).clamp(0.0, f64::from(STAGE.1 - 1));
@@ -293,6 +305,28 @@ mod tests {
         c.0[0][2] = Action::None;
         assert_eq!(Controls::from_text(&c.to_text()), c);
         assert_eq!(Controls::from_text("9 A = Space\n1 A = Nothing\njunk"), Controls::default());
+    }
+
+    #[test]
+    fn left_stick_is_a_dpad() {
+        assert_eq!(stick_as_pad(20, -30, 0), 0);
+        assert_eq!(stick_as_pad(127, 0, 0), pad::RIGHT);
+        assert_eq!(stick_as_pad(-128, -128, 0), pad::LEFT | pad::UP);
+        assert_eq!(stick_as_pad(0, 90, 0), pad::DOWN);
+        // Between the two limits it stays as it was.
+        assert_eq!(stick_as_pad(42, 0, 0), 0);
+        assert_eq!(stick_as_pad(42, 0, pad::RIGHT), pad::RIGHT);
+        assert_eq!(stick_as_pad(-42, 0, pad::RIGHT), 0);
+    }
+
+    #[test]
+    fn only_the_right_stick_moves_the_pointer() {
+        let mut t = Translator::new();
+        let at = t.pointer;
+        t.step(&Raw { sticks: [127, 127, 0, 0], ..Raw::default() }, &Controls::default());
+        assert_eq!(t.pointer, at);
+        t.step(&Raw { sticks: [0, 0, 127, 0], ..Raw::default() }, &Controls::default());
+        assert!(t.pointer.0 > at.0);
     }
 
     #[test]

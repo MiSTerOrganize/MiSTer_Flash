@@ -56,6 +56,9 @@ const STEP_NS: u64 = 357_366 * 1_000_000_000 / 21_477_270;
 /// Steps to catch up in one go when a picture took too long. Past this the
 /// movie slows down instead.
 const CATCH_UP: u16 = 5;
+/// The same after a picture that was on time: one busy moment is caught up with
+/// in full. Always allowing this many would show a heavy movie as a slide show.
+const CATCH_UP_ONCE: u16 = 10;
 
 fn root(path: &str) -> PathBuf {
     std::env::var_os("FLASH_ROOT").map_or_else(|| "/media/fat".into(), PathBuf::from).join(path)
@@ -444,6 +447,7 @@ impl App {
         let (mut fps, mut drawn, mut fps_from) = (0, 0, now_ns());
         let (mut polls, mut timing) = (0u32, Timing::default());
         let mut pointed = None;
+        let mut late = true;
 
         loop {
             let (passed, mut raw, requests) = self.wait();
@@ -488,7 +492,8 @@ impl App {
                 *pad &= !(*ignored | pad::PAUSE);
             }
             let began = now_ns();
-            let count = passed.min(CATCH_UP);
+            let count = passed.min(if late { CATCH_UP } else { CATCH_UP_ONCE });
+            late = passed > CATCH_UP;
             for i in 0..count {
                 if i > 0 {
                     // The rest of a longer wait: things stay as they are.

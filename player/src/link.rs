@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering, fence};
 use std::time::Duration;
 
 use crate::clock::real_ns;
-use crate::input::Raw;
+use crate::input::{Raw, stick_as_pad};
 
 pub const WIDTH: usize = 512;
 pub const HEIGHT: usize = 224;
@@ -47,6 +47,8 @@ struct Seen {
     resets: u8,
     plays: u8,
     slot: u32,
+    /// The left stick as pad directions.
+    stick: u32,
     /// Reads left during which the menu's slot is our own echo.
     echo: u8,
 }
@@ -172,6 +174,7 @@ impl Link {
             resets: ((self.read(STATUS + 4) << 4) | (self.read(STATUS) >> 28)) as u8,
             plays: (self.read(JOY0 + 4) >> 8) as u8,
             slot: self.read(JOY0 + 4) & 7,
+            stick: 0,
             echo: 0,
         })
     }
@@ -212,9 +215,11 @@ impl Link {
         let mouse = self.read(MOUSE);
         let mouse_hi = self.read(MOUSE + 4);
         let part = |v: u32, n: u32| (v >> (16 * n)) as u16;
+        let sticks = self.read(ANALOG).to_le_bytes().map(|b| b as i8);
+        seen.stick = stick_as_pad(sticks[0], sticks[1], seen.stick);
         let mut raw = Raw {
-            pads: [self.read(JOY0), self.read(JOY1)],
-            sticks: self.read(ANALOG).to_le_bytes().map(|b| b as i8),
+            pads: [self.read(JOY0) | seen.stick, self.read(JOY1)],
+            sticks,
             mouse: [0, 1].map(|n| part(mouse, n).wrapping_sub(part(seen.mouse, n)) as i16),
             wheel: (mouse_hi as u8).wrapping_sub(seen.wheel) as i8,
             buttons: (mouse_hi >> 8) as u8 & 7,

@@ -36,7 +36,7 @@ Names are those of a SNES pad.
 
 | Button | Pad 1 | Pad 2 |
 |---|---|---|
-| D-pad | Arrow keys | W A S D |
+| D-pad or left stick | Arrow keys | W A S D |
 | A | Ctrl | G |
 | B | Space | F |
 | X | X | T |
@@ -45,7 +45,7 @@ Names are those of a SNES pad.
 | R | Mouse click | E |
 | Select | Enter | Tab |
 | Start | Pause menu | Pause menu |
-| Left stick | Moves the pointer | |
+| Right stick | Moves the pointer | |
 
 Change them in the pause menu under **Options**, **Controls**. A mouse and a keyboard work as on a PC; **F11** opens the pause menu.
 
