@@ -1,0 +1,259 @@
+diff --git a/video/software/Cargo.toml b/video/software/Cargo.toml
+index 61cd2dc9..e7bdd3c5 100644
+--- a/video/software/Cargo.toml
++++ b/video/software/Cargo.toml
+@@ -24,9 +24,11 @@ h263-rs-deblock = { git = "https://github.com/ruffle-rs/h263-rs", rev = "8215bc7
+ nihav_core = { git = "https://github.com/ruffle-rs/nihav-vp6", rev = "12d0bdf10a85641dc2de3d6900c747894431ed77", optional = true }
+ nihav_codec_support = { git = "https://github.com/ruffle-rs/nihav-vp6", rev = "12d0bdf10a85641dc2de3d6900c747894431ed77", optional = true }
+ nihav_duck = { git = "https://github.com/ruffle-rs/nihav-vp6", rev = "12d0bdf10a85641dc2de3d6900c747894431ed77", optional = true }
++openh264-sys2 = { version = "0.9.10", optional = true }
+ 
+ [features]
+-default = ["h263", "vp6", "screenvideo"]
++default = ["h263", "h264", "vp6", "screenvideo"]
++h264 = ["openh264-sys2"]
+ h263 = ["h263-rs", "h263-rs-deblock"]
+ vp6 = ["nihav_core", "nihav_codec_support", "nihav_duck"]
+ screenvideo = []
+diff --git a/video/software/src/backend.rs b/video/software/src/backend.rs
+index 13087cf2..bef539f9 100644
+--- a/video/software/src/backend.rs
++++ b/video/software/src/backend.rs
+@@ -44,6 +44,8 @@ impl VideoBackend for SoftwareVideoBackend {
+             VideoCodec::Vp6 => Box::new(crate::decoder::vp6::Vp6Decoder::new(false, size)),
+             #[cfg(feature = "vp6")]
+             VideoCodec::Vp6WithAlpha => Box::new(crate::decoder::vp6::Vp6Decoder::new(true, size)),
++            #[cfg(feature = "h264")]
++            VideoCodec::H264 => Box::new(crate::decoder::h264::H264Decoder::new()?),
+             #[cfg(feature = "screenvideo")]
+             VideoCodec::ScreenVideo => Box::new(crate::decoder::screen::ScreenVideoDecoder::new()),
+             other => return Err(Error::UnsupportedCodec(other)),
+@@ -68,11 +70,15 @@ impl VideoBackend for SoftwareVideoBackend {
+ 
+     fn configure_video_stream_decoder(
+         &mut self,
+-        _stream: VideoStreamHandle,
+-        _configuration_data: &[u8],
++        stream: VideoStreamHandle,
++        configuration_data: &[u8],
+     ) -> Result<(), Error> {
+-        // None of the software decoders require configuration.
+-        Ok(())
++        let stream = self
++            .streams
++            .get_mut(stream)
++            .ok_or(Error::VideoStreamIsNotRegistered)?;
++
++        stream.decoder.configure_decoder(configuration_data)
+     }
+ 
+     fn decode_video_stream_frame(
+diff --git a/video/software/src/decoder.rs b/video/software/src/decoder.rs
+index 9e4b6b7b..95bfd08f 100644
+--- a/video/software/src/decoder.rs
++++ b/video/software/src/decoder.rs
+@@ -4,6 +4,9 @@ use ruffle_video::frame::{DecodedFrame, EncodedFrame, FrameDependency};
+ #[cfg(feature = "h263")]
+ pub mod h263;
+ 
++#[cfg(feature = "h264")]
++pub mod h264;
++
+ #[cfg(feature = "vp6")]
+ pub mod vp6;
+ 
+diff --git a/video/software/src/decoder/h264.rs b/video/software/src/decoder/h264.rs
+new file mode 100644
+index 00000000..2c5f07b5
+--- /dev/null
++++ b/video/software/src/decoder/h264.rs
+@@ -0,0 +1,189 @@
++//! H.264, decoded by OpenH264, which is built from its source and linked in.
++
++use crate::decoder::VideoDecoder;
++
++use openh264_sys2::API as _;
++use openh264_sys2::{
++    DynamicAPI, ISVCDecoder, SBufferInfo, SDecodingParam, VIDEO_BITSTREAM_AVC, videoFormatI420,
++};
++use ruffle_render::bitmap::BitmapFormat;
++use ruffle_video::error::Error;
++use ruffle_video::frame::{DecodedFrame, EncodedFrame, FrameDependency};
++use std::ptr;
++
++const NAL_SLICE_IDR: u8 = 5;
++
++pub struct H264Decoder {
++    /// How many bytes store the length of a NAL unit (1 to 4); 0 before the
++    /// configuration has come.
++    length_size: usize,
++    api: DynamicAPI,
++    decoder: *mut ISVCDecoder,
++    scratch: Vec<u8>,
++}
++
++fn bad(what: &'static str) -> Error {
++    Error::DecoderError(what.into())
++}
++
++/// Take `n` bytes off the front.
++fn take<'a>(data: &mut &'a [u8], n: usize) -> Result<&'a [u8], Error> {
++    let (head, rest) = data
++        .split_at_checked(n)
++        .ok_or_else(|| bad("H.264 data ends early"))?;
++    *data = rest;
++    Ok(head)
++}
++
++fn number(bytes: &[u8]) -> usize {
++    bytes.iter().fold(0, |n, &b| (n << 8) | b as usize)
++}
++
++impl H264Decoder {
++    pub fn new() -> Result<Self, Error> {
++        let api = DynamicAPI::from_source();
++        let mut decoder: *mut ISVCDecoder = ptr::null_mut();
++        // SAFETY: the calls OpenH264 documents to make a decoder. A decoder it
++        // reports as made is a valid pointer until WelsDestroyDecoder.
++        unsafe {
++            if api.WelsCreateDecoder(&mut decoder) != 0 || decoder.is_null() {
++                return Err(bad("OpenH264 made no decoder"));
++            }
++            let mut param: SDecodingParam = std::mem::zeroed();
++            param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_AVC;
++            let init = (**decoder).Initialize.expect("Initialize");
++            if init(decoder, &param) != 0 {
++                api.WelsDestroyDecoder(decoder);
++                return Err(bad("OpenH264 did not start"));
++            }
++        }
++        Ok(Self {
++            length_size: 0,
++            api,
++            decoder,
++            scratch: Vec::new(),
++        })
++    }
++
++    /// Give OpenH264 what is in `scratch`.
++    fn decode(&mut self) -> (i32, [*mut u8; 3], SBufferInfo) {
++        let mut planes = [ptr::null_mut(); 3];
++        // SAFETY: all of SBufferInfo is numbers and pointers, for which zero is
++        // valid; the decoder reads `scratch` only during the call.
++        unsafe {
++            let mut info: SBufferInfo = std::mem::zeroed();
++            let decode = (**self.decoder)
++                .DecodeFrameNoDelay
++                .expect("DecodeFrameNoDelay");
++            let state = decode(
++                self.decoder,
++                self.scratch.as_ptr(),
++                self.scratch.len() as i32,
++                planes.as_mut_ptr(),
++                &mut info,
++            );
++            (state as i32, planes, info)
++        }
++    }
++}
++
++impl Drop for H264Decoder {
++    fn drop(&mut self) {
++        // SAFETY: made by `new`, and not used again.
++        unsafe {
++            (**self.decoder).Uninitialize.expect("Uninitialize")(self.decoder);
++            self.api.WelsDestroyDecoder(self.decoder);
++        }
++    }
++}
++
++impl VideoDecoder for H264Decoder {
++    /// `data` is an AVCDecoderConfigurationRecord.
++    fn configure_decoder(&mut self, mut data: &[u8]) -> Result<(), Error> {
++        let head = take(&mut data, 5)?;
++        let length_size = (head[4] & 3) as usize + 1;
++        self.scratch.clear();
++        // The sequence parameter sets, then the picture parameter sets.
++        for mask in [0x1F, 0xFF] {
++            let count = take(&mut data, 1)?[0] & mask;
++            for _ in 0..count {
++                let len = number(take(&mut data, 2)?);
++                self.scratch.extend_from_slice(&[0, 0, 0, 1]);
++                self.scratch.extend_from_slice(take(&mut data, len)?);
++            }
++        }
++        self.length_size = length_size;
++        self.decode();
++        Ok(())
++    }
++
++    fn preload_frame(&mut self, encoded_frame: EncodedFrame<'_>) -> Result<FrameDependency, Error> {
++        if self.length_size == 0 {
++            return Err(bad("H.264 picture before its configuration"));
++        }
++        let mut data = encoded_frame.data;
++        while !data.is_empty() {
++            let len = number(take(&mut data, self.length_size)?);
++            let unit = take(&mut data, len)?;
++            // Such a picture needs none before it.
++            if unit.first().is_some_and(|b| b & 0x1F == NAL_SLICE_IDR) {
++                return Ok(FrameDependency::None);
++            }
++        }
++        Ok(FrameDependency::Past)
++    }
++
++    fn decode_frame_dyn(
++        &mut self,
++        encoded_frame: EncodedFrame<'_>,
++        callback: &mut dyn FnMut(DecodedFrame<'_>),
++    ) -> Result<(), Error> {
++        if self.length_size == 0 {
++            return Err(bad("H.264 picture before its configuration"));
++        }
++        let mut data = encoded_frame.data;
++        self.scratch.clear();
++        self.scratch.reserve(data.len() + 16);
++        while !data.is_empty() {
++            let len = number(take(&mut data, self.length_size)?);
++            self.scratch.extend_from_slice(&[0, 0, 1]);
++            self.scratch.extend_from_slice(take(&mut data, len)?);
++        }
++
++        let (state, planes, info) = self.decode();
++        // A damaged picture still comes out, with what could be saved of it.
++        if info.iBufferStatus != 1 {
++            return Err(if state == 0 {
++                Error::DecoderNoOutputFrame
++            } else {
++                Error::DecoderError(format!("H.264 decoding failed: {state}").into())
++            });
++        }
++        // SAFETY: with iBufferStatus 1 this member of the union is filled in.
++        let picture = unsafe { info.UsrData.sSystemBuffer };
++        if picture.iFormat != videoFormatI420 as i32 || planes.iter().any(|p| p.is_null()) {
++            return Err(bad("unexpected H.264 picture format"));
++        }
++        let (width, height) = (picture.iWidth as usize, picture.iHeight as usize);
++        self.scratch.clear();
++        self.scratch
++            .reserve(BitmapFormat::Yuv420p.length_for_size(width, height));
++        let sizes = [(width, height), (width / 2, height / 2), (width / 2, height / 2)];
++        for (n, (&plane, (w, h))) in planes.iter().zip(sizes).enumerate() {
++            let stride = picture.iStride[n.min(1)] as usize;
++            for y in 0..h {
++                // SAFETY: OpenH264 keeps `h` rows of `stride` bytes in each
++                // plane until its next call.
++                let row = unsafe { std::slice::from_raw_parts(plane.add(y * stride), w) };
++                self.scratch.extend_from_slice(row);
++            }
++        }
++        callback(DecodedFrame::new(
++            width as u32,
++            height as u32,
++            BitmapFormat::Yuv420p,
++            &self.scratch,
++        ));
++        Ok(())
++    }
++}

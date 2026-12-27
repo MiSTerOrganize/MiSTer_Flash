@@ -24,7 +24,8 @@ git worktree add -q --detach /tmp/ruffle_new $REV
 for p in "$HERE"/patches/*.patch; do
     tr -d '\r' < "$p" | git -C /tmp/ruffle_new apply --whitespace=nowarn -
 done
-{ git diff --name-only; git -C /tmp/ruffle_new diff --name-only; } | sort -u | while read -r f; do
+git -C /tmp/ruffle_new add -A
+{ git diff --name-only; git -C /tmp/ruffle_new diff --cached --name-only; } | sort -u | while read -r f; do
     cmp -s "/tmp/ruffle_new/$f" "$f" || cp "/tmp/ruffle_new/$f" "$f"
 done
 git worktree remove --force /tmp/ruffle_new

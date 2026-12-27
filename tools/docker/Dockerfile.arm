@@ -22,4 +22,5 @@ ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/ca
     CXX_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-g++ \
     BINDGEN_EXTRA_CLANG_ARGS_armv7_unknown_linux_gnueabihf="-I/usr/arm-linux-gnueabihf/include" \
     CFLAGS_armv7_unknown_linux_gnueabihf="-mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard" \
+    CXXFLAGS_armv7_unknown_linux_gnueabihf="-mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard" \
     CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS="-C target-cpu=cortex-a9 -C target-feature=+neon"

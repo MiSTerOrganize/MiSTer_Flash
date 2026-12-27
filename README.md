@@ -73,6 +73,7 @@ The core's own menu has **Replay Slot** and **Play Replay** as well.
 ## Credits
 
 - **Ruffle** by the Ruffle contributors (MIT / Apache-2.0)
+- **OpenH264** by Cisco Systems (BSD-2-Clause), for H.264 video
 - **SNES core for MiSTer** by srg320 and contributors, for the video and sound timing
 - **Flashpoint Archive**, for saving the movies
 - **MiSTer FPGA** by Sorgelig and contributors

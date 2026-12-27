@@ -1286,20 +1286,50 @@ fn run_shader(
     out
 }
 
-/// BlendMode.SHADER: input 0 is the background, input 1 the object.
+/// BlendMode.SHADER: input 0 is the background, input 1 the object. Only the
+/// part the object covers changes, and what was solid stays solid.
 fn blend_shader(shader: &pixel_bender::Shader, background: &sk::Pixmap, object: &sk::Pixmap) -> sk::Pixmap {
-    let mut out = sk::Pixmap::new(background.width(), background.height()).expect("layer size");
+    let mut out = background.clone();
+    let (width, height) = (background.width(), background.height());
+    let Some((xs, ys)) = covered(object) else {
+        return out;
+    };
     let run = pixel_bender::Run {
         images: vec![shader_image(background), shader_image(object)],
         values: Vec::new(),
         zero_outside: true,
     };
     let data = out.data_mut();
-    shader.run(&run, background.width(), background.height(), |i, v| {
-        data[i * 4..i * 4 + 4].copy_from_slice(&to_rgba8(v));
+    shader.run(&run, width, height, |i, v| {
+        if !xs.contains(&(i % width as usize)) || !ys.contains(&(i / width as usize)) {
+            return;
+        }
+        let p = &mut data[i * 4..i * 4 + 4];
+        let solid = p[3] == 255;
+        p.copy_from_slice(&to_rgba8(v));
+        if solid {
+            p[3] = 255;
+        }
     });
     clamp_to_alpha(&mut out);
     out
+}
+
+/// The columns and rows that hold anything at all.
+fn covered(pixmap: &sk::Pixmap) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    let mut found: Option<(std::ops::Range<usize>, std::ops::Range<usize>)> = None;
+    for (y, row) in pixmap.data().chunks_exact(pixmap.width() as usize * 4).enumerate() {
+        let filled = |p: &[u8]| p[3] != 0;
+        let Some(from) = row.chunks_exact(4).position(filled) else {
+            continue;
+        };
+        let to = row.chunks_exact(4).rposition(filled).map_or(from, |x| x) + 1;
+        found = Some(match found {
+            None => (from..to, y..y + 1),
+            Some((xs, ys)) => (xs.start.min(from)..xs.end.max(to), ys.start..y + 1),
+        });
+    }
+    found
 }
 
 /// tiny-skia expects no colour above its alpha; shaders can break that.

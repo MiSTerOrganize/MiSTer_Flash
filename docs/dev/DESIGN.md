@@ -118,8 +118,10 @@ drawing; when it is far behind, steps are dropped and it runs slower.
   than a third.
 - Filters, `BitmapData.draw`, Stage3D (AGAL run on the CPU) and Pixel Bender
   are done in software too.
-- Ruffle's own image tests: 279 pass, 105 fail, 10 skipped. The failures are
-  mostly edges at low quality, some filters, H.264 video, and text sizes.
+- Ruffle's own image tests: 281 pass, 103 fail, 10 skipped. In 70 of the 103
+  the difference is an edge rounded one pixel or one shade differently, which
+  cannot be seen (`tools/reftest/visible.py` sorts them). Most of the rest are
+  places where Ruffle itself does not match Flash yet.
 
 ### Changes to Ruffle
 
@@ -130,6 +132,7 @@ drawing; when it is far behind, steps are dropped and it runs slower.
 - 0003: a step in which the movie has nothing to do costs almost nothing.
 - 0004: a goto in an ActionScript 1 or 2 movie no longer walks the whole stage for ActionScript 3's sake, and children are found by the hash of their name.
 - 0005: pictures of 1 MB and more are unpacked by a background thread as soon as they are read, up to 64 MB ahead. A level's background no longer stops the game when it first appears.
+- 0006: H.264 video, decoded by OpenH264 built from its source.
 
 Check a patch with `tools/reftest/scripts.sh` (1,570 script tests; the results must match a build without it).
 
