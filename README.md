@@ -66,7 +66,7 @@ Change the buttons in the pause menu under **Options**, **Controls**. There the 
 
 Some games come with their own controls:
 
-- **Alien Hominid** - A jumps, X shoots.
+- **Alien Hominid** - A jumps, X shoots. A also presses the Go! buttons before the game and after Game Over.
 - **Fancy Pants Adventures** (World 2 and 3) - A or B jumps, X swings the pencil in World 3.
 - **Mario Combat** - A jumps, X attacks, Y is the Space key.
 - **The Kill Kar** (I and II) - A or B is the handbrake; in II, LB fires missiles and RB shoots.

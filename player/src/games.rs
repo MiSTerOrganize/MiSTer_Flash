@@ -45,6 +45,13 @@ pub struct Press {
     pub when: Option<(&'static str, u16)>,
 }
 
+impl Press {
+    /// It is for one screen of the movie, where the button's key does nothing.
+    fn on_a_screen(&self) -> bool {
+        self.when.is_some_and(|(path, _)| path.is_empty())
+    }
+}
+
 const HANDLE: (f64, f64) = (5.0, 105.0);
 
 /// A game that only needs other keys than the usual ones.
@@ -56,7 +63,16 @@ const fn keys(name: &'static str, controls: &'static str) -> Game {
 /// Buttons are named as on a Super Nintendo pad: B is Xbox A, Y is Xbox X.
 /// Most of the keys are from https://www.newgrounds.com/bbs/topic/1545436
 pub const GAMES: [Game; 13] = [
-    keys("alienhominid", "1 B = S\n1 Y = A"),
+    // Its two "Go!" buttons, before the game and after Game Over, only take a click.
+    Game {
+        name: "alienhominid",
+        controls: "1 B = S\n1 Y = A",
+        presses: &[
+            Press { button: pad::B, at: (487.0, 346.0), when: Some(("", 10)) },
+            Press { button: pad::B, at: (138.0, 315.0), when: Some(("", 24)) },
+        ],
+        rows: &[],
+    },
     keys("ballrevamped", "1 A = G"),
     keys("fancypantsadventuresworld2", "1 B = S\n1 A = Up"),
     keys("fancypantsadventureworld2", "1 B = S\n1 A = Up"),
@@ -105,7 +121,8 @@ pub fn push(v: i8) -> f64 {
 
 fn clip<'gc>(root: DisplayObject<'gc>, path: &str, context: &ruffle_core::context::UpdateContext<'gc>)
     -> Option<DisplayObject<'gc>> {
-    path.split('.').try_fold(root, |at, name| {
+    // An empty path is the movie itself.
+    path.split('.').filter(|name| !name.is_empty()).try_fold(root, |at, name| {
         at.as_container()?.child_by_name(&AvmString::new_utf8(context.gc(), name), false)
     })
 }
@@ -187,7 +204,7 @@ impl Pad {
                 }
             }
             game.presses.iter().find(|p| {
-                pressed & p.button != 0 && ours(p.button) && p.when.is_none_or(|(path, frame)| {
+                pressed & p.button != 0 && (ours(p.button) || p.on_a_screen()) && p.when.is_none_or(|(path, frame)| {
                     clip(root, path, context).and_then(|c| c.as_movie_clip()).is_some_and(|c| c.current_frame() == frame)
                 })
             })
