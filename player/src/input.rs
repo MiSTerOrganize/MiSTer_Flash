@@ -204,6 +204,8 @@ pub struct Translator {
     pub pointer_used: bool,
     /// A pad used it last, not a mouse.
     by_pad: bool,
+    /// The first pad has been used.
+    first_pad: bool,
 }
 
 impl Translator {
@@ -219,6 +221,7 @@ impl Translator {
             pointer: (f64::from(STAGE.0) / 2.0, f64::from(STAGE.1) / 2.0),
             pointer_used: false,
             by_pad: false,
+            first_pad: false,
         }
     }
 
@@ -287,7 +290,11 @@ impl Translator {
         // Pads. The list of what is held is compared as a whole, so a button
         // whose job changes while it is down is still let go of.
         let mut actions = Vec::new();
-        for (set, pad) in controls.keys.iter().zip(raw.pads) {
+        // The MiSTer may call the only pad the second one. Until the first is
+        // used, the second one plays for player 1.
+        self.first_pad |= raw.pads[0] != 0;
+        let pads = if self.first_pad { raw.pads } else { [raw.pads[1], 0] };
+        for (set, pad) in controls.keys.iter().zip(pads) {
             for (b, action) in set.iter().enumerate() {
                 let clicks = matches!(action, Action::Click | Action::RightClick);
                 if pad >> b & 1 != 0 && *action != Action::None && (points || !clicks) {
@@ -296,7 +303,7 @@ impl Translator {
             }
         }
         // Xbox A also clicks what the pointer is on.
-        let a = raw.pads[0] & pad::B != 0;
+        let a = pads[0] & pad::B != 0;
         self.on_button = a && if self.a_down { self.on_button } else { points && hand && self.pointer_used };
         self.a_down = a;
         if self.on_button && !actions.contains(&Action::Click) {
@@ -439,6 +446,21 @@ mod tests {
             (n(&events, |e| matches!(e, PlayerEvent::MouseDown { .. })), n(&up, |e| matches!(e, PlayerEvent::MouseUp { .. })))
         };
         assert_eq!([clicks(true, true), clicks(false, true), clicks(true, false)], [(1, 1), (0, 0), (0, 0)]);
+    }
+
+    #[test]
+    fn a_lone_second_pad_is_player_one() {
+        let (mut t, c) = (Translator::new(), Controls::default());
+        let mut step = |pads| t.step(&Raw { pads, ..Raw::default() }, &c, false);
+        let key = |name| keys::descriptor(keys::by_name(name).unwrap(), false);
+        let down = |e: &PlayerEvent, k| matches!(e, PlayerEvent::KeyDown { key } if *key == k);
+        assert!(down(&step([0, pad::RIGHT])[0], key("Right")));
+        // The first pad turns up: the second one is player 2 from then on.
+        let events = step([pad::LEFT, pad::RIGHT]);
+        assert!(events.iter().any(|e| down(e, key("Left"))) && events.iter().any(|e| down(e, key("D"))));
+        assert!(events.iter().any(|e| matches!(e, PlayerEvent::KeyUp { key: k } if *k == key("Right"))));
+        step([0, 0]);
+        assert!(down(&step([0, pad::RIGHT])[0], key("D")));
     }
 
     #[test]
