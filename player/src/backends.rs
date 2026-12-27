@@ -37,6 +37,8 @@ pub struct Files {
     pub site: Arc<Site>,
     pub base: Url,
     pub spawner: NullSpawner,
+    /// Web pages that the movie wanted to open.
+    pub pages: Rc<Cell<u32>>,
 }
 
 struct Response {
@@ -74,6 +76,7 @@ impl SuccessResponse for Response {
 
 impl NavigatorBackend for Files {
     fn navigate_to_url(&self, url: &str, _: &str, _: Option<(NavigationMethod, IndexMap<String, String>)>) {
+        self.pages.set(self.pages.get() + 1);
         tracing::info!("link not followed: {url}");
     }
 

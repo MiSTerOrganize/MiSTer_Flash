@@ -124,6 +124,12 @@ drawing; when it is far behind, steps are dropped and it runs slower.
 - `games.rs` can also move a slider's handle with a stick and click a fixed
   place with a button, which makes a mouse game a pad game. It looks at the
   stage, not at the clock, so recordings stay exact.
+- `buttons.rs` lets A press the movie's own buttons. Ruffle says what can be
+  clicked, and how often the movie has asked for keys, which is how it guesses
+  whether a game is being played: one that asks for keys and shows no menu is.
+  Buttons that are on the screen during play are left alone until they are gone,
+  and links that only open a web page are left out. `FLASH_BUTTONS=1` prints what
+  it sees and picks. `Menu = Click` in `layouts.txt` is for menus it cannot see.
 - The MiSTer menu shows a ZIP as a folder. A movie picked inside one starts from
   there, with the rest of the ZIP as its web site, and has its own saves unless
   it is the movie the ZIP starts with anyway.
@@ -159,6 +165,7 @@ drawing; when it is far behind, steps are dropped and it runs slower.
 - 0007: Perlin noise is made faster, and objects used as keys are listed in the same order on every machine, which recordings need.
 - 0008: the player may look at the stage, for `games.rs`.
 - 0009: taking the first thing off a long list no longer moves all the others in the table of names.
+- 0010: the player is told what can be clicked and how often the movie asks for keys, for `buttons.rs`.
 
 Check a patch with `tools/reftest/scripts.sh` (1,570 script tests; the results must match a build without it).
 

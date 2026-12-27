@@ -114,7 +114,13 @@ impl Action {
 
 /// Buttons that can be set, in the order of their pad bits, by their Xbox names.
 pub const BUTTONS: [&str; 11] =
-    ["Right", "Left", "Down", "Up", "B", "A", "Y", "X", "LB", "RB", "View"];
+    ["Right", "Left", "Down", "Up", "B", "A", "Y", "X", "LB", "RB", "Select"];
+
+/// A button by its name; Select was View for a while.
+pub fn button_called(name: &str) -> Option<usize> {
+    let name = if name.eq_ignore_ascii_case("View") { "Select" } else { name };
+    BUTTONS.iter().position(|b| b.eq_ignore_ascii_case(name))
+}
 
 pub const SPEEDS: [&str; 4] = ["Off", "Slow", "Normal", "Fast"];
 
@@ -124,6 +130,8 @@ pub struct Controls {
     /// How fast the right stick moves the pointer: one of SPEEDS. Off, which it
     /// is at first, means that a pad does not point or click at all.
     pub speed: u8,
+    /// Xbox A presses the movie's own buttons.
+    pub buttons: bool,
     pub layout: Layout,
 }
 
@@ -134,7 +142,7 @@ impl Default for Controls {
             set(["Right", "Left", "Down", "Up", "Ctrl", "Space", "X", "Z", "Shift", "Click", "Enter"]),
             set(["D", "A", "S", "W", "G", "F", "T", "R", "Q", "E", "Tab"]),
         ];
-        Controls { keys, speed: 0, layout: Layout::default() }
+        Controls { keys, speed: 0, buttons: true, layout: Layout::default() }
     }
 }
 
@@ -164,6 +172,9 @@ impl Controls {
         if usual.is_none_or(|u| u.speed != self.speed) {
             text += &format!("Stick pointer = {}\n", SPEEDS[usize::from(self.speed)]);
         }
+        if usual.is_none_or(|u| u.buttons != self.buttons) {
+            text += &format!("Buttons = {}\n", ["Off", "On"][usize::from(self.buttons)]);
+        }
         text
     }
 
@@ -183,7 +194,7 @@ impl Controls {
                 return self.layout != usual.layout
                     && (press.when.is_some() || self.keys[0][press.button] == Action::Game);
             }
-            if Row::from_line(name, value).is_some() {
+            if Row::from_line(name, value).is_some() || name.eq_ignore_ascii_case("Menu") && games::click(value).is_some() {
                 return self.layout != usual.layout;
             }
             // Lines with a mistake stay, to be put right.
@@ -212,6 +223,7 @@ impl Controls {
         if self.layout.rows.is_empty() {
             self.layout.rows = before.rows;
         }
+        self.layout.menu = self.layout.menu.or(before.menu);
         self
     }
 
@@ -222,6 +234,16 @@ impl Controls {
             let speed = SPEEDS.iter().position(|s| s.eq_ignore_ascii_case(value));
             self.speed = speed.map_or(self.speed, |s| s as u8);
             return speed.is_some();
+        }
+        if name.eq_ignore_ascii_case("Buttons") {
+            let on = ["Off", "On"].iter().position(|s| s.eq_ignore_ascii_case(value));
+            self.buttons = on.map_or(self.buttons, |on| on == 1);
+            return on.is_some();
+        }
+        if name.eq_ignore_ascii_case("Menu") {
+            let at = games::click(value);
+            self.layout.menu = at.or(self.layout.menu);
+            return at.is_some();
         }
         if let Some(press) = Press::from_line(name, value) {
             if press.when.is_none() {
@@ -239,7 +261,7 @@ impl Controls {
             [pad, n @ ("1" | "2"), button] if pad.eq_ignore_ascii_case("Pad") => (usize::from(n == "2"), button),
             _ => return false,
         };
-        let button = BUTTONS.iter().position(|n| n.eq_ignore_ascii_case(button));
+        let button = button_called(button);
         let (Some(b), Some(action)) = (button, Action::from_name(value)) else { return false };
         self.keys[player][b] = action;
         true
@@ -495,7 +517,8 @@ mod tests {
         let old = "1 A = Ctrl\n1 B = Space\n1 Y = A\n2 Select = Q\nStick pointer = Fast\n1 L = Game\n";
         let c = usual.clone().changed(&from_old(old));
         assert_eq!((c.keys[0][5].name(), c.keys[1][10].name(), c.speed), ("Space", "Q", 3));
-        assert!(c.own_text(&usual, "").ends_with("\nA = Space\nPad 2 View = Q\nStick pointer = Fast\n"));
+        assert_eq!(usual.clone().changed("Pad 2 View = Q").keys[1][10].name(), "Q");
+        assert!(c.own_text(&usual, "").ends_with("\nA = Space\nPad 2 Select = Q\nStick pointer = Fast\n"));
     }
 
     #[test]

@@ -1,0 +1,318 @@
+diff --git a/core/src/avm1/globals/key.rs b/core/src/avm1/globals/key.rs
+index 7dffb75c..75e82ab8 100644
+--- a/core/src/avm1/globals/key.rs
++++ b/core/src/avm1/globals/key.rs
+@@ -47,6 +47,8 @@ pub fn is_down<'gc>(
+             .coerce_to_i32(activation)? as u32,
+     );
+ 
++    let asked = &activation.context.input.asked;
++    asked.set(asked.get().wrapping_add(1));
+     Ok(activation.context.input.is_key_down(key).into())
+ }
+ 
+diff --git a/core/src/clickable.rs b/core/src/clickable.rs
+new file mode 100755
+index 00000000..09222b82
+--- /dev/null
++++ b/core/src/clickable.rs
+@@ -0,0 +1,205 @@
++//! What can be clicked on the stage, for a player that has no mouse.
++
++use crate::avm2::TObject as _;
++use crate::avm2::globals::slots::flash_events_event_dispatcher as slots;
++use crate::avm2::Value as Avm2Value;
++use crate::backend::ui::MouseCursor;
++use crate::context::UpdateContext;
++use crate::display_object::{
++    BoundsMode, DisplayObject, InteractiveObject, TDisplayObject, TDisplayObjectContainer,
++    TInteractiveObject,
++};
++use crate::player::{Player, run_mouse_pick_at};
++use crate::string::{AvmString, WString};
++use swf::{Point, Twips};
++
++/// Something that can be clicked. Places are in the window's pixels.
++#[derive(Clone, Debug, PartialEq)]
++pub struct Clickable {
++    /// The same for as long as it is there.
++    pub id: usize,
++    /// Left, top, right and bottom.
++    pub bounds: [f64; 4],
++    /// Where a click reaches it.
++    pub at: (f64, f64),
++    /// What is written on it, or else what it is called.
++    pub label: String,
++}
++
++/// So that a big movie cannot take long.
++const MOST_OBJECTS: usize = 3000;
++const MOST: usize = 40;
++
++fn listens<'gc>(object: DisplayObject<'gc>, events: &[&'static str], context: &UpdateContext<'gc>) -> bool {
++    let Some(object) = object.object2() else { return false };
++    let Avm2Value::Object(list) = object.get_slot(slots::DISPATCH_LIST) else { return false };
++    list.as_dispatch_mut(context.gc()).is_some_and(|list| {
++        events.iter().any(|e| list.has_event_listener(AvmString::new_utf8(context.gc(), *e)))
++    })
++}
++
++/// It does something when it is clicked.
++fn does_something<'gc>(object: InteractiveObject<'gc>, context: &mut UpdateContext<'gc>) -> bool {
++    let shown = object.as_displayobject();
++    if shown.as_edit_text().is_some() || !object.mouse_enabled() {
++        return false;
++    }
++    if object.mouse_cursor(context) == MouseCursor::Hand {
++        return true;
++    }
++    if shown.movie().is_action_script_3() {
++        return listens(shown, &["click", "mouseDown", "mouseUp"], context);
++    }
++    // A clip can be a button without showing the hand.
++    shown.as_movie_clip().is_some_and(|c| c.is_button_mode(context) && c.enabled(context))
++}
++
++fn written<'gc>(object: DisplayObject<'gc>, to: &mut WString, left: &mut usize, context: &mut UpdateContext<'gc>) {
++    if *left == 0 || to.len() > 60 {
++        return;
++    }
++    *left -= 1;
++    let text = match object {
++        DisplayObject::EditText(t) => Some(t.text()),
++        DisplayObject::Text(t) => t.text(context),
++        _ => None,
++    };
++    if let Some(text) = text {
++        to.push_str(&text);
++        to.push_byte(b' ');
++    }
++    let children: Vec<_> = match object {
++        DisplayObject::Avm2Button(b) => {
++            b.get_state_child(swf::ButtonState::UP).into_iter().collect()
++        }
++        _ => object.as_container().map(|c| c.iter_render_list().collect()).unwrap_or_default(),
++    };
++    for child in children {
++        written(child, to, left, context);
++    }
++}
++
++fn label<'gc>(object: DisplayObject<'gc>, context: &mut UpdateContext<'gc>) -> String {
++    let mut text = WString::new();
++    written(object, &mut text, &mut 60, context);
++    let text = text.to_utf8_lossy().trim().to_string();
++    if !text.is_empty() {
++        return text;
++    }
++    let name = object.name().map(|n| n.to_utf8_lossy().into_owned()).unwrap_or_default();
++    let class = object.object2()
++        .map(|o| o.instance_of_class_name(context.gc()).to_utf8_lossy().into_owned())
++        .filter(|c| !c.starts_with("flash."))
++        .and_then(|c| c.rsplit(':').next().map(String::from))
++        .unwrap_or_default();
++    format!("{name} {class}").trim().to_string()
++}
++
++fn find<'gc>(object: DisplayObject<'gc>, found: &mut Vec<InteractiveObject<'gc>>, left: &mut usize, context: &mut UpdateContext<'gc>) {
++    if *left == 0 || !object.visible() {
++        return;
++    }
++    *left -= 1;
++    let mut own = None;
++    if let Some(one) = object.as_interactive() {
++        if !object.is_root() && does_something(one, context) {
++            // A plain listener may be there for the buttons that it holds.
++            if object.movie().is_action_script_3() && one.mouse_cursor(context) != MouseCursor::Hand {
++                own = Some(one);
++            } else {
++                found.push(one);
++                return;
++            }
++        }
++    }
++    let before = found.len();
++    if let Some(all) = object.as_container() {
++        for child in all.iter_render_list() {
++            if child.as_interactive().is_some() {
++                find(child, found, left, context);
++            }
++        }
++    }
++    if let Some(own) = own
++        && found.len() == before
++    {
++        found.push(own);
++    }
++}
++
++impl Player {
++    /// What can be clicked now, in the order that it is drawn.
++    pub fn clickable(&mut self) -> Vec<Clickable> {
++        self.mutate_with_update_context(|context| {
++            let stage = context.stage;
++            let mut found = Vec::new();
++            let mut left = MOST_OBJECTS;
++            for level in stage.iter_render_list() {
++                find(level, &mut found, &mut left, context);
++            }
++            let view = stage.view_matrix();
++            let size = stage.stage_size();
++            let (w, h) = (f64::from(size.0), f64::from(size.1));
++            let mut all = Vec::new();
++            for one in found {
++                let shown = one.as_displayobject();
++                let mut b = shown.world_bounds(BoundsMode::Engine);
++                if !b.is_valid() || b.is_point() {
++                    // A button with nothing but the place to click.
++                    b = one.highlight_bounds();
++                }
++                if !b.is_valid() || b.is_point() {
++                    continue;
++                }
++                // The part that is on the stage.
++                let (x0, x1) = (b.x_min.to_pixels().max(0.0), b.x_max.to_pixels().min(w));
++                let (y0, y1) = (b.y_min.to_pixels().max(0.0), b.y_max.to_pixels().min(h));
++                if x1 - x0 < 3.0 || y1 - y0 < 3.0 {
++                    continue;
++                }
++                let at = [(0.5, 0.5), (0.25, 0.5), (0.75, 0.5), (0.5, 0.25), (0.5, 0.75)].into_iter()
++                    .map(|(x, y)| Point::new(Twips::from_pixels(x0 + (x1 - x0) * x), Twips::from_pixels(y0 + (y1 - y0) * y)))
++                    .find(|at| {
++                        let button_mode = !shown.movie().is_action_script_3();
++                        let mut under = run_mouse_pick_at(context, *at, button_mode).map(|o| o.as_displayobject());
++                        while let Some(o) = under {
++                            if DisplayObject::ptr_eq(o, shown) {
++                                return true;
++                            }
++                            under = o.parent();
++                        }
++                        false
++                    });
++                let Some(at) = at else { continue };
++                let at = view * at;
++                let corner = |x: f64, y: f64| view * Point::new(Twips::from_pixels(x), Twips::from_pixels(y));
++                let (a, z) = (corner(x0, y0), corner(x1, y1));
++                all.push(Clickable {
++                    id: shown.as_ptr() as usize,
++                    bounds: [a.x.to_pixels(), a.y.to_pixels(), z.x.to_pixels(), z.y.to_pixels()],
++                    at: (at.x.to_pixels(), at.y.to_pixels()),
++                    label: label(shown, context),
++                });
++                if all.len() == MOST {
++                    break;
++                }
++            }
++            all
++        })
++    }
++
++    /// How often the movie has asked whether a key is down.
++    pub fn keys_asked(&self) -> u32 {
++        self.input().asked.get()
++    }
++
++    /// Whether something waits for keys on the stage or the movie itself.
++    pub fn waits_for_keys(&mut self) -> bool {
++        self.mutate_with_update_context(|context| {
++            let stage = context.stage;
++            let events = ["keyDown", "keyUp"];
++            listens(stage.into(), &events, context)
++                || stage.root_clip().is_some_and(|r| listens(r, &events, context))
++        })
++    }
++}
+diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/movie_clip.rs
+index 020eddf8..cc36c4c5 100644
+--- a/core/src/display_object/movie_clip.rs
++++ b/core/src/display_object/movie_clip.rs
+@@ -2218,7 +2218,7 @@ impl<'gc> MovieClip<'gc> {
+         Ok(())
+     }
+ 
+-    fn enabled(self, context: &mut UpdateContext<'gc>) -> bool {
++    pub fn enabled(self, context: &mut UpdateContext<'gc>) -> bool {
+         if !self.movie().is_action_script_3() {
+             self.get_avm1_boolean_property(istr!(context, "enabled"), context, |_| true)
+         } else {
+diff --git a/core/src/input.rs b/core/src/input.rs
+index 922d13ea..c61df33e 100644
+--- a/core/src/input.rs
++++ b/core/src/input.rs
+@@ -92,6 +92,9 @@ pub struct InputManager {
+     gamepad_button_mapping: HashMap<GamepadButton, KeyCode>,
+ 
+     key_code_mapping_type: KeyCodeMappingType,
++
++    /// How often a movie has asked for a key with `Key.isDown`.
++    pub asked: std::cell::Cell<u32>,
+ }
+ 
+ impl InputManager {
+@@ -105,6 +108,7 @@ impl InputManager {
+             last_click: None,
+             gamepad_button_mapping,
+             key_code_mapping_type: KeyCodeMappingType::Logical,
++            asked: std::cell::Cell::new(0),
+         }
+     }
+ 
+diff --git a/core/src/lib.rs b/core/src/lib.rs
+index 65e2ed58..1cc042f9 100644
+--- a/core/src/lib.rs
++++ b/core/src/lib.rs
+@@ -19,6 +19,8 @@ mod avm_rng;
+ mod binary_data;
+ pub mod bitmap;
+ mod character;
++mod clickable;
++pub use clickable::Clickable;
+ pub mod context;
+ pub mod context_menu;
+ mod drawing;
+diff --git a/core/src/player.rs b/core/src/player.rs
+index 9c65552a..902cbb55 100644
+--- a/core/src/player.rs
++++ b/core/src/player.rs
+@@ -2259,6 +2259,10 @@ impl Player {
+ 
+     /// Runs the closure `f` with an `UpdateContext`.
+     /// This takes cares of populating the `UpdateContext` struct, avoiding borrow issues.
++    pub(crate) fn input(&self) -> &InputManager {
++        &self.input
++    }
++
+     pub fn mutate_with_update_context<F, R>(&mut self, f: F) -> R
+     where
+         F: for<'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
+@@ -3257,12 +3261,20 @@ pub struct DragObject<'gc> {
+ fn run_mouse_pick<'gc>(
+     context: &mut UpdateContext<'gc>,
+     require_button_mode: bool,
++) -> Option<InteractiveObject<'gc>> {
++    run_mouse_pick_at(context, *context.mouse_position, require_button_mode)
++}
++
++pub(crate) fn run_mouse_pick_at<'gc>(
++    context: &mut UpdateContext<'gc>,
++    point: Point<Twips>,
++    require_button_mode: bool,
+ ) -> Option<InteractiveObject<'gc>> {
+     context.stage.iter_render_list().rev().find_map(|level| {
+         level.as_interactive().and_then(|l| {
+             if l.as_displayobject().movie().is_action_script_3() {
+                 let pick = l
+-                    .mouse_pick_avm2(context, *context.mouse_position, require_button_mode)
++                    .mouse_pick_avm2(context, point, require_button_mode)
+                     .combine_with_parent(context.stage.into());
+ 
+                 if let Avm2MousePick::Hit(target) = pick {
+@@ -3277,7 +3289,7 @@ fn run_mouse_pick<'gc>(
+                     None
+                 }
+             } else {
+-                l.mouse_pick_avm1(context, *context.mouse_position, require_button_mode)
++                l.mouse_pick_avm1(context, point, require_button_mode)
+             }
+         })
+     })

@@ -8,11 +8,14 @@
 #                              and capitals do not matter; the longest name wins
 #   [=Name]                    the movie's whole name
 #   A = Space                  a button and its key. Buttons are those of an Xbox
-#                              pad: Up Down Left Right A B X Y LB RB View
+#                              pad: Up Down Left Right A B X Y LB RB Select
 #   Pad 2 A = F                the same for the second pad
 #   A = Click 410 610          clicks there, in the movie's own pixels
 #   A on frame 10 = Click 487 346            only on that frame of the movie
 #   A on menu.door frame 2 = Click 475 610   only while that clip shows it
+#   Buttons = Off              A does not press the movie's own buttons
+#   Menu = Click 410 610       where A clicks in a menu that the game draws
+#                              itself, so that the core cannot find its buttons
 #   Slider name = 5 to 105, frame 12 594 218 36
 #   Slider name = 5 to 105 by 5, frame 240 613 116 20
 #   Button row = frame 358 592 104 40
@@ -31,10 +34,41 @@ A on frame 24 = Click 138 315
 [Ball Revamped]
 B = G
 
+# These draw their own menus.
+[=A Tale of Colours]
+A = Z
+B = Space
+Menu = Click 320 382
+
+[=Deinos]
+A = X
+X = C
+B = Space
+Menu = Click 567 215
+
+[=Secret Frozen Kitten]
+A = Z
+B = Space
+Menu = Click 194 236
+
+# It is shown at the left, not in the middle.
+[=Tetramino's Revenge]
+A = Z
+X = X
+B = Space
+Menu = Click -45 500
+
+[=Tower of Kanthor]
+A = X
+X = C
+B = V
+Y = Space
+Menu = Click 209 326
+
 [DadGame]
 A = X
 B = Space
-View = C
+Select = C
 
 [Fancy Pants Adventure World 2, Fancy Pants Adventures World 2]
 A = S
@@ -79,7 +113,7 @@ RB = W
 A = A
 B = S
 Y = Space
-View = R
+Select = R
 
 [Mario Combat]
 A = Up
@@ -156,10 +190,6 @@ Y = Space
 
 [=A Shady Nightmare!!!]
 X = X
-
-[=A Tale of Colours]
-A = Z
-B = Space
 
 [=A to K]
 Y = K
@@ -741,11 +771,6 @@ RB = Shift
 [=Defense Shot - Fighting! Universe X]
 X = M
 A = M
-B = Space
-
-[=Deinos]
-A = X
-X = C
 B = Space
 
 [=Delaware Adventure]
@@ -2161,10 +2186,6 @@ Y = Space
 A = Up
 B = Space
 
-[=Secret Frozen Kitten]
-A = Z
-B = Space
-
 [=Seifu & the Demon Fox Girl]
 X = D
 B = S
@@ -2503,11 +2524,6 @@ B = W
 A = W
 Y = Space
 
-[=Tetramino's Revenge]
-A = Z
-X = X
-B = Space
-
 [=Tetris Climber]
 A = X
 B = Space
@@ -2753,12 +2769,6 @@ B = Space
 [=Top Flight Turtle]
 B = C
 A = C
-Y = Space
-
-[=Tower of Kanthor]
-A = X
-X = C
-B = V
 Y = Space
 
 [=Toy Car Adventure]

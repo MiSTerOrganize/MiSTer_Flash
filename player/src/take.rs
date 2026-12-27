@@ -17,7 +17,7 @@ pub const SLOTS: u32 = 8;
 const MAGIC: &[u8; 6] = b"FLREC\0";
 const CONTAINER: u32 = 1;
 /// Raise this only when a change makes old recordings play differently.
-const ENGINE: u32 = 6;
+const ENGINE: u32 = 7;
 /// Far more than a real one; stops a bad file from filling the memory.
 const MAX_BODY: u64 = 200 << 20;
 const MAX_STEPS: u32 = 2_000_000;

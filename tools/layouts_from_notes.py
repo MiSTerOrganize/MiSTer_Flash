@@ -13,7 +13,7 @@ from pathlib import Path
 
 MARK = "# ---- From the games' own descriptions, by tools/layouts_from_notes.py ----"
 USUAL = {"Up": "Up", "Down": "Down", "Left": "Left", "Right": "Right", "A": "Space", "B": "Ctrl",
-         "X": "Z", "Y": "X", "LB": "Shift", "RB": None, "View": "Enter"}
+         "X": "Z", "Y": "X", "LB": "Shift", "RB": None, "Select": "Enter"}
 
 KEY = r"""(?:the\s+)?(?:(?:"|'|\[|\(|<|“|‘)?(?:space\s*-?\s*bar|space|ctrl|control(?=\s*-?\s*(?:key|button)|[\"'\])>])|shift|enter|return|tab|up\ arrow|down\ arrow|(?-i:[A-Z])|(?<=["'\[(<“‘])[a-z])(?:"|'|\]|\)|>|”|’)?)(?:\s*-?\s*(?:key|button)\b)?"""
 SEP = r"\s*(?:=|:|-+>?|–|—|\bis\b|\bto\b|\bfor\b|\bwill\b|\bmakes?\s+you\b)\s*"

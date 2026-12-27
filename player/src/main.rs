@@ -12,6 +12,7 @@
 //!   flash_recmode         REC or PLAY, with flash_recslot = 1 to 8
 
 mod backends;
+mod buttons;
 mod card;
 mod clock;
 mod fake;
@@ -150,6 +151,7 @@ struct Session {
     executor: NullExecutor,
     translator: Translator,
     pad: games::Pad,
+    buttons: buttons::Buttons,
     pointer: Pointer,
     start: u64,
     rate: u32,
@@ -161,6 +163,7 @@ impl Session {
         -> Result<Self, String> {
         let (mixer, proxy) = Sound::new(rate);
         let executor = NullExecutor::new();
+        let buttons = buttons::Buttons::default();
         let pointer = Pointer { visible: Rc::new(Cell::new(true)), hand: Rc::new(Cell::new(false)) };
         let player = clock::at(start, 0, || {
             let data = SwfMovieData::from_data(&movie.swf, movie.url.to_string(), None, None)
@@ -173,6 +176,7 @@ impl Session {
                     site: movie.site.clone(),
                     base: movie.url.clone(),
                     spawner: executor.spawner(),
+                    pages: buttons.pages.clone(),
                 })
                 .with_storage(Box::new(saves.clone()))
                 .with_ui(Ui { pointer: pointer.clone(), clipboard: String::new(), rest: NullUiBackend::new() })
@@ -190,7 +194,8 @@ impl Session {
         })?;
         sound.wait();
         sound.play(proxy);
-        Ok(Session { player, executor, translator: Translator::new(), pad: games::Pad::default(), pointer, start, rate, step: 0 })
+        Ok(Session { player, executor, translator: Translator::new(), pad: games::Pad::default(),
+            buttons, pointer, start, rate, step: 0 })
     }
 
     /// One picture's worth of the movie.
@@ -198,10 +203,11 @@ impl Session {
         sound.wait();
         let mut player = self.player.lock().unwrap();
         let (translator, executor, step) = (&mut self.translator, &mut self.executor, self.step);
-        let (pad, hand) = (&mut self.pad, self.pointer.hand.get());
+        let (pad, buttons, hand) = (&mut self.pad, &mut self.buttons, self.pointer.hand.get());
         clock::at(self.start, self.step * STEP_NS, || {
             while !player.preload(&mut ExecutionLimit::exhausted()) {}
-            for event in translator.step(raw, controls, hand) {
+            let rest = buttons.step(&mut player, raw, controls, translator.pointer);
+            for event in translator.step(&rest, controls, hand) {
                 player.handle_event(event);
             }
             pad.step(&mut player, raw, controls, translator.pointer);
@@ -230,6 +236,10 @@ impl Session {
         let backend = backend.downcast_mut::<TinySkiaRenderBackend>().expect("our renderer");
         to.copy_from_slice(backend.frame().data());
         true
+    }
+
+    fn frame(&self) -> Option<[f64; 4]> {
+        self.pad.frame.or_else(|| self.buttons.frame())
     }
 
     fn shows_pointer(&self) -> bool {
@@ -375,7 +385,7 @@ impl App {
 
     fn compose(&mut self, session: &Session, fps: u32) {
         let pointer = session.shows_pointer();
-        let frame = session.pad.frame;
+        let frame = session.frame();
         if self.notice.is_none() && !self.state.fps && !pointer && frame.is_none() {
             self.link.show(&self.picture);
             return;
@@ -474,7 +484,7 @@ impl App {
         let mut late_keys: Vec<u16> = Vec::new();
         let (mut fps, mut drawn, mut fps_from) = (0, 0, now_ns());
         let mut timing = Timing::default();
-        let mut pointed = None;
+        let (mut pointed, mut framed) = (None, None);
         let mut late = true;
 
         loop {
@@ -572,14 +582,15 @@ impl App {
                 fps = (u64::from(drawn) * 1_000_000_000).div_ceil(now_ns() - fps_from) as u32;
                 (drawn, fps_from) = (0, now_ns());
             }
-            // A pointer that has not moved needs no new picture.
+            // A pointer or frame that has not moved needs no new picture.
             let pointer = session.shows_pointer().then(|| {
                 let (x, y) = session.translator.pointer;
                 (x.to_bits(), y.to_bits(), session.pointer.hand.get())
             });
-            if new || changed || pointer != pointed {
+            let frame = session.frame();
+            if new || changed || pointer != pointed || frame != framed {
                 self.compose(&session, fps);
-                pointed = pointer;
+                (pointed, framed) = (pointer, frame);
             }
             drawn += u32::from(new);
             if let Some(fake) = &self.link.fake {

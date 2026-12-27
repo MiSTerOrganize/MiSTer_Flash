@@ -13,7 +13,7 @@ use ruffle_core::events::{MouseButton, PlayerEvent};
 use ruffle_core::string::AvmString;
 use swf::Twips;
 
-use crate::input::{Action, BUTTONS, Controls, Raw, STAGE, pad};
+use crate::input::{Action, BUTTONS, Controls, Raw, STAGE, button_called, pad};
 
 /// For when the card has no such file.
 pub const LAYOUTS: &str = include_str!("../../config/Flash/layouts.txt");
@@ -23,6 +23,8 @@ pub const LAYOUTS: &str = include_str!("../../config/Flash/layouts.txt");
 pub struct Layout {
     pub presses: Vec<Press>,
     pub rows: Vec<Row>,
+    /// Where A clicks when the game draws its own menu, which Ruffle cannot see.
+    pub menu: Option<(f64, f64)>,
 }
 
 /// One of several things that up and down pick between; left and right change
@@ -54,12 +56,27 @@ fn numbers<const N: usize>(words: &[&str]) -> Option<[f64; N]> {
     all.try_into().ok()
 }
 
+/// `Click 475 610`
+pub fn click(value: &str) -> Option<(f64, f64)> {
+    let words: Vec<&str> = value.split_whitespace().collect();
+    let (click, at) = words.split_first()?;
+    let [x, y] = numbers(at).filter(|_| click.eq_ignore_ascii_case("Click"))?;
+    Some((x, y))
+}
+
+/// A place in the movie's own pixels on the stage as we show it, and the
+/// movie's size there: it is as big as fits, in the middle.
+pub fn place(player: &mut Player, x: f64, y: f64) -> ((f64, f64), f64) {
+    let (w, h) = (f64::from(player.movie_width()), f64::from(player.movie_height()));
+    let (sw, sh) = (f64::from(STAGE.0), f64::from(STAGE.1));
+    let scale = (sw / w).min(sh / h);
+    (((sw - w * scale) / 2.0 + x * scale, (sh - h * scale) / 2.0 + y * scale), scale)
+}
+
 impl Press {
     /// `A on menu.door frame 2`, `Click 475 610`
     pub fn from_line(name: &str, value: &str) -> Option<Self> {
-        let words: Vec<&str> = value.split_whitespace().collect();
-        let (click, at) = words.split_first()?;
-        let [x, y] = numbers(at).filter(|_| click.eq_ignore_ascii_case("Click"))?;
+        let at = click(value)?;
         let words: Vec<&str> = name.split_whitespace().collect();
         let (button, when) = match words[..] {
             [button] => (button, None),
@@ -67,8 +84,8 @@ impl Press {
             [button, "on", clip, "frame", n] => (button, Some((clip.to_string(), n.parse().ok()?))),
             _ => return None,
         };
-        let button = BUTTONS.iter().position(|b| b.eq_ignore_ascii_case(button))?;
-        Some(Press { button, at: (x, y), when })
+        let button = button_called(button)?;
+        Some(Press { button, at, when })
     }
 
     fn to_line(&self) -> String {
@@ -113,7 +130,8 @@ impl Row {
 
 impl Layout {
     pub fn to_text(&self) -> String {
-        self.presses.iter().map(Press::to_line).chain(self.rows.iter().map(Row::to_line)).collect()
+        let menu = self.menu.map(|(x, y)| format!("Menu = Click {x} {y}\n"));
+        self.presses.iter().map(Press::to_line).chain(self.rows.iter().map(Row::to_line)).chain(menu).collect()
     }
 }
 
@@ -251,14 +269,9 @@ impl Pad {
             })
         });
 
-        let (w, h) = (f64::from(player.movie_width()), f64::from(player.movie_height()));
-        let (sw, sh) = (f64::from(STAGE.0), f64::from(STAGE.1));
-        // The movie is as big as fits, in the middle.
-        let scale = (sw / w).min(sh / h);
-        let place = |x: f64, y: f64| ((sw - w * scale) / 2.0 + x * scale, (sh - h * scale) / 2.0 + y * scale);
         self.frame = there.then(|| {
             let [x, y, w, h] = game.rows[self.row].frame;
-            let (x, y) = place(x, y);
+            let ((x, y), scale) = place(player, x, y);
             [x, y, w * scale, h * scale]
         });
 
@@ -271,7 +284,7 @@ impl Pad {
                 player.handle_event(PlayerEvent::MouseMove { x: pointer.0, y: pointer.1 });
             }
         } else if let Some(press) = press {
-            let (x, y) = place(press.at.0, press.at.1);
+            let ((x, y), _) = place(player, press.at.0, press.at.1);
             player.handle_event(PlayerEvent::MouseMove { x, y });
             player.handle_event(PlayerEvent::MouseDown { x, y, button: MouseButton::Left, index: None });
             self.down = Some(((x, y), 4));

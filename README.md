@@ -55,10 +55,12 @@ On an Xbox pad:
 | Y | X | T |
 | LB | Shift | Q |
 | RB | - | E |
-| View | Enter | Tab |
-| Menu | Pause menu | Pause menu |
+| Select | Enter | Tab |
+| Start | Pause menu | Pause menu |
 
 With only one pad in use it is player 1, whatever number the MiSTer gave it.
+
+**Menus:** when a movie has buttons on the screen, such as Play, just press A. If there are several, a yellow frame shows which one A will press, and the D-pad or left stick moves it. Once you are playing, A goes back to its normal job. If the core guesses wrong in a game, turn **Menu buttons** off in the pause menu under **Options**, **Controls**. Some games draw their own buttons, which the core cannot see; those need the pointer below.
 
 **Games made for a mouse:** plug in a USB mouse, or set **Stick pointer** to Slow, Normal or Fast in the pause menu under **Options**, **Controls**. The right stick then moves a pointer and RB clicks; A clicks as well when the pointer is on something that can be clicked. It is off at first, and is remembered for each game.
 

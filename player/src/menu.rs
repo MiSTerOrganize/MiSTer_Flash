@@ -99,6 +99,7 @@ impl Menu {
                     rows.push(format!("{name:<7} {}{}", action.name(), if off { " (off)" } else { "" }));
                 }
                 rows.push(format!("Stick pointer {}", SPEEDS[usize::from(s.controls.speed)]));
+                rows.push(format!("Menu buttons  {}", if s.controls.buttons { "On" } else { "Off" }));
                 rows.extend(["Reset to Default".into(), "Back".into()]);
             }
             Screen::Recording => match s.mode {
@@ -217,7 +218,7 @@ impl Menu {
             (Screen::Options, 1) => s.quality = (i32::from(s.quality) + by).clamp(0, 1) as u8,
             (Screen::Options, 2) => s.fps = !s.fps,
             (Screen::Controls, 0) => self.player ^= 1,
-            (Screen::Controls, 1..=12) if locked => return Outcome::Refused,
+            (Screen::Controls, 1..=13) if locked => return Outcome::Refused,
             (Screen::Controls, row @ 1..=11) => {
                 let action: &mut Action = &mut s.controls.keys[self.player][SHOWN[row - 1]];
                 *action = action.step(by);
@@ -225,6 +226,7 @@ impl Menu {
             (Screen::Controls, 12) => {
                 s.controls.speed = (i32::from(s.controls.speed) + by).rem_euclid(SPEEDS.len() as i32) as u8;
             }
+            (Screen::Controls, 13) => s.controls.buttons = !s.controls.buttons,
             (Screen::Recording, 0) if s.mode == Mode::Idle => {
                 s.slot = (s.slot as i32 - 1 + by).rem_euclid(SLOTS as i32) as u32 + 1;
                 return Outcome::SlotChanged;
@@ -250,13 +252,14 @@ impl Menu {
             (Screen::Options, 0) => {}
             (Screen::Options, 1) if s.mode == Mode::Idle && s.quality == 1 => s.quality = 0,
             (Screen::Options, _) => return self.change(1, s),
-            (Screen::Controls, 13) if s.mode != Mode::Idle => return Outcome::Refused,
-            (Screen::Controls, 13) => {
+            (Screen::Controls, 14) if s.mode != Mode::Idle => return Outcome::Refused,
+            (Screen::Controls, 14) => {
                 s.controls.keys[self.player] = s.usual.keys[self.player];
                 s.controls.speed = s.usual.speed;
+                s.controls.buttons = s.usual.buttons;
                 s.controls.layout = s.usual.layout.clone();
             }
-            (Screen::Controls, 14) => return self.up_a_screen(),
+            (Screen::Controls, 15) => return self.up_a_screen(),
             (Screen::Controls, _) => return self.change(1, s),
             (Screen::Recording, row) => match (s.mode, row) {
                 (Mode::Idle, 0) => {}
