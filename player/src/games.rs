@@ -47,8 +47,27 @@ pub struct Press {
 
 const HANDLE: (f64, f64) = (5.0, 105.0);
 
-pub const GAMES: [Game; 2] = [
-    Game { name: "alienhominid", controls: "1 B = S\n1 Y = A", presses: &[], rows: &[] },
+/// A game that only needs other keys than the usual ones.
+const fn keys(name: &'static str, controls: &'static str) -> Game {
+    Game { name, controls, presses: &[], rows: &[] }
+}
+
+/// The first whose name a file's name starts with, so longer ones come first.
+/// Buttons are named as on a Super Nintendo pad: B is Xbox A, Y is Xbox X.
+/// Most of the keys are from https://www.newgrounds.com/bbs/topic/1545436
+pub const GAMES: [Game; 13] = [
+    keys("alienhominid", "1 B = S\n1 Y = A"),
+    keys("ballrevamped", "1 A = G"),
+    keys("fancypantsadventuresworld2", "1 B = S\n1 A = Up"),
+    keys("fancypantsadventureworld2", "1 B = S\n1 A = Up"),
+    keys("fancypantsadventuresworld3", "1 B = S\n1 A = Up\n1 Y = A"),
+    keys("fancypantsadventureworld3", "1 B = S\n1 A = Up\n1 Y = A"),
+    keys("goinup", "1 R = R"),
+    keys("ivandrago", "1 B = A\n1 A = S\n1 X = S\n1 Y = S\n1 L = D\n1 R = D"),
+    keys("kittydream", "1 B = S\n1 Y = D"),
+    keys("killkarii", "1 A = Space\n1 L = D\n1 R = W"),
+    keys("killkar", "1 A = Space"),
+    keys("mariocombat", "1 B = Up\n1 Y = A\n1 X = Space"),
     // The Halo 3 bonus disc is said to work like this: up and down pick a slider or the button,
     // left and right change it, Xbox A launches. A also takes the launch back
     // and goes on when the level is done.
@@ -71,6 +90,9 @@ pub const GAMES: [Game; 2] = [
 
 pub fn by_name(name: &str) -> Option<&'static Game> {
     let plain: String = name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+    let plain = ["the", "a"].iter().find_map(|the| {
+        name.to_lowercase().starts_with(&format!("{the} ")).then(|| &plain[the.len()..])
+    }).unwrap_or(&plain);
     GAMES.iter().find(|g| plain.starts_with(g.name))
 }
 
@@ -209,6 +231,11 @@ mod tests {
             assert_eq!(by_name(name).map(|g| g.name), Some("warthoglaunch"));
         }
         assert!(by_name("Warthog").is_none());
+        let of = |name| by_name(name).map(|g| g.name);
+        assert_eq!(of("The Fancy Pants Adventure - World 2 Demo"), Some("fancypantsadventureworld2"));
+        assert_eq!(of("The Kill Kar II - Revenge"), Some("killkarii"));
+        assert_eq!(of("the Kill Kar"), Some("killkar"));
+        assert_eq!(of("A Kitty Dream"), Some("kittydream"));
         // Every line in the table means something.
         for game in &GAMES {
             let text = Controls::for_movie(game.name).to_text();

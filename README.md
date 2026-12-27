@@ -67,6 +67,11 @@ Change the buttons in the pause menu under **Options**, **Controls**. There the 
 Some games come with their own controls:
 
 - **Alien Hominid** - A jumps, X shoots.
+- **Fancy Pants Adventures** (World 2 and 3) - A or B jumps, X swings the pencil in World 3.
+- **Mario Combat** - A jumps, X attacks, Y is the Space key.
+- **The Kill Kar** (I and II) - A or B is the handbrake; in II, LB fires missiles and RB shoots.
+- **Ivan Drago: Justice Enforcer** - A attacks, B, X or Y blocks, LB or RB crouches.
+- **Ball Revamped**, **Goin' Up** and **A Kitty Dream** have their keys on the pad too.
 - **Warthog Launch** - up and down on the D-pad or left stick pick the Warthog's place, the grenades' place, how many grenades, or the Launch button, and left and right change the one with the yellow frame. A launches. A also takes the launch back, and goes to the next level once this one is done.
 
 ### Pause menu
