@@ -196,6 +196,10 @@ log = b.run(["60 + A", "70 end"])
 check("a new press takes over", "Took over" in log)
 for name in ("flash_recmode", "flash_recslot"):
     (b.tmp / name).write_text({"flash_recmode": "PLAY", "flash_recslot": "3"}[name])
+log = b.run(["60 quick A", "70 end"])
+check("so does a tap between two reads", "Took over" in log)
+for name in ("flash_recmode", "flash_recslot"):
+    (b.tmp / name).write_text({"flash_recmode": "PLAY", "flash_recslot": "3"}[name])
 log = b.run(["1 + A", "70 end"])
 check("a button already held does not", "Took over" not in log, log[-400:])
 

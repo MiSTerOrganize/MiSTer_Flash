@@ -58,6 +58,12 @@ impl Raw {
     }
 }
 
+/// Buttons let go of and pressed again within one slow picture, which were down
+/// before it too: up for the first half of its steps, so that they count.
+pub fn pressed_again(taps: [u32; 3], before: &Raw) -> [u32; 3] {
+    [taps[0] & before.pads[0], taps[1] & before.pads[1], taps[2] & u32::from(before.buttons)]
+}
+
 /// What a pad button does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {

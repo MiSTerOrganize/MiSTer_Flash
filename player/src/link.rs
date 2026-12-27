@@ -57,6 +57,7 @@ pub struct Link {
     base: *mut u8,
     ctrl: Mutex<Ctrl>,
     audio_w: AtomicU32,
+    taps: Mutex<Taps>,
     pub fake: Option<crate::fake::Fake>,
 }
 // Shared by the main and the sound thread: every word they both touch is
@@ -64,9 +65,63 @@ pub struct Link {
 unsafe impl Send for Link {}
 unsafe impl Sync for Link {}
 
+/// Buttons pressed since the main thread last asked: pad 1, pad 2, mouse.
+#[derive(Default)]
+struct Taps {
+    old: [u32; 3],
+    pressed: [u32; 3],
+}
+
+impl Taps {
+    fn watch(&mut self, held: [u32; 3]) {
+        for i in 0..3 {
+            self.pressed[i] |= held[i] & !self.old[i];
+        }
+        self.old = held;
+    }
+
+    /// What was pressed since the last call, and is new to the caller.
+    fn take(&mut self) -> [u32; 3] {
+        std::mem::take(&mut self.pressed)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn quick_taps_are_kept_once() {
+    let mut t = Taps::default();
+    t.watch([1, 0, 0]);
+    assert_eq!(t.take(), [1, 0, 0]);
+    // Still held is not a new tap; let go and pressed again is.
+    t.watch([1, 0, 0]);
+    assert_eq!(t.take(), [0; 3]);
+    for held in [0, 1, 0] {
+        t.watch([held, held * 2, held * 4]);
+    }
+    assert_eq!(t.take(), [1, 2, 4]);
+    assert_eq!(t.take(), [0; 3]);
+}
+
+#[cfg(test)]
+#[test]
+fn a_press_already_read_is_no_tap() {
+    let link = Link::open(Some(Default::default())).unwrap();
+    let mut reader = link.reader();
+    link.write(JOY0, 16);
+    let (raw, requests) = link.inputs(&mut reader);
+    assert_eq!((raw.pads[0], requests.taps), (16, [16, 0, 0]));
+    link.watch();
+    link.write(JOY0, 0);
+    link.watch();
+    let (raw, requests) = link.inputs(&mut reader);
+    assert_eq!((raw.pads[0], requests.taps), (0, [0; 3]));
+}
+
 /// What the FPGA's menu asked for since the last read.
 #[derive(Default)]
 pub struct Requests {
+    /// Pad 1, pad 2 and mouse buttons that were pressed since the last read.
+    pub taps: [u32; 3],
     pub reset: bool,
     pub play: bool,
     /// A slot newly chosen in the MiSTer menu, 1 to 8.
@@ -131,6 +186,7 @@ impl Link {
             base: base.cast(),
             ctrl: Mutex::new(Ctrl { frame: 0, buffer: 0, slot: 0, slot_seq: 0, written_ns: 0 }),
             audio_w: AtomicU32::new(0),
+            taps: Mutex::default(),
             fake,
         };
         if link.fake.is_some() {
@@ -204,6 +260,18 @@ impl Link {
         }
     }
 
+    /// Looks at the buttons. The sound thread calls this about every 8 ms, so a
+    /// quick tap counts even while a slow picture is being drawn.
+    pub fn watch(&self) {
+        let mut taps = self.taps.lock().unwrap();
+        taps.watch(self.held());
+    }
+
+    /// Both pads, then the mouse buttons.
+    fn held(&self) -> [u32; 3] {
+        [self.read(JOY0), self.read(JOY1), self.read(MOUSE + 4) >> 8 & 7]
+    }
+
     /// Everything the player did since the last call.
     pub fn inputs(&self, reader: &mut Reader) -> (Raw, Requests) {
         let seen = &mut reader.0;
@@ -217,12 +285,21 @@ impl Link {
         let part = |v: u32, n: u32| (v >> (16 * n)) as u16;
         let sticks = self.read(ANALOG).to_le_bytes().map(|b| b as i8);
         seen.stick = stick_as_pad(sticks[0], sticks[1], seen.stick);
+        // Both under one lock, so that what is read here is never seen as new
+        // by the sound thread.
+        let (held, taps) = {
+            let mut taps = self.taps.lock().unwrap();
+            let held = self.held();
+            taps.watch(held);
+            (held, taps.take())
+        };
+        let down = [0, 1, 2].map(|i| held[i] | taps[i]);
         let mut raw = Raw {
-            pads: [self.read(JOY0) | seen.stick, self.read(JOY1)],
+            pads: [down[0] | seen.stick, down[1]],
             sticks,
             mouse: [0, 1].map(|n| part(mouse, n).wrapping_sub(part(seen.mouse, n)) as i16),
             wheel: (mouse_hi as u8).wrapping_sub(seen.wheel) as i8,
-            buttons: (mouse_hi >> 8) as u8 & 7,
+            buttons: down[2] as u8,
             slow_audio: status_hi >> 4 & 1 != 0,
             keys: Vec::new(),
         };
@@ -243,6 +320,7 @@ impl Link {
         let osd = self.read(JOY0 + 4);
         let plays = (osd >> 8) as u8;
         let requests = Requests {
+            taps,
             reset: resets != seen.resets,
             play: plays != seen.plays,
             // After we set it, the menu shows our value a picture or more
@@ -318,6 +396,17 @@ impl Link {
     }
 
     // The FPGA's side, for `fake`.
+    /// A tap that begins and ends between two reads.
+    pub(crate) fn fake_tap(&self, which: usize, bits: u32) {
+        let mut taps = self.taps.lock().unwrap();
+        let mut held = self.held();
+        taps.watch(held);
+        held[which] |= bits;
+        taps.watch(held);
+        held[which] &= !bits;
+        taps.watch(held);
+    }
+
     pub(crate) fn fake_inputs(&self, raw: &Raw, keys: &mut u8, play: &mut u8, press_play: bool) {
         self.write(JOY0, raw.pads[0]);
         self.write(JOY1, raw.pads[1]);

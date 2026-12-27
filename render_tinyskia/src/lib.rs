@@ -1373,16 +1373,10 @@ fn sk_color(c: Color) -> sk::Color {
 
 fn bitmap_to_pixmap(bitmap: Bitmap<'_>) -> sk::Pixmap {
     let (w, h) = (bitmap.width(), bitmap.height());
-    let Some(mut pixmap) = sk::Pixmap::new(w.max(1), h.max(1)) else {
-        return sk::Pixmap::new(1, 1).expect("1x1 pixmap");
+    let empty = || sk::Pixmap::new(1, 1).expect("1x1 pixmap");
+    let Some(size) = sk::IntSize::from_wh(w, h) else {
+        return empty();
     };
-    if w == 0 || h == 0 {
-        return pixmap;
-    }
     // Ruffle RGBA is premultiplied, the same as tiny-skia.
-    let rgba = bitmap.to_rgba();
-    let data = rgba.data();
-    let n = pixmap.data().len().min(data.len());
-    pixmap.data_mut()[..n].copy_from_slice(&data[..n]);
-    pixmap
+    sk::Pixmap::from_vec(bitmap.to_rgba().into_data(), size).unwrap_or_else(empty)
 }

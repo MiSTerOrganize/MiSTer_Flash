@@ -19,6 +19,7 @@ use std::sync::Mutex;
 use crate::input::{BUTTONS, Raw};
 use crate::link::{HEIGHT, Link, WIDTH};
 
+#[derive(Default)]
 pub struct Fake {
     events: Vec<(u32, Vec<String>)>,
     out: PathBuf,
@@ -76,6 +77,8 @@ impl Fake {
                 }
                 ["mouse", x, y] => s.raw.mouse = [x, y].map(|v| v.parse().unwrap()),
                 ["click", b] => s.raw.buttons = b.parse().unwrap(),
+                ["quick", "click"] => link.fake_tap(2, 1),
+                ["quick", name] => link.fake_tap(0, 1 << BUTTONS.iter().position(|b| *b == name).expect("button name")),
                 ["key", code] => s.raw.keys.push(match code.strip_prefix('-') {
                     Some(c) => u16::from_str_radix(c, 16).unwrap(),
                     None => u16::from_str_radix(code, 16).unwrap() | 0x200,

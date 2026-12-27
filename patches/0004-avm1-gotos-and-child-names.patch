@@ -1,0 +1,102 @@
+diff --git a/core/src/avm1/object/stage_object.rs b/core/src/avm1/object/stage_object.rs
+index f6a35167..523c9df8 100644
+--- a/core/src/avm1/object/stage_object.rs
++++ b/core/src/avm1/object/stage_object.rs
+@@ -32,7 +32,7 @@ pub fn get_property<'gc>(
+     // 2) Child display objects with the given instance name
+     if let Some(child) = dobj
+         .as_container()
+-        .and_then(|o| o.child_by_name(&name, activation.is_case_sensitive()))
++        .and_then(|o| o.child_by_avm_name(name, activation.is_case_sensitive()))
+     {
+         let value = child
+             .object1()
+@@ -111,7 +111,7 @@ pub fn has_display_object_property<'gc>(
+ 
+     if dobj
+         .as_container()
+-        .and_then(|o| o.child_by_name(&name, case_sensitive))
++        .and_then(|o| o.child_by_avm_name(name, case_sensitive))
+         .is_some()
+     {
+         return true;
+diff --git a/core/src/display_object/container.rs b/core/src/display_object/container.rs
+index 6e537637..a661a959 100644
+--- a/core/src/display_object/container.rs
++++ b/core/src/display_object/container.rs
+@@ -12,7 +12,7 @@ use crate::display_object::movie_clip::MovieClip;
+ use crate::display_object::stage::Stage;
+ use crate::display_object::{Depth, DisplayObject, TDisplayObject, TInteractiveObject};
+ use crate::focus_tracker::TabOrder;
+-use crate::string::WStr;
++use crate::string::{AvmString, WStr, name_hash};
+ use crate::tag_utils::SwfMovieData;
+ use gc_arena::{Collect, Mutation};
+ use ruffle_macros::{enum_trait_object, istr};
+@@ -173,7 +173,19 @@ pub trait TDisplayObjectContainer<'gc>:
+     /// this mechanism.
+     #[no_dynamic]
+     fn child_by_name(self, name: &WStr, case_sensitive: bool) -> Option<DisplayObject<'gc>> {
+-        self.raw_container().get_name(name, case_sensitive)
++        self.raw_container()
++            .get_name(name, name_hash(name), case_sensitive)
++    }
++
++    /// The same for a name that knows its hash.
++    #[no_dynamic]
++    fn child_by_avm_name(
++        self,
++        name: AvmString<'gc>,
++        case_sensitive: bool,
++    ) -> Option<DisplayObject<'gc>> {
++        self.raw_container()
++            .get_name(&name, name.name_hash(), case_sensitive)
+     }
+ 
+     /// Returns the number of children on the render list.
+@@ -840,7 +852,12 @@ impl<'gc> ChildContainer<'gc> {
+     ///
+     /// If multiple children with the same name exist, the one that occurs
+     /// first in the render list wins.
+-    fn get_name(&self, name: &WStr, case_sensitive: bool) -> Option<DisplayObject<'gc>> {
++    fn get_name(
++        &self,
++        name: &WStr,
++        hash: u32,
++        case_sensitive: bool,
++    ) -> Option<DisplayObject<'gc>> {
+         if self.has_pending_removals {
+             // Find matching children by searching the depth list
+             let mut matching_render_children = if case_sensitive {
+@@ -870,12 +887,12 @@ impl<'gc> ChildContainer<'gc> {
+                 self.render_list
+                     .iter()
+                     .copied()
+-                    .find(|child| child.name().is_some_and(|n| n == name))
++                    .find(|child| child.name().is_some_and(|n| n.name_hash() == hash && n == name))
+             } else {
+                 self.render_list
+                     .iter()
+                     .copied()
+-                    .find(|child| child.name().is_some_and(|n| n.eq_ignore_case(name)))
++                    .find(|child| child.name().is_some_and(|n| n.name_hash() == hash && n.eq_ignore_case(name)))
+             }
+         }
+     }
+diff --git a/core/src/frame_lifecycle.rs b/core/src/frame_lifecycle.rs
+index 91bdb52d..dd49c7c8 100644
+--- a/core/src/frame_lifecycle.rs
++++ b/core/src/frame_lifecycle.rs
+@@ -135,6 +135,12 @@ pub fn run_inner_goto_frame<'gc>(
+     }
+ 
+     let stage = context.stage;
++    // In an AVM1 movie nothing has a frame to construct, a frame script or an
++    // AVM2 event listener, and a busy game does many gotos every frame.
++    if !stage.movie().is_action_script_3() && !initial_clip.movie().is_action_script_3() {
++        LoadManager::run_exit_frame(context);
++        return;
++    }
+     let old_phase = *context.frame_phase;
+ 
+     // When performing goto, frame scripts behave the same as when entering a new frame

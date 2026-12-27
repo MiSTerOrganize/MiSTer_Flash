@@ -178,6 +178,9 @@ impl SoundThread {
                     if n > 0 {
                         link.push_audio(feed.queue.drain(..n));
                     }
+                    if link.fake.is_none() {
+                        link.watch();
+                    }
                     link.keep_alive();
                 }
             })

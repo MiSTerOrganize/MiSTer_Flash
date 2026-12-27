@@ -466,6 +466,7 @@ impl App {
             // Never on the first step: a button still held from the menu, or a
             // worn stick, must not end every replay before it starts.
             let took_over = self.state.mode == Mode::Playing && session.step > 0 && raw.pressed_since(&self.old);
+            let again = input::pressed_again(requests.taps, &self.old);
             self.old = raw.clone();
             if took_over {
                 self.state.mode = Mode::Idle;
@@ -501,6 +502,11 @@ impl App {
                     raw.keys.clear();
                 }
                 let mut now = raw.clone();
+                if i < count / 2 {
+                    now.pads[0] &= !again[0];
+                    now.pads[1] &= !again[1];
+                    now.buttons &= !(again[2] as u8);
+                }
                 if let Some(steps) = &mut steps {
                     match steps.next() {
                         Some(r) => now = r,

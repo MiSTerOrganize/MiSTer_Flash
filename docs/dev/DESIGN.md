@@ -127,6 +127,9 @@ drawing; when it is far behind, steps are dropped and it runs slower.
 
 - 0001: names keep their case-insensitive hash, plain property lookups search once, and memory is cleaned up less often.
 - 0002: a clip keeps the reference scripts use for it, instead of spelling out its path every time.
+- 0003: a step in which the movie has nothing to do costs almost nothing.
+- 0004: a goto in an ActionScript 1 or 2 movie no longer walks the whole stage for ActionScript 3's sake, and children are found by the hash of their name.
+- 0005: pictures of 1 MB and more are unpacked by a background thread as soon as they are read, up to 64 MB ahead. A level's background no longer stops the game when it first appears.
 
 Check a patch with `tools/reftest/scripts.sh` (1,570 script tests; the results must match a build without it).
 

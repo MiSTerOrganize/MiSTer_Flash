@@ -1,0 +1,214 @@
+diff --git a/core/src/character.rs b/core/src/character.rs
+index f1843308..7f388ea8 100644
+--- a/core/src/character.rs
++++ b/core/src/character.rs
+@@ -1,4 +1,6 @@
+-use std::cell::OnceCell;
++use std::cell::{OnceCell, RefCell};
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::thread::JoinHandle;
+ 
+ use crate::backend::audio::SoundHandle;
+ use crate::binary_data::BinaryData;
+@@ -39,6 +41,9 @@ pub struct BitmapCharacter<'gc> {
+     /// A lazily constructed GPU handle, used when performing fills with this bitmap
+     #[collect(require_static)]
+     handle: OnceCell<BitmapHandle>,
++    /// A big bitmap is unpacked in the background, to be ready when it is needed.
++    #[collect(require_static)]
++    unpacking: RefCell<Option<Unpacking>>,
+     /// The bitmap class set by `SymbolClass` - this is used when we instantaite
+     /// a `Bitmap` displayobject.
+     avm2_class: Lock<BitmapClass<'gc>>,
+@@ -47,6 +52,7 @@ pub struct BitmapCharacter<'gc> {
+ impl<'gc> BitmapCharacter<'gc> {
+     pub fn new(compressed: CompressedBitmap) -> Self {
+         Self {
++            unpacking: RefCell::new(Unpacking::start(&compressed)),
+             compressed,
+             handle: OnceCell::default(),
+             avm2_class: Lock::new(BitmapClass::NoSubclass),
+@@ -73,7 +79,11 @@ impl<'gc> BitmapCharacter<'gc> {
+         if let Some(handle) = self.handle.get() {
+             return Ok(handle.clone());
+         }
+-        let decoded = self.compressed.decode()?;
++        let unpacking = self.unpacking.borrow_mut().take();
++        let decoded = match unpacking.and_then(Unpacking::finish) {
++            Some(decoded) => decoded,
++            None => self.compressed.decode()?,
++        };
+         let new_handle = backend.register_bitmap(decoded)?;
+         // FIXME - do we ever want to release this handle, to avoid taking up GPU memory?
+         self.handle.set(new_handle.clone()).unwrap();
+@@ -81,6 +91,62 @@ impl<'gc> BitmapCharacter<'gc> {
+     }
+ }
+ 
++/// Bytes of pictures unpacked ahead and not used yet.
++static UNPACKED: AtomicUsize = AtomicUsize::new(0);
++
++/// A big bitmap being unpacked by a thread that only runs when nothing else
++/// wants to. On a slow processor a level's background takes many frames.
++#[derive(Debug)]
++struct Unpacking {
++    thread: JoinHandle<Option<RenderBitmap<'static>>>,
++    bytes: usize,
++}
++
++impl Unpacking {
++    const BIG: usize = 1 << 20;
++    const MOST: usize = 64 << 20;
++
++    fn start(compressed: &CompressedBitmap) -> Option<Self> {
++        let size = compressed.size();
++        let bytes = (size.width as usize)
++            .saturating_mul(size.height as usize)
++            .saturating_mul(4);
++        if bytes < Self::BIG
++            || UNPACKED.load(Ordering::Relaxed).saturating_add(bytes) > Self::MOST
++        {
++            return None;
++        }
++        let compressed = compressed.clone();
++        let thread = std::thread::Builder::new()
++            .name("unpack".into())
++            .spawn(move || {
++                lowest_priority();
++                compressed.decode().ok()
++            })
++            .ok()?;
++        UNPACKED.fetch_add(bytes, Ordering::Relaxed);
++        Some(Self { thread, bytes })
++    }
++
++    fn finish(self) -> Option<RenderBitmap<'static>> {
++        let bitmap = self.thread.join().ok().flatten();
++        UNPACKED.fetch_sub(self.bytes, Ordering::Relaxed);
++        bitmap
++    }
++}
++
++/// Of this thread alone.
++fn lowest_priority() {
++    #[cfg(target_os = "linux")]
++    {
++        unsafe extern "C" {
++            fn setpriority(which: i32, who: u32, priority: i32) -> i32;
++        }
++        // SAFETY: plain numbers; 0, 0 is the calling thread on Linux.
++        unsafe { setpriority(0, 0, 19) };
++    }
++}
++
+ /// Holds a bitmap from an SWF tag, plus the decoded width/height.
+ /// We avoid decompressing the image until it's actually needed - some pathological SWFS
+ /// like 'House' have thousands of highly-compressed (mostly empty) bitmaps, which can
+diff --git a/render/src/bitmap.rs b/render/src/bitmap.rs
+index b830a688..0985d9b1 100644
+--- a/render/src/bitmap.rs
++++ b/render/src/bitmap.rs
+@@ -312,6 +312,11 @@ impl<'a> Bitmap<'a> {
+         self.format
+     }
+ 
++    #[inline]
++    pub fn into_data(self) -> Vec<u8> {
++        self.data.into_owned()
++    }
++
+     #[inline]
+     pub fn data(&self) -> &[u8] {
+         &self.data
+diff --git a/render/src/utils.rs b/render/src/utils.rs
+index 9c917cbd..895a11c8 100644
+--- a/render/src/utils.rs
++++ b/render/src/utils.rs
+@@ -3,7 +3,6 @@ use crate::error::Error;
+ use png::DecodingError;
+ use std::borrow::Cow;
+ use std::io::{Cursor, Read};
+-use swf::Color;
+ 
+ /// The format of image data in a DefineBitsJpeg2/3 tag.
+ /// Generally this will be JPEG, but according to SWF19, these tags can also contain PNG and GIF data.
+@@ -273,7 +272,14 @@ pub fn decode_define_bits_lossless(
+     validate_size(swf_tag.width.into(), swf_tag.height.into())?;
+ 
+     // Decompress the image data (DEFLATE compression).
+-    let mut decoded_data = decompress_zlib(&swf_tag.data)?;
++    // The room it needs is known, which saves growing the buffer again and again.
++    let (palette_bytes, row_bytes) = match swf_tag.format {
++        swf::BitmapFormat::ColorMap8 { .. } => (1024, swf_tag.width as usize + 3),
++        swf::BitmapFormat::Rgb15 => (0, (swf_tag.width as usize + 1) * 2),
++        swf::BitmapFormat::Rgb32 => (0, swf_tag.width as usize * 4),
++    };
++    let size = palette_bytes + row_bytes * swf_tag.height as usize;
++    let mut decoded_data = decompress_zlib_sized(&swf_tag.data, size)?;
+ 
+     let has_alpha = swf_tag.version == 2;
+ 
+@@ -316,36 +322,28 @@ pub fn decode_define_bits_lossless(
+             let mut i = 0;
+             let padded_width = (swf_tag.width + 0b11) & !0b11;
+ 
+-            let mut palette = Vec::with_capacity(num_colors as usize + 1);
+-            for _ in 0..=num_colors {
++            let rest = [0, 0, 0, if has_alpha { 0 } else { u8::MAX }];
++            let mut palette = [rest; 256];
++            for color in &mut palette[..=num_colors as usize] {
+                 let a = if has_alpha {
+                     decoded_data[i + 3]
+                 } else {
+                     u8::MAX
+                 };
+-                palette.push(Color {
+-                    r: decoded_data[i],
+-                    g: decoded_data[i + 1],
+-                    b: decoded_data[i + 2],
+-                    a,
+-                });
++                *color = [decoded_data[i], decoded_data[i + 1], decoded_data[i + 2], a];
+                 i += if has_alpha { 4 } else { 3 };
+             }
+ 
+-            let mut out_data =
+-                Vec::with_capacity(swf_tag.width as usize * swf_tag.height as usize * 4);
+-            for _ in 0..swf_tag.height {
+-                for _ in 0..swf_tag.width {
+-                    let entry = decoded_data[i] as usize;
+-                    let color = palette.get(entry).copied().unwrap_or(if has_alpha {
+-                        Color::TRANSPARENT
+-                    } else {
+-                        Color::BLACK
+-                    });
+-                    out_data.extend([color.r, color.g, color.b, color.a]);
+-                    i += 1;
++            let width = swf_tag.width as usize;
++            let mut out_data = vec![0; width * swf_tag.height as usize * 4];
++            if width != 0 {
++                for row in out_data.chunks_exact_mut(width * 4) {
++                    let entries = &decoded_data[i..i + width];
++                    for (out, &entry) in row.as_chunks_mut::<4>().0.iter_mut().zip(entries) {
++                        *out = palette[entry as usize];
++                    }
++                    i += padded_width as usize;
+                 }
+-                i += (padded_width - swf_tag.width) as usize;
+             }
+             out_data
+         }
+@@ -555,7 +553,12 @@ pub fn unmultiply_alpha_rgba(rgba: &mut [u8]) {
+ 
+ /// Decodes zlib-compressed data.
+ fn decompress_zlib(data: &[u8]) -> Result<Vec<u8>, Error> {
+-    let mut out_data = Vec::new();
++    decompress_zlib_sized(data, 0)
++}
++
++/// The same, with room for `size` bytes from the start.
++fn decompress_zlib_sized(data: &[u8], size: usize) -> Result<Vec<u8>, Error> {
++    let mut out_data = Vec::with_capacity(size);
+     let mut decoder = flate2::bufread::ZlibDecoder::new(data);
+     decoder
+         .read_to_end(&mut out_data)
