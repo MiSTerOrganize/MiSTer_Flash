@@ -292,7 +292,7 @@ fn over_all(row: &mut [u32], source: impl Fn(usize) -> u32) {
     }
 }
 
-fn blend_line(row: &mut [u32], line: &[u32], cov: u32, mask: Option<&[u8]>) {
+pub fn blend_line(row: &mut [u32], line: &[u32], cov: u32, mask: Option<&[u8]>) {
     if let Some(mask) = mask {
         mask_runs(mask, |part, open| {
             if open {
@@ -881,6 +881,9 @@ pub struct Tint {
     pub add: [i32; 4],
 }
 
+/// Pixels of a row done together.
+const PART: usize = 64;
+
 pub struct Bitmap<'a> {
     data: &'a [u32],
     width: i32,
@@ -888,12 +891,14 @@ pub struct Bitmap<'a> {
     /// Output pixels -> bitmap pixels.
     inverse: sk::Transform,
     smooth: bool,
-    repeat: bool,
+    /// Across and down.
+    repeat: (bool, bool),
     opacity: u32,
     tint: Option<Tint>,
 }
 
-fn mix(a: u32, b: u32, k: u32) -> u32 {
+#[inline(always)]
+pub fn mix(a: u32, b: u32, k: u32) -> u32 {
     const M: u32 = 0x00FF_00FF;
     let j = 256 - k;
     let even = ((a & M) * j + (b & M) * k) >> 8 & M;
@@ -925,13 +930,20 @@ impl<'a> Bitmap<'a> {
             height: pixmap.height() as i32,
             inverse,
             smooth: smooth && !exact,
-            repeat,
+            repeat: (repeat, repeat),
             opacity,
             tint,
         })
     }
 
-    fn line(&self, x: usize, y: usize, out: &mut [u32]) {
+    /// Part of a Stage3D texture; `inverse` turns output pixels into texels.
+    pub fn texture(data: &'a [u32], width: i32, height: i32, inverse: sk::Transform, sampler: crate::texture3d::Sampler) -> Self {
+        let repeat = (sampler.repeat_u, sampler.repeat_v);
+        Self { data, width, height, inverse, smooth: sampler.linear, repeat, opacity: 256, tint: None }
+    }
+
+    /// The pixels from `x`, `y` rightwards.
+    pub fn line(&self, x: usize, y: usize, out: &mut [u32]) {
         let m = &self.inverse;
         let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
         let half = if self.smooth { 0.5 } else { 0.0 };
@@ -944,68 +956,144 @@ impl<'a> Bitmap<'a> {
     }
 
     fn sample(&self, u: f32, v: f32, du: f32, dv: f32, out: &mut [u32]) {
-        let last = (out.len() - 1) as f32;
-        let (u1, v1) = (u + du * last, v + dv * last);
-        // Smoothing also reads one pixel right and down. The small margin
-        // covers rounding along the run.
-        let edge = if self.smooth { 1.01 } else { 0.01 };
-        let within = |a: f32, b: f32, size: i32| a.min(b) >= 0.01 && a.max(b) < size as f32 - edge;
         let fix = |v: f32| (v * 65536.0) as i64;
-        if within(u, u1, self.width) && within(v, v1, self.height) && self.width < 32768 && self.height < 32768 {
-            let (mut u, mut v) = (fix(u) as i32, fix(v) as i32);
-            let (du, dv) = (fix(du) as i32, fix(dv) as i32);
-            let width = self.width as usize;
-            if self.smooth {
-                for o in out {
-                    let i = (v >> 16) as usize * width + (u >> 16) as usize;
-                    let (fu, fv) = ((u >> 8 & 255) as u32, (v >> 8 & 255) as u32);
-                    let top = mix(self.data[i], self.data[i + 1], fu);
-                    let bottom = mix(self.data[i + width], self.data[i + width + 1], fu);
-                    *o = mix(top, bottom, fv);
-                    u += du;
-                    v += dv;
+        let (mut u, mut v, du, dv) = (fix(u), fix(v), fix(du), fix(dv));
+        // Positions from which every texel needed is inside.
+        let limit = |size: i32| i64::from(size - i32::from(self.smooth)) << 16;
+        let (width, height) = (limit(self.width), limit(self.height));
+        // Rows cut straight across only ever need the same two rows of texels.
+        let rows = (dv == 0).then(|| {
+            let row = |y: i64| &self.data[self.fit(y, self.height, self.repeat.1) * self.width as usize..][..self.width as usize];
+            (row(v >> 16), row((v >> 16) + i64::from(self.smooth)))
+        });
+        let steps = |at: i64, step: i64, limit: i64| match step {
+            0 => usize::MAX,
+            // All of these fit in 32 bits, or it is one step.
+            1.. if step >= limit => 1,
+            1.. => (limit - at + step - 1) as u32 as usize / step as u32 as usize,
+            _ if -step > at => 1,
+            _ => at as u32 as usize / -step as u32 as usize + 1,
+        };
+        let large = self.width >= 32768 || self.height >= 32768;
+        let mut at = 0;
+        while at < out.len() {
+            // Bring a repeated position back to the first copy.
+            let home = |p: i64, size: i32, repeat: bool| {
+                let size = i64::from(size) << 16;
+                if repeat && !(0..size).contains(&p) { p.rem_euclid(size) } else { p }
+            };
+            u = home(u, self.width, self.repeat.0);
+            v = home(v, self.height, self.repeat.1);
+            let inside = (0..width).contains(&u) && (rows.is_some() || (0..height).contains(&v)) && !large;
+            if !inside {
+                out[at] = self.one(u, v);
+                at += 1;
+                u = u.saturating_add(du);
+                v = v.saturating_add(dv);
+                continue;
+            }
+            let mut count = (out.len() - at).min(steps(u, du, width));
+            if rows.is_none() {
+                count = count.min(steps(v, dv, height));
+            }
+            let part = &mut out[at..at + count];
+            // One step can be too long for 32 bits, but then nothing follows it.
+            let (su, sv) = (du as i32, dv as i32);
+            match rows {
+                Some((top, bottom)) if self.smooth => mix_rows(top, bottom, (v >> 8 & 255) as u32, u as i32, su, part),
+                Some((row, _)) => {
+                    let mut u = u as i32;
+                    for o in part {
+                        *o = row[(u >> 16) as usize];
+                        u = u.wrapping_add(su);
+                    }
                 }
-            } else if dv == 0 {
-                let row = &self.data[(v >> 16) as usize * width..][..width];
-                for o in out {
-                    *o = row[(u >> 16) as usize];
-                    u += du;
-                }
-            } else {
-                for o in out {
-                    *o = self.data[(v >> 16) as usize * width + (u >> 16) as usize];
-                    u += du;
-                    v += dv;
+                None => {
+                    let (mut u, mut v) = (u as i32, v as i32);
+                    let width = self.width as usize;
+                    for o in part {
+                        let i = (v >> 16) as usize * width + (u >> 16) as usize;
+                        *o = if self.smooth {
+                            let (fu, fv) = ((u >> 8 & 255) as u32, (v >> 8 & 255) as u32);
+                            let two = &self.data[i..i + width + 2];
+                            mix(mix(two[0], two[1], fu), mix(two[width], two[width + 1], fu), fv)
+                        } else {
+                            self.data[i]
+                        };
+                        u = u.wrapping_add(su);
+                        v = v.wrapping_add(sv);
+                    }
                 }
             }
-            return;
-        }
-        let (mut u, mut v, du, dv) = (fix(u), fix(v), fix(du), fix(dv));
-        for o in out {
-            let (iu, iv) = (u >> 16, v >> 16);
-            *o = if self.smooth {
-                let (fu, fv) = ((u >> 8 & 255) as u32, (v >> 8 & 255) as u32);
-                let top = mix(self.texel(iu, iv), self.texel(iu + 1, iv), fu);
-                let bottom = mix(self.texel(iu, iv + 1), self.texel(iu + 1, iv + 1), fu);
-                mix(top, bottom, fv)
-            } else {
-                self.texel(iu, iv)
-            };
-            u = u.saturating_add(du);
-            v = v.saturating_add(dv);
+            at += count;
+            u = u.saturating_add(du.saturating_mul(count as i64));
+            v = v.saturating_add(dv.saturating_mul(count as i64));
         }
     }
 
+    /// Any one pixel, from texels inside or outside.
+    fn one(&self, u: i64, v: i64) -> u32 {
+        let (iu, iv) = (u >> 16, v >> 16);
+        if !self.smooth {
+            return self.texel(iu, iv);
+        }
+        let (fu, fv) = ((u >> 8 & 255) as u32, (v >> 8 & 255) as u32);
+        let top = mix(self.texel(iu, iv), self.texel(iu + 1, iv), fu);
+        let bottom = mix(self.texel(iu, iv + 1), self.texel(iu + 1, iv + 1), fu);
+        mix(top, bottom, fv)
+    }
+
+    fn fit(&self, v: i64, size: i32, repeat: bool) -> usize {
+        let size = i64::from(size);
+        (if (0..size).contains(&v) {
+            v
+        } else if repeat {
+            v.rem_euclid(size)
+        } else {
+            v.clamp(0, size - 1)
+        }) as usize
+    }
+
     fn texel(&self, x: i64, y: i64) -> u32 {
-        let fit = |v: i64, size: i32| {
-            let size = i64::from(size);
-            if self.repeat {
-                if (0..size).contains(&v) { v } else { v.rem_euclid(size) }
-            } else {
-                v.clamp(0, size - 1)
+        self.data[self.fit(y, self.height, self.repeat.1) * self.width as usize + self.fit(x, self.width, self.repeat.0)]
+    }
+}
+
+/// Smoothed pixels between two rows of texels, `fv` of the way down. `u` and
+/// its last step are inside the row.
+fn mix_rows(top: &[u32], bottom: &[u32], fv: u32, mut u: i32, du: i32, out: &mut [u32]) {
+    if du.unsigned_abs() > 2 << 16 {
+        for o in out {
+            let (i, fu) = ((u >> 16) as usize, (u >> 8 & 255) as u32);
+            *o = mix(mix(top[i], bottom[i], fv), mix(top[i + 1], bottom[i + 1], fv), fu);
+            u = u.wrapping_add(du);
+        }
+        return;
+    }
+    // Mix the rows first: that goes many texels at a time.
+    let mut mixed = [0; 2 * PART + 3];
+    for part in out.chunks_mut(PART) {
+        let end = u + du * (part.len() as i32 - 1);
+        let first = (u.min(end) >> 16) as usize;
+        let count = (u.max(end) >> 16) as usize + 2 - first;
+        let mixed = &mut mixed[..count];
+        for ((m, a), b) in mixed.iter_mut().zip(&top[first..][..count]).zip(&bottom[first..][..count]) {
+            *m = mix(*a, *b, fv);
+        }
+        if du == 1 << 16 {
+            let fu = (u >> 8 & 255) as u32;
+            for ((o, a), b) in part.iter_mut().zip(&*mixed).zip(&mixed[1..]) {
+                *o = mix(*a, *b, fu);
             }
-        };
-        self.data[(fit(y, self.height) * i64::from(self.width) + fit(x, self.width)) as usize]
+        } else {
+            let mut at = u - ((first as i32) << 16);
+            for o in &mut *part {
+                let i = (at >> 16) as usize;
+                *o = mix(mixed[i], mixed[i + 1], (at >> 8 & 255) as u32);
+                at = at.wrapping_add(du);
+            }
+        }
+        u = u.wrapping_add(du.wrapping_mul(part.len() as i32));
     }
 }
 
@@ -1150,6 +1238,46 @@ mod tests {
             let tiled = fill(true);
             assert_eq!(tiled[..7], [3, 0, 1, 2, 3, 0, 1].map(|v| 0xFF00_0000 + v));
             assert_eq!(tiled[80..87], tiled[..7]);
+        }
+    }
+
+    #[test]
+    fn quick_rows_match_slow_pixels() {
+        let (w, h) = (23, 9);
+        let data: Vec<u32> = (0..w * h).map(|i| (i as u32).wrapping_mul(0x9E37_79B9)).collect();
+        let turns = [
+            (1.0, 0.0), (0.37, 0.0), (-0.8, 0.0), (1.9, 0.0), (5.3, 0.0), (-40.0, 0.0), (0.0, 0.0),
+            (0.6, 0.3), (-0.2, 0.9), (0.0, -0.5), (3.0, -7.0), (0.0, 1.0),
+        ];
+        for (n, (du, dv)) in turns.into_iter().enumerate() {
+            for i in 0..64 {
+                let (smooth, repeat) = (i & 1 == 0, (i & 2 == 0, i & 4 == 0));
+                let (u, v) = ((i * 7 + n) as f32 * 0.83 - 100.0, (i * 5) as f32 * 0.21 - 20.0);
+                let b = Bitmap {
+                    data: &data, width: w, height: h, inverse: sk::Transform::identity(), smooth, repeat, opacity: 256, tint: None,
+                };
+                let mut row = [0; 300];
+                b.sample(u, v, du, dv, &mut row);
+                let fix = |v: f32| (v * 65536.0) as i64;
+                for (x, p) in row.iter().enumerate() {
+                    let at = |p: f32, d: f32| fix(p) + fix(d) * x as i64;
+                    let (u, v) = (at(u, du), at(v, dv));
+                    let want = if smooth && dv == 0.0 {
+                        // This way rounds down in the other order.
+                        let texel = |x, y| mix(b.texel(x, y), b.texel(x, y + 1), (v >> 8 & 255) as u32);
+                        let inside = |u: i64| (0..i64::from(w - 1) << 16).contains(&u);
+                        let near = if repeat.0 { u.rem_euclid(i64::from(w) << 16) } else { u };
+                        if inside(near) {
+                            mix(texel(u >> 16, v >> 16), texel((u >> 16) + 1, v >> 16), (u >> 8 & 255) as u32)
+                        } else {
+                            b.one(u, v)
+                        }
+                    } else {
+                        b.one(u, v)
+                    };
+                    assert_eq!(*p, want, "turn {n}, case {i}, pixel {x}");
+                }
+            }
         }
     }
 

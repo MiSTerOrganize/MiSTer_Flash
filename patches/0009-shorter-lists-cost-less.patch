@@ -1,0 +1,247 @@
+diff --git a/core/src/avm1/property_map.rs b/core/src/avm1/property_map.rs
+index 1537a1a9..d6fa98c3 100644
+--- a/core/src/avm1/property_map.rs
++++ b/core/src/avm1/property_map.rs
+@@ -73,75 +73,131 @@ fn same(a: &WStr, b: &WStr, case_sensitive: bool) -> bool {
+ type FnvIndexMap<K, V> = IndexMap<K, V, BuildHasherDefault<NameHasher>>;
+ 
+ /// A map from property names to values.
+-#[derive(Default, Clone, Debug, Collect)]
++///
++/// Removing from the middle and keeping the rest in place takes as long as the
++/// map is big, and a game that takes the first thing off a list does that for
++/// everything in it. So each property has a number that says when it was added,
++/// and the last one fills a gap. Whoever wants them in order pays for sorting.
++#[derive(Clone, Debug, Collect)]
+ #[collect(no_drop)]
+-pub struct PropertyMap<'gc, V>(FnvIndexMap<PropertyName<'gc>, V>);
++pub struct PropertyMap<'gc, V> {
++    map: FnvIndexMap<PropertyName<'gc>, Numbered<V>>,
++    /// The number of the next one.
++    next: u32,
++    /// They are stored in the order they were added.
++    in_order: bool,
++}
++
++#[derive(Clone, Debug, Collect)]
++#[collect(no_drop)]
++struct Numbered<V> {
++    value: V,
++    number: u32,
++}
++
++impl<V> Default for PropertyMap<'_, V> {
++    fn default() -> Self {
++        Self {
++            map: FnvIndexMap::default(),
++            next: 0,
++            in_order: true,
++        }
++    }
++}
+ 
+ impl<'gc, V> PropertyMap<'gc, V> {
+     pub fn new() -> Self {
+-        Self(FnvIndexMap::default())
++        Self::default()
+     }
+ 
+     /// Returns the number of stored properties.
+     pub fn len(&self) -> usize {
+-        self.0.len()
++        self.map.len()
+     }
+ 
+     pub fn contains_key<T: Name>(&self, key: T, case_sensitive: bool) -> bool {
+         if case_sensitive {
+-            self.0.contains_key(&CaseSensitive(&key))
++            self.map.contains_key(&CaseSensitive(&key))
+         } else {
+-            self.0.contains_key(&CaseInsensitive(&key))
++            self.map.contains_key(&CaseInsensitive(&key))
+         }
+     }
+ 
+     pub fn entry<'a>(&'a mut self, key: AvmString<'gc>, case_sensitive: bool) -> Entry<'gc, 'a, V> {
++        match self.index_of(&key, case_sensitive) {
++            Some(index) => Entry::Occupied(OccupiedEntry { map: self, index }),
++            None => Entry::Vacant(VacantEntry { map: self, key }),
++        }
++    }
++
++    fn index_of<T: Name>(&self, key: &T, case_sensitive: bool) -> Option<usize> {
+         if case_sensitive {
+-            match self.0.get_index_of(&CaseSensitive(&key)) {
+-                Some(index) => Entry::Occupied(OccupiedEntry {
+-                    map: &mut self.0,
+-                    index,
+-                }),
+-                None => Entry::Vacant(VacantEntry {
+-                    map: &mut self.0,
+-                    key,
+-                }),
+-            }
++            self.map.get_index_of(&CaseSensitive(key))
++        } else {
++            self.map.get_index_of(&CaseInsensitive(key))
++        }
++    }
++
++    fn remove_at(&mut self, index: usize) -> (AvmString<'gc>, V) {
++        let after = self.map.len() - 1 - index;
++        let (k, v) = if after <= 4 {
++            self.map.shift_remove_index(index)
+         } else {
+-            match self.0.get_index_of(&CaseInsensitive(&key)) {
+-                Some(index) => Entry::Occupied(OccupiedEntry {
+-                    map: &mut self.0,
+-                    index,
+-                }),
+-                None => Entry::Vacant(VacantEntry {
+-                    map: &mut self.0,
+-                    key,
+-                }),
++            self.in_order = false;
++            self.map.swap_remove_index(index)
++        }
++        .unwrap();
++        (k.0, v.value)
++    }
++
++    fn add(&mut self, key: AvmString<'gc>, value: V) {
++        if self.map.is_empty() {
++            (self.next, self.in_order) = (0, true);
++        }
++        if self.next == u32::MAX {
++            self.sort();
++            for (number, v) in self.map.values_mut().enumerate() {
++                v.number = number as u32;
+             }
++            self.next = self.map.len() as u32;
++        }
++        let number = self.next;
++        self.next += 1;
++        self.map.insert(PropertyName(key), Numbered { value, number });
++    }
++
++    fn sort(&mut self) {
++        if !self.in_order {
++            self.map.sort_unstable_by(|_, a, _, b| a.number.cmp(&b.number));
++            self.in_order = true;
+         }
+     }
+ 
+     /// Gets the value for the specified property.
+     pub fn get<T: Name>(&self, key: T, case_sensitive: bool) -> Option<&V> {
+         if case_sensitive {
+-            self.0.get(&CaseSensitive(&key))
++            self.map.get(&CaseSensitive(&key))
+         } else {
+-            self.0.get(&CaseInsensitive(&key))
++            self.map.get(&CaseInsensitive(&key))
+         }
++        .map(|v| &v.value)
+     }
+ 
+     /// Gets a mutable reference to the value for the specified property.
+     pub fn get_mut<T: Name>(&mut self, key: T, case_sensitive: bool) -> Option<&mut V> {
+         if case_sensitive {
+-            self.0.get_mut(&CaseSensitive(&key))
++            self.map.get_mut(&CaseSensitive(&key))
+         } else {
+-            self.0.get_mut(&CaseInsensitive(&key))
++            self.map.get_mut(&CaseInsensitive(&key))
+         }
++        .map(|v| &mut v.value)
+     }
+ 
+     /// Gets a value by index, based on insertion order.
+     pub fn get_index(&self, index: usize) -> Option<&V> {
+-        self.0.get_index(index).map(|(_, v)| v)
++        // Only for native objects, which never lose a property.
++        debug_assert!(self.in_order);
++        self.map.get_index(index).map(|(_, v)| &v.value)
+     }
+ 
+     pub fn insert(&mut self, key: AvmString<'gc>, value: V, case_sensitive: bool) -> Option<V> {
+@@ -156,21 +212,27 @@ impl<'gc, V> PropertyMap<'gc, V> {
+ 
+     /// Returns the value tuples in Flash's iteration order (most recently added first).
+     pub fn iter(&self) -> impl Iterator<Item = (AvmString<'gc>, &V)> {
+-        self.0.iter().rev().map(|(k, v)| (k.0, v))
++        let order = (!self.in_order).then(|| {
++            let mut order: Vec<_> = (0..self.map.len()).collect();
++            order.sort_unstable_by_key(|i| self.map[*i].number);
++            order
++        });
++        (0..self.map.len()).rev().map(move |i| {
++            let i = order.as_ref().map_or(i, |o| o[i]);
++            let (k, v) = self.map.get_index(i).unwrap();
++            (k.0, &v.value)
++        })
+     }
+ 
+     /// Returns the key-value tuples in Flash's iteration order (most recently added first).
+     pub fn iter_mut(&mut self) -> impl Iterator<Item = (AvmString<'gc>, &mut V)> {
+-        self.0.iter_mut().rev().map(|(k, v)| (k.0, v))
++        self.sort();
++        self.map.iter_mut().rev().map(|(k, v)| (k.0, &mut v.value))
+     }
+ 
+     pub fn remove<T: Name>(&mut self, key: T, case_sensitive: bool) -> Option<V> {
+-        // Note that we must use shift_remove to maintain order in case this object is enumerated.
+-        if case_sensitive {
+-            self.0.shift_remove(&CaseSensitive(&key))
+-        } else {
+-            self.0.shift_remove(&CaseInsensitive(&key))
+-        }
++        let index = self.index_of(&key, case_sensitive)?;
++        Some(self.remove_at(index).1)
+     }
+ }
+ 
+@@ -180,37 +242,36 @@ pub enum Entry<'gc, 'a, V> {
+ }
+ 
+ pub struct OccupiedEntry<'gc, 'a, V> {
+-    map: &'a mut FnvIndexMap<PropertyName<'gc>, V>,
++    map: &'a mut PropertyMap<'gc, V>,
+     index: usize,
+ }
+ 
+ impl<'gc, V> OccupiedEntry<'gc, '_, V> {
+     pub fn remove_entry(&mut self) -> (AvmString<'gc>, V) {
+-        let (k, v) = self.map.shift_remove_index(self.index).unwrap();
+-        (k.0, v)
++        self.map.remove_at(self.index)
+     }
+ 
+     pub fn get(&self) -> &V {
+-        self.map.get_index(self.index).unwrap().1
++        &self.map.map[self.index].value
+     }
+ 
+     pub fn get_mut(&mut self) -> &mut V {
+-        self.map.get_index_mut(self.index).unwrap().1
++        &mut self.map.map[self.index].value
+     }
+ 
+     pub fn insert(self, value: V) -> V {
+-        std::mem::replace(self.map.get_index_mut(self.index).unwrap().1, value)
++        std::mem::replace(&mut self.map.map[self.index].value, value)
+     }
+ }
+ 
+ pub struct VacantEntry<'gc, 'a, V> {
+-    map: &'a mut FnvIndexMap<PropertyName<'gc>, V>,
++    map: &'a mut PropertyMap<'gc, V>,
+     key: AvmString<'gc>,
+ }
+ 
+ impl<V> VacantEntry<'_, '_, V> {
+     pub fn insert(self, value: V) {
+-        self.map.insert(PropertyName(self.key), value);
++        self.map.add(self.key, value);
+     }
+ }
+ 

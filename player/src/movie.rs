@@ -126,7 +126,14 @@ fn movie_on_page(page: &str, at: &Url, site: &Site, depth: u32) -> Option<(Url, 
     None
 }
 
-fn open_zip(path: &Path) -> Result<(Url, Vec<u8>, Site), String> {
+/// The MiSTer menu shows a ZIP as a folder, so what it hands over can be a file
+/// inside one: `Game.zip/content/<host>/game.swf`.
+fn inside(path: &Path) -> Option<(&Path, String)> {
+    let zip = path.ancestors().skip(1).find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) && p.is_file())?;
+    Some((zip, path.strip_prefix(zip).ok()?.to_string_lossy().replace('\\', "/")))
+}
+
+fn open_zip(path: &Path, wanted: Option<&str>) -> Result<(Url, Vec<u8>, Site), String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut archive = Archive::new(BufReader::new(file)).map_err(|_| "it is not a ZIP, or it is damaged")?;
 
@@ -157,6 +164,15 @@ fn open_zip(path: &Path) -> Result<(Url, Vec<u8>, Site), String> {
         names = names.into_iter().map(|(n, i)| (format!("content/localhost/{n}"), i)).collect();
     }
     let site = Site::Zip { archive: Mutex::new(archive), names };
+    if let Some(name) = wanted {
+        let name = name.strip_prefix("content/").map_or_else(|| format!("localhost/{name}"), String::from);
+        let url = Url::parse(&format!("http://{}", name.replace('%', "%25").replace('#', "%23").replace('?', "%3F")));
+        let url = url.map_err(|e| e.to_string())?;
+        // The one the ZIP starts with may come with more in its address.
+        let url = start.filter(|s| key(s) == key(&url)).unwrap_or(url);
+        let swf = site.read(&url).ok_or("this file in the ZIP cannot be read")?;
+        return Ok((url, swf, site));
+    }
     if let Some(url) = &start
         && let Some(data) = site.read(url)
     {
@@ -174,17 +190,32 @@ fn open_zip(path: &Path) -> Result<(Url, Vec<u8>, Site), String> {
 
 impl Movie {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let name = path.file_stem().ok_or("no file name")?.to_string_lossy().into_owned();
+        let stem = |p: &Path| p.file_stem().map(|n| n.to_string_lossy().into_owned()).ok_or("no file name");
+        if let Some((zip, wanted)) = inside(path) {
+            let usual = Self::open(zip);
+            let (url, swf, site) = open_zip(zip, Some(&wanted))?;
+            // Another version than the ZIP's own keeps its own saves.
+            let name = match usual {
+                Ok(m) if m.swf == swf => m.name,
+                _ => format!("{} - {}", stem(zip)?, stem(path)?),
+            };
+            return Self::of(name, url, swf, std::fs::metadata(zip).map_err(|e| e.to_string())?.len(), site);
+        }
+        let name = stem(path)?;
         let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
         let zip = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
         let (url, swf, site) = if zip {
-            open_zip(path)?
+            open_zip(path, None)?
         } else {
             let path = path.canonicalize().map_err(|e| e.to_string())?;
             let url = Url::from_file_path(&path).map_err(|()| "bad path")?;
             let swf = std::fs::read(&path).map_err(|e| e.to_string())?;
             (url, swf, Site::Folder(path.parent().unwrap_or(Path::new("/")).into()))
         };
+        Self::of(name, url, swf, size, site)
+    }
+
+    fn of(name: String, url: Url, swf: Vec<u8>, size: u64, site: Site) -> Result<Self, String> {
         if !is_swf(&swf) {
             return Err("this is not a Flash movie".into());
         }
@@ -232,6 +263,23 @@ mod tests {
         std::fs::remove_file(p).unwrap();
         let p = zip(&[("readme.txt", b"x")], "", "none");
         assert!(Movie::open(&p).is_err());
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn plays_a_pick_from_inside_a_zip() {
+        let p = zip(&[("content/a.com/x/Big Game.swf", b"FWS1"), ("content/b.com/hack 100%.swf", b"FWS2"),
+            ("content/b.com/a.txt", b"hi")], "http://a.com/x/Big%20Game.swf?level=2", "in");
+        let own = Movie::open(&p).unwrap();
+        let m = Movie::open(&p.join("content/a.com/x/Big Game.swf")).unwrap();
+        assert_eq!((&m.name, &m.url, &m.id), (&own.name, &own.url, &own.id));
+        let m = Movie::open(&p.join("content/b.com/hack 100%.swf")).unwrap();
+        assert_eq!((&m.swf[..], m.name), (&b"FWS2"[..], format!("{} - hack 100%", own.name)));
+        assert_eq!(m.site.read(&m.url.join("a.txt").unwrap()).unwrap(), b"hi");
+        assert!(Movie::open(&p.join("content/b.com/no.swf")).is_err());
+        std::fs::remove_file(p).unwrap();
+        let p = zip(&[("sub/game.swf", b"FWS3")], "", "in2");
+        assert_eq!(Movie::open(&p.join("sub/game.swf")).unwrap().swf, b"FWS3");
         std::fs::remove_file(p).unwrap();
     }
 

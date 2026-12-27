@@ -3,6 +3,8 @@
 use naga_agal::{Filter, SamplerConfig, Wrapping};
 use ruffle_render::backend::{Context3DTextureFilter, Context3DTextureFormat, Context3DWrapMode, Texture};
 use std::cell::{Ref, RefCell};
+use std::collections::BTreeMap;
+use std::rc::Rc;
 
 #[derive(Debug)]
 pub enum Texels {
@@ -18,6 +20,21 @@ pub struct TextureData {
     dxt5: bool,
     /// Every layer (a cube has six), four values to a texel.
     pub texels: RefCell<Texels>,
+    /// The first layer made smaller: halved so many times across and down.
+    small: RefCell<BTreeMap<[u8; 2], Rc<Small>>>,
+}
+
+#[derive(Debug)]
+struct Small {
+    width: u32,
+    height: u32,
+    texels: Vec<u32>,
+}
+
+/// The average of two pixels.
+#[inline(always)]
+fn middle(a: u32, b: u32) -> u32 {
+    (a | b) - (((a ^ b) & 0xFEFE_FEFE) >> 1)
 }
 
 impl Texture for TextureData {
@@ -41,7 +58,52 @@ impl TextureData {
             height,
             dxt5: matches!(format, Context3DTextureFormat::CompressedAlpha),
             texels: RefCell::new(texels),
+            small: RefCell::default(),
         }
+    }
+
+    /// Its contents changed.
+    pub fn changed(&self) {
+        self.small.borrow_mut().clear();
+    }
+
+    /// The first layer halved so many times across and down, as far as it goes.
+    fn small(&self, times: [u8; 2]) -> Option<Rc<Small>> {
+        if let Some(small) = self.small.borrow().get(&times) {
+            return Some(small.clone());
+        }
+        // From the one a step larger.
+        let down = times[1] > 0;
+        let before = if down { [times[0], times[1] - 1] } else { [times[0].checked_sub(1)?, 0] };
+        let halve = |t: &[u32], width: u32, height: u32| {
+            if t.len() < (width * height) as usize || (if down { height } else { width }) < 2 {
+                return Small { width, height, texels: t.to_vec() };
+            }
+            let w = width as usize;
+            if down {
+                let texels = t.chunks_exact(w * 2).take(height as usize / 2).flat_map(|rows| {
+                    let (a, b) = rows.split_at(w);
+                    a.iter().zip(b).map(|(a, b)| middle(*a, *b))
+                });
+                Small { width, height: height / 2, texels: texels.collect() }
+            } else {
+                let texels = t.chunks_exact(w).take(height as usize).flat_map(|row| {
+                    row.chunks_exact(2).map(|p| middle(p[0], p[1]))
+                });
+                Small { width: width / 2, height, texels: texels.collect() }
+            }
+        };
+        let small = if before == [0, 0] {
+            let texels = self.texels.borrow();
+            let Texels::Bytes(t) = &*texels else { return None };
+            halve(bytemuck::try_cast_slice(t.get(..self.layer_len())?).ok()?, self.width, self.height)
+        } else {
+            let larger = self.small(before)?;
+            halve(&larger.texels, larger.width, larger.height)
+        };
+        let small = Rc::new(small);
+        self.small.borrow_mut().insert(times, small.clone());
+        Some(small)
     }
 
     /// Values in one layer.
@@ -50,6 +112,7 @@ impl TextureData {
     }
 
     pub fn upload(&self, source: &[u8], source_width: u32, source_height: u32, layer: u32) {
+        self.changed();
         let start = self.layer_len() * layer as usize;
         let row = self.width as usize * 4;
         let copied = self.width.min(source_width) as usize * 4;
@@ -138,9 +201,9 @@ fn decode_dxt5(source: &[u8], width: usize, height: usize) -> Vec<u8> {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Sampler {
-    repeat_u: bool,
-    repeat_v: bool,
-    linear: bool,
+    pub repeat_u: bool,
+    pub repeat_v: bool,
+    pub linear: bool,
 }
 
 impl From<SamplerConfig> for Sampler {
@@ -165,11 +228,28 @@ impl Sampler {
 
 /// A texture bound for a draw.
 pub struct TextureView<'a> {
+    source: &'a TextureData,
     texels: Ref<'a, Texels>,
+    /// A smaller version to use instead.
+    small: Option<Rc<Small>>,
     width: i32,
     height: i32,
     layer_len: usize,
-    sampler: Sampler,
+    pub sampler: Sampler,
+}
+
+/// One size of a texture.
+pub struct Level<'a> {
+    whole: &'a [u32],
+    small: Option<Rc<Small>>,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Level<'_> {
+    pub fn texels(&self) -> &[u32] {
+        self.small.as_ref().map_or(self.whole, |s| &s.texels)
+    }
 }
 
 /// Texel positions either side of a coordinate, and how far between them
@@ -209,12 +289,38 @@ impl<'a> TextureView<'a> {
             return None;
         }
         Some(Self {
+            source: texture,
+            small: None,
             texels: texture.texels.try_borrow().ok()?,
             width: texture.width as i32,
             height: texture.height as i32,
             layer_len: texture.layer_len(),
             sampler,
         })
+    }
+
+    /// Read a version halved so many times across and down.
+    pub fn shrink(&mut self, times: [u8; 2]) {
+        if times != [0, 0] && let Some(small) = self.source.small(times) {
+            (self.width, self.height) = (small.width as i32, small.height as i32);
+            self.small = Some(small);
+        }
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.source.width, self.source.height)
+    }
+
+    /// Packed texels of the first layer, halved so many times; none if they
+    /// are not bytes.
+    pub fn level(&self, times: [u8; 2]) -> Option<Level<'_>> {
+        if times != [0, 0] {
+            let small = self.source.small(times)?;
+            return Some(Level { whole: &[], width: small.width as i32, height: small.height as i32, small: Some(small) });
+        }
+        let Texels::Bytes(t) = &*self.texels else { return None };
+        let whole = bytemuck::try_cast_slice(t.get(..self.layer_len)?).ok()?;
+        Some(Level { whole, small: None, width: self.source.width as i32, height: self.source.height as i32 })
     }
 
     pub fn flat(&self, u: f32, v: f32) -> [f32; 4] {
@@ -247,6 +353,9 @@ impl<'a> TextureView<'a> {
             Texels::Bytes(t) => {
                 let get = |x, y| -> [u32; 4] {
                     let i = at(x, y);
+                    if let Some(small) = &self.small {
+                        return small.texels.get(i / 4).map_or([0; 4], |p| p.to_le_bytes().map(u32::from));
+                    }
                     t.get(i..i + 4).map_or([0; 4], |p| [p[0], p[1], p[2], p[3]].map(u32::from))
                 };
                 if fx == 0 && fy == 0 {

@@ -109,6 +109,18 @@ drawing; when it is far behind, steps are dropped and it runs slower.
 - Card: saving, logging and looking for a new pick. The SD card can stand
   still for seconds, and the movie must not.
 
+### Controls
+
+- `input.rs` turns pads, keyboard and mouse into Flash's events; `controls.txt`
+  beside a movie's saves holds what the player changed, `games.rs` what is
+  different for games we know.
+- `games.rs` can also move a slider's handle with a stick and click a fixed
+  place with a button, which makes a mouse game a pad game. It looks at the
+  stage, not at the clock, so recordings stay exact.
+- The MiSTer menu shows a ZIP as a folder. A movie picked inside one starts from
+  there, with the rest of the ZIP as its web site, and has its own saves unless
+  it is the movie the ZIP starts with anyway.
+
 ## 4. CPU renderer
 
 - `raster.rs` fills paths on Flash's 4x4 sample grid (1x1 at low quality) with
@@ -116,8 +128,12 @@ drawing; when it is far behind, steps are dropped and it runs slower.
   place in a store of limited size (16 MB at most), since scenery stands still
   and animations go round. That took Madness Interactive's drawing to less
   than a third.
-- Filters, `BitmapData.draw`, Stage3D (AGAL run on the CPU) and Pixel Bender
-  are done in software too.
+- Filters, `BitmapData.draw`, Stage3D and Pixel Bender are done in software too.
+  AGAL runs on the CPU; shaders that only place a flat picture and tint it, as
+  2D engines such as Starling use, are recognised and drawn directly
+  (`flat3d.rs`), about ten times as fast.
+- Smoothed pictures are mixed 64 pixels at a time; only those at a picture's
+  edge are done one by one.
 - Ruffle's own image tests: 281 pass, 103 fail, 10 skipped. In 70 of the 103
   the difference is an edge rounded one pixel or one shade differently, which
   cannot be seen (`tools/reftest/visible.py` sorts them). Most of the rest are
@@ -133,6 +149,9 @@ drawing; when it is far behind, steps are dropped and it runs slower.
 - 0004: a goto in an ActionScript 1 or 2 movie no longer walks the whole stage for ActionScript 3's sake, and children are found by the hash of their name.
 - 0005: pictures of 1 MB and more are unpacked by a background thread as soon as they are read, up to 64 MB ahead. A level's background no longer stops the game when it first appears.
 - 0006: H.264 video, decoded by OpenH264 built from its source.
+- 0007: Perlin noise is made faster, and objects used as keys are listed in the same order on every machine, which recordings need.
+- 0008: the player may look at the stage, for `games.rs`.
+- 0009: taking the first thing off a long list no longer moves all the others in the table of names.
 
 Check a patch with `tools/reftest/scripts.sh` (1,570 script tests; the results must match a build without it).
 

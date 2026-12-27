@@ -21,13 +21,14 @@
 mod agal;
 mod context3d;
 mod filters;
+mod flat3d;
 mod pixel_bender;
 mod raster;
 mod texture3d;
 
 use std::any::Any;
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -66,6 +67,16 @@ const GRADIENT_EXTENT: f32 = 16384.0;
 #[derive(Debug)]
 struct BitmapData {
     pixmap: RefCell<sk::Pixmap>,
+    /// For a Stage3D picture that is kept smaller than the movie made it: the
+    /// size it stands for. And how much it was scaled when last shown.
+    stands_for: Cell<Option<(u32, u32)>>,
+    shown: Cell<Option<(f32, f32)>>,
+}
+
+impl BitmapData {
+    fn new(pixmap: sk::Pixmap) -> Self {
+        Self { pixmap: RefCell::new(pixmap), stands_for: Cell::new(None), shown: Cell::new(None) }
+    }
 }
 
 impl BitmapHandleImpl for BitmapData {}
@@ -569,16 +580,12 @@ impl RenderBackend for TinySkiaRenderBackend {
     fn create_empty_texture(&mut self, width: NonZeroU32, height: NonZeroU32) -> Result<BitmapHandle, Error> {
         let pixmap = sk::Pixmap::new(width.get(), height.get())
             .ok_or_else(|| Error::Unimplemented("texture too large".into()))?;
-        Ok(BitmapHandle(Arc::new(BitmapData {
-            pixmap: RefCell::new(pixmap),
-        })))
+        Ok(BitmapHandle(Arc::new(BitmapData::new(pixmap))))
     }
 
     fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, Error> {
         let pixmap = bitmap_to_pixmap(bitmap);
-        Ok(BitmapHandle(Arc::new(BitmapData {
-            pixmap: RefCell::new(pixmap),
-        })))
+        Ok(BitmapHandle(Arc::new(BitmapData::new(pixmap))))
     }
 
     fn update_texture(&mut self, handle: &BitmapHandle, bitmap: Bitmap<'_>, region: PixelRegion) -> Result<(), Error> {
@@ -710,8 +717,17 @@ impl CommandHandler for TinySkiaRenderBackend {
     }
 
     fn render_stage3d(&mut self, bitmap: BitmapHandle, transform: RuffleTransform) {
+        let mut transform = transform;
         let region = {
-            let pixmap = as_bitmap_data(&bitmap).pixmap.borrow();
+            let data = as_bitmap_data(&bitmap);
+            let pixmap = data.pixmap.borrow();
+            let d = self.device(&transform.matrix);
+            data.shown.set(Some((d.sx.hypot(d.ky), d.kx.hypot(d.sy))));
+            if let Some((width, height)) = data.stands_for.get() {
+                let (x, y) = (width as f32 / pixmap.width() as f32, height as f32 / pixmap.height() as f32);
+                let m = &mut transform.matrix;
+                (m.a, m.b, m.c, m.d) = (m.a * x, m.b * x, m.c * y, m.d * y);
+            }
             PixelRegion::for_whole_size(pixmap.width(), pixmap.height())
         };
         self.render_bitmap(bitmap, transform, false, PixelSnapping::Never, region);

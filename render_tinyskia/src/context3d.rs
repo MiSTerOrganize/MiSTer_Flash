@@ -3,6 +3,7 @@
 
 use crate::BitmapData;
 use crate::agal::{self, CONSTANTS, Program, Reg, TEXTURES};
+use crate::flat3d::{Flat, Place};
 use crate::texture3d::{Sampler, Texels, TextureData, TextureView};
 use naga_agal::AgalError;
 use ruffle_render::backend::{
@@ -13,7 +14,7 @@ use ruffle_render::backend::{
 use ruffle_render::bitmap::BitmapHandle;
 use ruffle_render::error::Error;
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use tiny_skia as sk;
@@ -48,8 +49,8 @@ struct Surface {
     depth: Option<Depth>,
 }
 
-struct Depth {
-    depth: Vec<u32>,
+pub struct Depth {
+    pub depth: Vec<u32>,
     stencil: Vec<u8>,
 }
 
@@ -110,7 +111,7 @@ impl Buffer {
             .expect("a 1x1 pixmap can always be made");
         let (width, height) = (pixmap.width(), pixmap.height());
         Self {
-            handle: BitmapHandle(Arc::new(BitmapData { pixmap: RefCell::new(pixmap) })),
+            handle: BitmapHandle(Arc::new(BitmapData::new(pixmap))),
             surface: Surface::new(width, height, samples, depth),
         }
     }
@@ -123,7 +124,7 @@ struct TextureTarget {
 }
 
 #[derive(Clone, Copy)]
-struct StencilFace {
+pub struct StencilFace {
     compare: Context3DCompareMode,
     fail: Context3DStencilAction,
     depth_fail: Context3DStencilAction,
@@ -138,7 +139,7 @@ impl StencilFace {
         pass: Context3DStencilAction::Keep,
     };
 
-    fn is_ignore(&self) -> bool {
+    pub fn is_ignore(&self) -> bool {
         matches!(self.compare, Context3DCompareMode::Always)
             && matches!(self.fail, Context3DStencilAction::Keep)
             && matches!(self.depth_fail, Context3DStencilAction::Keep)
@@ -147,18 +148,18 @@ impl StencilFace {
 }
 
 /// Settings that stay in force from one draw to the next.
-struct State {
+pub struct State {
     culling: Context3DTriangleFace,
-    color_mask: [bool; 4],
-    depth_write: bool,
-    depth_compare: Context3DCompareMode,
-    stencil_front: StencilFace,
-    stencil_back: StencilFace,
+    pub color_mask: [bool; 4],
+    pub depth_write: bool,
+    pub depth_compare: Context3DCompareMode,
+    pub stencil_front: StencilFace,
+    pub stencil_back: StencilFace,
     stencil_reference: u8,
     stencil_read: u8,
     stencil_write: u8,
-    source_factor: Context3DBlendFactor,
-    dest_factor: Context3DBlendFactor,
+    pub source_factor: Context3DBlendFactor,
+    pub dest_factor: Context3DBlendFactor,
     /// Left, top, right, bottom.
     scissor: Option<[i32; 4]>,
 }
@@ -184,6 +185,13 @@ pub struct CpuContext3D {
     samplers: [Sampler; TEXTURES],
     vertex_constants: Box<[[f32; 4]; CONSTANTS]>,
     fragment_constants: Box<[[f32; 4]; CONSTANTS]>,
+    anti_alias: u32,
+    /// How much the picture is scaled when it is shown. It is drawn at that
+    /// size from the start, which is a fraction of the work.
+    scale: (f32, f32),
+    /// Draw this many more pictures in full, because the movie reads them back.
+    whole: Cell<u32>,
+    line: Vec<u32>,
 }
 
 impl CpuContext3D {
@@ -215,6 +223,40 @@ impl CpuContext3D {
             samplers: [Sampler::default(); TEXTURES],
             vertex_constants: Box::new([[0.0; 4]; CONSTANTS]),
             fragment_constants: Box::new([[0.0; 4]; CONSTANTS]),
+            anti_alias: 0,
+            scale: (1.0, 1.0),
+            whole: Cell::new(0),
+            line: Vec::new(),
+        }
+    }
+
+    /// Before a picture is started: make the back buffer the size it will be
+    /// shown at.
+    fn fit_back(&mut self) {
+        let Some((width, height)) = self.size else { return };
+        if let Some(scale) = super::as_bitmap_data(&self.front.handle).shown.get() {
+            self.scale = scale;
+        }
+        let fit = |size: u32, scale: f32| {
+            // NaN and enlarging keep it as it is.
+            if scale < 0.95 { ((size as f32 * scale).round() as u32).clamp(1, size.max(1)) } else { size.max(1) }
+        };
+        let full = (width.max(1), height.max(1));
+        let wanted = if self.whole.get() > 0 {
+            self.whole.set(self.whole.get() - 1);
+            full
+        } else {
+            (fit(width, self.scale.0), fit(height, self.scale.1))
+        };
+        let data = super::as_bitmap_data(&self.back.handle);
+        let now = (data.pixmap.borrow().width(), data.pixmap.borrow().height());
+        if now != wanted {
+            let samples = sample_count(self.anti_alias);
+            let samples = if wanted == full { samples } else { samples.min(2) };
+            self.back = Buffer::new(wanted.0, wanted.1, samples, self.back.surface.depth.is_some());
+            if wanted != full {
+                super::as_bitmap_data(&self.back.handle).stands_for.set(Some(full));
+            }
         }
     }
 
@@ -227,6 +269,7 @@ impl CpuContext3D {
     /// Finish drawing to a texture and go back to the back buffer.
     fn leave_texture(&mut self) {
         if let Some(target) = self.target.take() {
+            target.texture.changed();
             let len = target.texture.layer_len();
             if let Texels::Bytes(texels) = &mut *target.texture.texels.borrow_mut() {
                 if let Some(layer) = texels.get_mut(len * target.layer as usize..) {
@@ -252,16 +295,18 @@ impl CpuContext3D {
                 Texels::Bytes(t) => Colors::Bytes(t.get_mut(start..).unwrap_or(&mut [])),
             };
             draw(
-                &mut Target { width, height, samples, colors, depth: target.surface.depth.as_mut() },
+                &mut Target { width, height, full: (width, height), samples, colors, depth: target.surface.depth.as_mut() },
                 &self.state,
             );
         } else {
-            let mut pixmap = super::as_bitmap_data(&self.back.handle).pixmap.borrow_mut();
+            let data = super::as_bitmap_data(&self.back.handle);
+            let mut pixmap = data.pixmap.borrow_mut();
             let (width, height) = (pixmap.width(), pixmap.height());
+            let full = data.stands_for.get().unwrap_or((width, height));
             let surface = &mut self.back.surface;
             let samples = surface.samples;
             let colors = Colors::Bytes(if samples > 1 { &mut surface.colors } else { pixmap.data_mut() });
-            draw(&mut Target { width, height, samples, colors, depth: surface.depth.as_mut() }, &self.state);
+            draw(&mut Target { width, height, full, samples, colors, depth: surface.depth.as_mut() }, &self.state);
         }
     }
 
@@ -285,6 +330,17 @@ impl CpuContext3D {
         }
         let bound = self.textures.clone();
         let mut views: [Option<TextureView<'_>>; TEXTURES] = std::array::from_fn(|_| None);
+        // On a smaller picture, textures shrink too.
+        let mut shrink = [0, 0];
+        if self.target.is_none() {
+            let data = super::as_bitmap_data(&self.back.handle);
+            if let Some((width, height)) = data.stands_for.get() {
+                let pixmap = data.pixmap.borrow();
+                let halves = |full: u32, now: u32| u8::try_from((full / now.max(1)).max(1).ilog2()).unwrap_or(0).min(3);
+                shrink = [halves(width, pixmap.width()), halves(height, pixmap.height())];
+            }
+        }
+        let shrunk = self.target.is_none() && super::as_bitmap_data(&self.back.handle).stands_for.get().is_some();
         for i in 0..TEXTURES {
             if fs.textures & 1 << i != 0 {
                 views[i] = bound[i].as_ref().and_then(|t| TextureView::new(t, self.samplers[i]));
@@ -306,13 +362,34 @@ impl CpuContext3D {
 
         let (vertices, slots) = self.shade_vertices(vs, &indices, &wanted);
         let mut file = fs.file(&self.fragment_constants);
+        let mut line = std::mem::take(&mut self.line);
         self.with_target(|target, state| {
-            let mut raster = Rasterizer { target, state, program: fs, file: &mut file, views: &views, wanted: &wanted };
+            let mut flat = None;
+            if target.samples == 1 && let Some(simple) = &fs.simple {
+                flat = Flat::new(simple, &file, &wanted, state, target.depth.is_some());
+            }
+            if flat.is_none() {
+                for view in views.iter_mut().flatten() {
+                    view.shrink(shrink);
+                }
+            }
+            let mut raster = Rasterizer {
+                target,
+                state,
+                program: fs,
+                file: &mut file,
+                views: &views,
+                wanted: &wanted,
+                flat: flat.as_ref(),
+                shrunk,
+                line: &mut line,
+            };
             for t in indices.chunks_exact(3) {
                 let [a, b, c] = [t[0], t[1], t[2]].map(|i| &vertices[slots[usize::from(i)] as usize]);
                 raster.clip(a, b, c);
             }
         });
+        self.line = line;
     }
 
     /// Run the vertex program on each vertex the indices use. Returns the
@@ -395,7 +472,23 @@ impl Context3D for CpuContext3D {
     fn back_buffer_handle(&self) -> Option<BitmapHandle> {
         self.size.map(|_| {
             self.resolve_back();
-            self.back.handle.clone()
+            let data = super::as_bitmap_data(&self.back.handle);
+            self.whole.set(120);
+            let Some((width, height)) = data.stands_for.get() else {
+                return self.back.handle.clone();
+            };
+            // The movie wants all of it. The next ones will be; make do now.
+            let small = data.pixmap.borrow();
+            let mut all = sk::Pixmap::new(width, height).expect("the size was fine before");
+            let from: &[u32] = bytemuck::cast_slice(small.data());
+            let to: &mut [u32] = bytemuck::cast_slice_mut(all.data_mut());
+            for (y, row) in to.chunks_exact_mut(width as usize).enumerate() {
+                let line = &from[y * small.height() as usize / height as usize * small.width() as usize..];
+                for (x, p) in row.iter_mut().enumerate() {
+                    *p = line[x * small.width() as usize / width as usize];
+                }
+            }
+            BitmapHandle(Arc::new(BitmapData::new(all)))
         })
     }
 
@@ -476,11 +569,16 @@ impl Context3D for CpuContext3D {
         match command {
             Context3DCommand::Clear { red, green, blue, alpha, depth, stencil, mask } => {
                 let color = [red, green, blue, alpha].map(|v| v as f32);
+                let depth_too = self.back.surface.depth.is_none() || mask & CLEAR_DEPTH != 0;
+                if !self.cleared && self.target.is_none() && mask & CLEAR_COLOR != 0 && depth_too {
+                    self.fit_back();
+                }
                 self.with_target(|target, _| target.clear(color, depth as f32, stencil as u8, mask));
                 self.cleared = true;
             }
             Context3DCommand::ConfigureBackBuffer { width, height, anti_alias, depth_and_stencil, .. } => {
                 self.leave_texture();
+                self.anti_alias = anti_alias;
                 let samples = sample_count(anti_alias);
                 self.back = Buffer::new(width, height, samples, depth_and_stencil);
                 self.front = Buffer::new(width, height, samples, depth_and_stencil);
@@ -636,17 +734,19 @@ fn write_at(dest: &mut [u8], start: usize, data: &[u8]) {
 // Drawing
 // ---------------------------------------------------------------------------
 
-enum Colors<'a> {
+pub enum Colors<'a> {
     Bytes(&'a mut [u8]),
     Floats(&'a mut [f32]),
 }
 
-struct Target<'a> {
-    width: u32,
+pub struct Target<'a> {
+    pub width: u32,
     height: u32,
+    /// The size it stands for.
+    full: (u32, u32),
     samples: usize,
-    colors: Colors<'a>,
-    depth: Option<&'a mut Depth>,
+    pub colors: Colors<'a>,
+    pub depth: Option<&'a mut Depth>,
 }
 
 impl Target<'_> {
@@ -676,7 +776,7 @@ fn to_byte(v: f32) -> u8 {
     (v * 255.0 + 0.5) as u8
 }
 
-fn to_depth(v: f32) -> u32 {
+pub fn to_depth(v: f32) -> u32 {
     (v.clamp(0.0, 1.0) * DEPTH_MAX) as u32
 }
 
@@ -712,10 +812,10 @@ fn factor(f: Context3DBlendFactor, s: &[f32; 4], d: &[f32; 4]) -> [f32; 4] {
 const MAX_VARYINGS: usize = agal::VARYINGS as usize * 4;
 
 #[derive(Clone)]
-struct Vertex {
+pub struct Vertex {
     /// In clip space.
     position: [f32; 4],
-    varyings: [f32; MAX_VARYINGS],
+    pub varyings: [f32; MAX_VARYINGS],
 }
 
 impl Vertex {
@@ -752,21 +852,26 @@ const PLANES: usize = 7;
 
 /// A value that changes evenly across a triangle.
 #[derive(Clone, Copy, Default)]
-struct Slope {
+pub struct Slope {
     /// At the triangle's origin.
-    at: f32,
-    dx: f32,
-    dy: f32,
+    pub at: f32,
+    pub dx: f32,
+    pub dy: f32,
 }
 
-struct Rasterizer<'a, 'b> {
-    target: &'a mut Target<'b>,
+pub struct Rasterizer<'a, 'b> {
+    pub target: &'a mut Target<'b>,
     state: &'a State,
     program: &'a Program,
     file: &'a mut [Reg],
-    views: &'a [Option<TextureView<'a>>; TEXTURES],
+    pub views: &'a [Option<TextureView<'a>>; TEXTURES],
     /// The register and component each interpolated value goes to.
     wanted: &'a [(usize, usize)],
+    /// The quick way, if this draw is simple enough.
+    flat: Option<&'a Flat<'a>>,
+    /// The picture is smaller than the movie thinks.
+    pub shrunk: bool,
+    pub line: &'a mut Vec<u32>,
 }
 
 impl Rasterizer<'_, '_> {
@@ -843,8 +948,13 @@ impl Rasterizer<'_, '_> {
         let mut clip = [0, 0, self.target.width as i32, self.target.height as i32];
         if let Some(s) = self.state.scissor {
             // As in Ruffle, a rectangle that does not fit is no rectangle.
-            if s[0] >= 0 && s[1] >= 0 && s[2] <= clip[2] && s[3] <= clip[3] && s[0] < s[2] && s[1] < s[3] {
-                clip = s;
+            let full = [self.target.full.0 as i32, self.target.full.1 as i32];
+            if s[0] >= 0 && s[1] >= 0 && s[2] <= full[0] && s[3] <= full[1] && s[0] < s[2] && s[1] < s[3] {
+                let fit = |v: i32, i: usize| {
+                    let (v, now, full) = (i64::from(v), i64::from(clip[i + 2]), i64::from(full[i]));
+                    ((v * now * 2 + full) / (full * 2)) as i32
+                };
+                clip = [fit(s[0], 0), fit(s[1], 1), fit(s[2], 0), fit(s[3], 1)];
             }
         }
         let min = |f: fn(&(i64, i64)) -> i64| p.iter().map(f).min().unwrap_or(0);
@@ -892,6 +1002,19 @@ impl Rasterizer<'_, '_> {
         let inverse = v.map(|v| 1.0 / v.position[3]);
         let depth = slope([0, 1, 2].map(|i| v[i].position[2] * inverse[i]));
         let flat = inverse[0] == inverse[1] && inverse[1] == inverse[2];
+        if flat && let Some(simple) = self.flat {
+            let place = Place {
+                edge,
+                part: [left, top, right, bottom],
+                origin,
+                depth,
+                slope: &slope,
+                corners: v,
+            };
+            if self.flat(simple, &place) {
+                return;
+            }
+        }
         let w = slope(inverse);
         let mut slopes = [Slope::default(); MAX_VARYINGS];
         for (k, s) in slopes[..self.wanted.len()].iter_mut().enumerate() {

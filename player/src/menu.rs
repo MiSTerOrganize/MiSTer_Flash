@@ -1,7 +1,7 @@
 //! The pause menu. The movie stands still while it is open, so nothing done in
 //! it can reach a recording.
 
-use crate::input::{Action, BUTTONS, Controls, Raw, pad};
+use crate::input::{Action, BUTTONS, Controls, Raw, SPEEDS, pad};
 use crate::osd::{BLACK, CELL, Canvas, GREY, WHITE, YELLOW};
 use crate::take::SLOTS;
 
@@ -33,6 +33,8 @@ pub struct State {
     pub slot: u32,
     pub used: [bool; SLOTS as usize],
     pub controls: Controls,
+    /// What they are until changed.
+    pub usual: Controls,
 }
 
 pub const QUALITIES: [&str; 2] = ["Low", "High"];
@@ -88,9 +90,10 @@ impl Menu {
             ]),
             Screen::Controls => {
                 rows.push(format!("Pad     {}", self.player + 1));
-                for (name, action) in BUTTONS.iter().zip(s.controls.0[self.player]) {
+                for (name, action) in BUTTONS.iter().zip(s.controls.keys[self.player]) {
                     rows.push(format!("{name:<7} {}", action.name()));
                 }
+                rows.push(format!("Pointer {}", SPEEDS[usize::from(s.controls.speed)]));
                 rows.extend(["Reset to Default".into(), "Back".into()]);
             }
             Screen::Recording => match s.mode {
@@ -209,10 +212,13 @@ impl Menu {
             (Screen::Options, 1) => s.quality = (i32::from(s.quality) + by).clamp(0, 1) as u8,
             (Screen::Options, 2) => s.fps = !s.fps,
             (Screen::Controls, 0) => self.player ^= 1,
-            (Screen::Controls, 1..=11) if locked => return Outcome::Refused,
+            (Screen::Controls, 1..=12) if locked => return Outcome::Refused,
             (Screen::Controls, row @ 1..=11) => {
-                let action: &mut Action = &mut s.controls.0[self.player][row - 1];
+                let action: &mut Action = &mut s.controls.keys[self.player][row - 1];
                 *action = action.step(by);
+            }
+            (Screen::Controls, 12) => {
+                s.controls.speed = (i32::from(s.controls.speed) + by).rem_euclid(SPEEDS.len() as i32) as u8;
             }
             (Screen::Recording, 0) if s.mode == Mode::Idle => {
                 s.slot = (s.slot as i32 - 1 + by).rem_euclid(SLOTS as i32) as u32 + 1;
@@ -239,9 +245,12 @@ impl Menu {
             (Screen::Options, 0) => {}
             (Screen::Options, 1) if s.mode == Mode::Idle && s.quality == 1 => s.quality = 0,
             (Screen::Options, _) => return self.change(1, s),
-            (Screen::Controls, 12) if s.mode != Mode::Idle => return Outcome::Refused,
-            (Screen::Controls, 12) => s.controls.0[self.player] = Controls::default().0[self.player],
-            (Screen::Controls, 13) => return self.up_a_screen(),
+            (Screen::Controls, 13) if s.mode != Mode::Idle => return Outcome::Refused,
+            (Screen::Controls, 13) => {
+                s.controls.keys[self.player] = s.usual.keys[self.player];
+                s.controls.speed = s.usual.speed;
+            }
+            (Screen::Controls, 14) => return self.up_a_screen(),
             (Screen::Controls, _) => return self.change(1, s),
             (Screen::Recording, row) => match (s.mode, row) {
                 (Mode::Idle, 0) => {}
@@ -262,7 +271,7 @@ mod tests {
     use super::*;
 
     fn state(mode: Mode) -> State {
-        State { mode, volume: 100, fps: false, quality: 1, slot: 1, used: [false; 8], controls: Controls::default() }
+        State { mode, volume: 100, fps: false, quality: 1, slot: 1, used: [false; 8], controls: Controls::default(), usual: Controls::default() }
     }
 
     /// Presses buttons one after another; returns the last outcome.

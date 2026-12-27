@@ -5,6 +5,7 @@
 //!   `60 + A`         press a pad button (`2A` for the second pad)
 //!   `65 - A`         let go of it
 //!   `70 mouse 10 -5` move the mouse; `70 click 1` / `72 click 0`
+//!   `75 stick 0 0 127 0`  hold the left and right stick there, x and y
 //!   `80 key 29`      press a PS/2 key (hex); `82 key -29` let go
 //!   `90 play`        Play Replay in the MiSTer menu
 //!   `95 lag 4`       the next picture takes this long
@@ -98,6 +99,7 @@ impl Fake {
                     if sign == "+" { s.raw.pads[pad] |= bit } else { s.raw.pads[pad] &= !bit }
                 }
                 ["mouse", x, y] => s.raw.mouse = [x, y].map(|v| v.parse().unwrap()),
+                ["stick", x, y, rx, ry] => s.raw.sticks = [x, y, rx, ry].map(|v| v.parse().unwrap()),
                 ["click", b] => s.raw.buttons = b.parse().unwrap(),
                 ["quick", "click"] => link.fake_tap(2, 1),
                 ["quick", name] => link.fake_tap(0, 1 << BUTTONS.iter().position(|b| *b == name).expect("button name")),

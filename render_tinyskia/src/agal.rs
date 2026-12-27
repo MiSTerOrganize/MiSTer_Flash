@@ -206,9 +206,102 @@ pub struct Program {
     pub samplers: [Option<Sampler>; TEXTURES],
     pub textures: u8,
     pub kills: bool,
+    /// Set when all it does is multiply a texture and colours.
+    pub simple: Option<Simple>,
+}
+
+/// One component of a register that is a constant or interpolated.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Factor {
+    pub slot: u16,
+    pub component: u8,
+}
+
+impl Factor {
+    pub fn is_varying(self) -> bool {
+        (VARYING_SLOT..ATTRIBUTE_SLOT).contains(&self.slot)
+    }
+}
+
+/// A fragment program whose result is a texture times colours, or colours only.
+#[derive(Debug)]
+pub struct Simple {
+    /// Which texture, and what its coordinates are.
+    pub texture: Option<(u8, [Factor; 2])>,
+    /// What each channel is multiplied by.
+    pub factors: [Vec<Factor>; 4],
+}
+
+/// What a component of a register holds while working out the above.
+#[derive(Clone, Default)]
+struct Term {
+    texture: Option<(u8, [Factor; 2], u8)>,
+    factors: Vec<Factor>,
 }
 
 impl Program {
+    fn simplify(&self) -> Option<Simple> {
+        let mut file: Vec<[Option<Term>; 4]> = vec![Default::default(); usize::from(TEMPS)];
+        let mut out: [Option<Term>; 4] = Default::default();
+        for op in &self.ops {
+            if op.a.indirect.is_some() || op.b.indirect.is_some() {
+                return None;
+            }
+            let read = |o: &Operand, c: usize| {
+                let (slot, component) = (o.rows[0], o.swizzle[c]);
+                if slot < TEMPS {
+                    file[usize::from(slot)][usize::from(component)].clone()
+                } else {
+                    Some(Term { texture: None, factors: vec![Factor { slot, component }] })
+                }
+            };
+            let mut result: [Option<Term>; 4] = Default::default();
+            for c in (0..4).filter(|c| op.mask & 1 << c != 0) {
+                result[c] = Some(match op.code {
+                    // The result is clamped in the end either way.
+                    Code::Mov | Code::Sat => read(&op.a, c)?,
+                    Code::Mul => {
+                        let (mut a, b) = (read(&op.a, c)?, read(&op.b, c)?);
+                        if a.texture.is_some() && b.texture.is_some() {
+                            return None;
+                        }
+                        a.texture = a.texture.or(b.texture);
+                        a.factors.extend(b.factors);
+                        a
+                    }
+                    Code::Tex if !op.cube && op.mask.count_ones() > 1 => {
+                        let mut at = [Factor { slot: 0, component: 0 }; 2];
+                        for (i, at) in at.iter_mut().enumerate() {
+                            let term = read(&op.a, i)?;
+                            let [one] = term.factors[..] else { return None };
+                            if term.texture.is_some() || !one.is_varying() {
+                                return None;
+                            }
+                            *at = one;
+                        }
+                        Term { texture: Some((op.texture, at, c as u8)), factors: Vec::new() }
+                    }
+                    _ => return None,
+                });
+            }
+            let dest = if op.dest == OUTPUT_SLOT { &mut out } else { file.get_mut(usize::from(op.dest))? };
+            for (d, r) in dest.iter_mut().zip(result) {
+                if r.is_some() {
+                    *d = r;
+                }
+            }
+        }
+        let [Some(a), Some(b), Some(c), Some(d)] = out else { return None };
+        let terms = [a, b, c, d];
+        let texture = terms[0].texture.map(|(t, at, _)| (t, at));
+        for (i, term) in terms.iter().enumerate() {
+            if term.texture != texture.map(|(t, at)| (t, at, i as u8)) {
+                return None;
+            }
+        }
+        Some(Simple { texture, factors: terms.map(|t| t.factors) })
+    }
+
     pub fn new(bytecode: &[u8]) -> Result<Self, AgalError> {
         // Ruffle's own parser decides what is a valid program, and which error
         // the movie sees when one is not.
@@ -223,6 +316,7 @@ impl Program {
             samplers: samplers.map(|s| s.map(Sampler::from)),
             textures: 0,
             kills: false,
+            simple: None,
         };
         for token in bytecode.get(7..).unwrap_or(&[]).chunks_exact(24) {
             let u32_at = |i: usize| u32::from_le_bytes([token[i], token[i + 1], token[i + 2], token[i + 3]]);
@@ -257,6 +351,7 @@ impl Program {
             p.kills |= code == Code::Kil;
             p.ops.push(op);
         }
+        p.simple = p.simplify();
         Ok(p)
     }
 

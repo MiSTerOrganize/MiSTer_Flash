@@ -1,0 +1,13 @@
+diff --git a/core/src/lib.rs b/core/src/lib.rs
+index e2713e04..65e2ed58 100644
+--- a/core/src/lib.rs
++++ b/core/src/lib.rs
+@@ -6,7 +6,7 @@
+ #![allow(clippy::get_first)]
+ 
+ #[macro_use]
+-mod display_object;
++pub mod display_object;
+ pub use display_object::{StageAlign, StageDisplayState, StageScaleMode};
+ 
+ #[macro_use]

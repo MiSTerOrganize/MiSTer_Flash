@@ -2,6 +2,7 @@
 
 use ruffle_core::events::{MouseButton, MouseWheelDelta, PlayerEvent};
 
+use crate::games::{self, Game, Stick};
 use crate::keys;
 
 /// Pad bits, in the order the core's CONF_STR lists its buttons.
@@ -14,6 +15,8 @@ pub mod pad {
     pub const B: u32 = 1 << 5;
     pub const X: u32 = 1 << 6;
     pub const Y: u32 = 1 << 7;
+    pub const L: u32 = 1 << 8;
+    pub const R: u32 = 1 << 9;
     pub const PAUSE: u32 = 1 << 11;
 }
 
@@ -71,6 +74,8 @@ pub enum Action {
     Key(u8),
     Click,
     RightClick,
+    /// What `games.rs` says; only games in its table have it.
+    Game,
 }
 
 impl Action {
@@ -79,6 +84,7 @@ impl Action {
             Action::None => "None",
             Action::Click => "Click",
             Action::RightClick => "Right Click",
+            Action::Game => "Game",
             Action::Key(k) => keys::KEYS[usize::from(k)].name,
         }
     }
@@ -88,6 +94,7 @@ impl Action {
             "None" => Action::None,
             "Click" => Action::Click,
             "Right Click" => Action::RightClick,
+            "Game" => Action::Game,
             _ => Action::Key(keys::by_name(name)?),
         })
     }
@@ -96,7 +103,7 @@ impl Action {
     pub fn step(self, by: i32) -> Self {
         let n = keys::KEYS.len() as i32 + 3;
         let at = match self {
-            Action::None => 0,
+            Action::None | Action::Game => 0,
             Action::Click => 1,
             Action::RightClick => 2,
             Action::Key(k) => i32::from(k) + 3,
@@ -114,35 +121,58 @@ impl Action {
 pub const BUTTONS: [&str; 11] =
     ["Right", "Left", "Down", "Up", "A", "B", "X", "Y", "L", "R", "Select"];
 
+pub const SPEEDS: [&str; 3] = ["Slow", "Normal", "Fast"];
+
 #[derive(Clone, Debug, PartialEq)]
-pub struct Controls(pub [[Action; 11]; 2]);
+pub struct Controls {
+    pub keys: [[Action; 11]; 2],
+    /// How fast a stick moves the pointer: one of SPEEDS.
+    pub speed: u8,
+    /// The movie is one that has its own pad controls.
+    pub game: Option<&'static Game>,
+}
 
 impl Default for Controls {
     fn default() -> Self {
         let set = |names: [&str; 11]| names.map(|n| Action::from_name(n).expect("a known key"));
-        Controls([
+        let keys = [
             set(["Right", "Left", "Down", "Up", "Ctrl", "Space", "X", "Z", "Shift", "Click", "Enter"]),
             set(["D", "A", "S", "W", "G", "F", "T", "R", "Q", "E", "Tab"]),
-        ])
+        ];
+        Controls { keys, speed: 1, game: None }
     }
 }
 
 impl Controls {
+    /// What a movie starts with, before anything is changed in the menu.
+    pub fn for_movie(name: &str) -> Self {
+        let game = games::by_name(name);
+        Self { game, ..Self::default() }.changed(game.map_or("", |g| g.controls))
+    }
+
     /// One line per button: `1 A = Space`.
     pub fn to_text(&self) -> String {
         let mut text = String::new();
-        for (p, set) in self.0.iter().enumerate() {
+        for (p, set) in self.keys.iter().enumerate() {
             for (name, action) in BUTTONS.iter().zip(set) {
                 text += &format!("{} {name} = {}\n", p + 1, action.name());
             }
         }
-        text
+        text + &format!("Pointer = {}\n", SPEEDS[usize::from(self.speed)])
     }
 
+    #[cfg(test)]
     pub fn from_text(text: &str) -> Self {
-        let mut controls = Self::default();
+        Self::default().changed(text)
+    }
+
+    /// With the buttons that the text sets.
+    pub fn changed(mut self, text: &str) -> Self {
         for line in text.lines() {
             let Some((button, action)) = line.split_once(" = ") else { continue };
+            if button == "Pointer" {
+                self.speed = SPEEDS.iter().position(|s| *s == action.trim()).map_or(self.speed, |s| s as u8);
+            }
             let Some((player, button)) = button.split_once(' ') else { continue };
             let player = match player {
                 "1" => 0,
@@ -152,10 +182,10 @@ impl Controls {
             if let (Some(b), Some(action)) =
                 (BUTTONS.iter().position(|n| *n == button), Action::from_name(action.trim()))
             {
-                controls.0[player][b] = action;
+                self.keys[player][b] = action;
             }
         }
-        controls
+        self
     }
 }
 
@@ -167,6 +197,9 @@ pub struct Translator {
     actions: Vec<Action>,
     keyboard: Vec<bool>,
     old_buttons: u8,
+    /// Xbox A went down on something that can be clicked.
+    on_button: bool,
+    a_down: bool,
     pub pointer: (f64, f64),
     /// The pointer has been used, so it is worth drawing.
     pub pointer_used: bool,
@@ -180,6 +213,8 @@ impl Translator {
             actions: Vec::new(),
             keyboard: vec![false; keys::KEYS.len()],
             old_buttons: 0,
+            on_button: false,
+            a_down: false,
             pointer: (f64::from(STAGE.0) / 2.0, f64::from(STAGE.1) / 2.0),
             pointer_used: false,
         }
@@ -213,17 +248,16 @@ impl Translator {
         }
     }
 
-    pub fn step(&mut self, raw: &Raw, controls: &Controls) -> Vec<PlayerEvent> {
+    /// `hand` says that the pointer is on something that can be clicked.
+    pub fn step(&mut self, raw: &Raw, controls: &Controls, hand: bool) -> Vec<PlayerEvent> {
         let mut events = Vec::new();
 
         // Pointer first, so a click lands where the pointer has got to.
-        let stick = |v: i8| {
-            let v = f64::from(v);
-            let past = (v.abs() - 20.0).max(0.0) / 107.0;
-            // Slow near the middle for aiming, 6 pixels a step at the edge.
-            v.signum() * past * past * 6.0
-        };
-        let [_, _, rx, ry] = raw.sticks.map(stick);
+        // Pixels a step at the edge; the stage is 293 wide. Slower on something
+        // that can be clicked, so that it is easy to stop there.
+        let edge = [2.0, 3.2, 5.0][usize::from(controls.speed)] * if hand { 0.5 } else { 1.0 };
+        let taken = controls.game.is_some_and(|g| g.slides.iter().any(|s| s.stick == Stick::Right));
+        let [rx, ry] = [raw.sticks[2], raw.sticks[3]].map(|v| if taken { 0.0 } else { games::push(v) * edge });
         let dx = rx + f64::from(raw.mouse[0]) * 0.5;
         let dy = ry + f64::from(raw.mouse[1]) * 0.5;
         if dx != 0.0 || dy != 0.0 {
@@ -246,12 +280,19 @@ impl Translator {
         // Pads. The list of what is held is compared as a whole, so a button
         // whose job changes while it is down is still let go of.
         let mut actions = Vec::new();
-        for (set, pad) in controls.0.iter().zip(raw.pads) {
+        for (set, pad) in controls.keys.iter().zip(raw.pads) {
             for (b, action) in set.iter().enumerate() {
                 if pad >> b & 1 != 0 && *action != Action::None {
                     actions.push(*action);
                 }
             }
+        }
+        // Xbox A also clicks what the pointer is on.
+        let a = raw.pads[0] & pad::B != 0;
+        self.on_button = a && if self.a_down { self.on_button } else { hand && self.pointer_used };
+        self.a_down = a;
+        if self.on_button && !actions.contains(&Action::Click) {
+            actions.push(Action::Click);
         }
         let old = std::mem::replace(&mut self.actions, actions.clone());
         let missing = |from: &[Action], other: &[Action]| {
@@ -270,7 +311,7 @@ impl Translator {
                     Action::Key(k) => self.key(k, down, &mut events),
                     Action::Click => self.click(0, down, &mut events),
                     Action::RightClick => self.click(1, down, &mut events),
-                    Action::None => {}
+                    Action::None | Action::Game => {}
                 }
             }
         }
@@ -307,10 +348,21 @@ mod tests {
     #[test]
     fn controls_survive_text() {
         let mut c = Controls::default();
-        c.0[1][5] = Action::RightClick;
-        c.0[0][2] = Action::None;
+        c.keys[1][5] = Action::RightClick;
+        c.keys[0][2] = Action::None;
+        c.speed = 2;
         assert_eq!(Controls::from_text(&c.to_text()), c);
         assert_eq!(Controls::from_text("9 A = Space\n1 A = Nothing\njunk"), Controls::default());
+    }
+
+    #[test]
+    fn known_games_start_with_their_own_keys() {
+        for name in ["alien_hominid", "Alien Hominid", "Alien Hominid (v2)"] {
+            let c = Controls::for_movie(name);
+            assert_eq!((c.keys[0][5].name(), c.keys[0][7].name()), ("S", "A"), "{name}");
+            assert_eq!(c.clone().changed("1 B = Space").keys[0][5].name(), "Space");
+        }
+        assert_eq!(Controls::for_movie("Alien"), Controls::default());
     }
 
     #[test]
@@ -329,10 +381,29 @@ mod tests {
     fn only_the_right_stick_moves_the_pointer() {
         let mut t = Translator::new();
         let at = t.pointer;
-        t.step(&Raw { sticks: [127, 127, 0, 0], ..Raw::default() }, &Controls::default());
+        t.step(&Raw { sticks: [127, 127, 0, 0], ..Raw::default() }, &Controls::default(), false);
         assert_eq!(t.pointer, at);
-        t.step(&Raw { sticks: [0, 0, 127, 0], ..Raw::default() }, &Controls::default());
+        t.step(&Raw { sticks: [0, 0, 127, 0], ..Raw::default() }, &Controls::default(), false);
         assert!(t.pointer.0 > at.0);
+    }
+
+    #[test]
+    fn xbox_a_clicks_what_the_pointer_is_on() {
+        let clicks = |hand: bool, moved: bool| {
+            let mut t = Translator::new();
+            let c = Controls::default();
+            if moved {
+                t.step(&Raw { sticks: [0, 0, 127, 0], ..Raw::default() }, &c, false);
+            }
+            let events = t.step(&Raw { pads: [pad::B, 0], ..Raw::default() }, &c, hand);
+            // Moving off it does not let go.
+            t.step(&Raw { pads: [pad::B, 0], ..Raw::default() }, &c, false);
+            let up = t.step(&Raw::default(), &c, false);
+            let n = |e: &[PlayerEvent], f: fn(&PlayerEvent) -> bool| e.iter().filter(|e| f(e)).count();
+            assert_eq!(n(&events, |e| matches!(e, PlayerEvent::KeyDown { .. })), 1);
+            (n(&events, |e| matches!(e, PlayerEvent::MouseDown { .. })), n(&up, |e| matches!(e, PlayerEvent::MouseUp { .. })))
+        };
+        assert_eq!([clicks(true, true), clicks(false, true), clicks(true, false)], [(1, 1), (0, 0), (0, 0)]);
     }
 
     #[test]
@@ -354,13 +425,13 @@ mod tests {
             (down, e.iter().filter(|e| matches!(e, PlayerEvent::KeyUp { .. })).count())
         };
         let mut raw = Raw { pads: [pad::B, 0], ..Raw::default() };
-        assert_eq!(count(t.step(&raw, &controls)), (1, 0));
+        assert_eq!(count(t.step(&raw, &controls, false)), (1, 0));
         raw.keys = vec![0x29 | 0x200];
-        assert_eq!(count(t.step(&raw, &controls)), (0, 0));
+        assert_eq!(count(t.step(&raw, &controls, false)), (0, 0));
         raw.pads[0] = 0;
         raw.keys.clear();
-        assert_eq!(count(t.step(&raw, &controls)), (0, 0));
+        assert_eq!(count(t.step(&raw, &controls, false)), (0, 0));
         raw.keys = vec![0x29];
-        assert_eq!(count(t.step(&raw, &controls)), (0, 1));
+        assert_eq!(count(t.step(&raw, &controls, false)), (0, 1));
     }
 }

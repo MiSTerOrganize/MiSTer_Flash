@@ -1,6 +1,8 @@
 """Plays movies in the real player with random input and no FPGA, to see that they
 run and what they cost. Works on a PC and on the MiSTer.
-usage: play.py <Flash program> <work folder> <movie>... [--seed N] [--seconds N] [--profile MS] [--shots N]
+usage: play.py <Flash program> <work folder> <movie>... [--seed N] [--seconds N] [--profile MS] [--shots N] [--script FILE]
+The file has lines like the fake FPGA takes (fake.rs), and `70 at 100 50` which
+puts the pointer there, in 1/224ths of the height.
 """
 import os
 import random
@@ -9,12 +11,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-opts = {"--seed": 3, "--seconds": 50, "--profile": None, "--shots": 0}
+opts = {"--seed": 3, "--seconds": 50, "--profile": None, "--shots": 0, "--script": None}
 files = []
 args = iter(sys.argv[1:])
 for a in args:
     if a in opts:
-        opts[a] = int(next(args))
+        opts[a] = next(args) if a == "--script" else int(next(args))
     else:
         files.append(Path(a).resolve())
 program, work, movies = files[0], files[1], files[2:]
@@ -40,6 +42,24 @@ def script(seed, pictures, shots):
     return "\n".join(f"{a} {t}" for a, t in sorted(lines, key=lambda l: l[0])) + "\n"
 
 
+def own(lines):
+    out = []
+    for line in lines:
+        at, what, *rest = line.split()
+        if what != "at":
+            out.append(line)
+            continue
+        # Into the corner, then out from there.
+        for i in range(8):
+            out.append(f"{int(at) + i} mouse -120 -120")
+        x, y = (int(v) * 2 for v in rest)
+        for i in range(8, 14):
+            dx, dy = min(x, 120), min(y, 120)
+            x, y = x - dx, y - dy
+            out.append(f"{int(at) + i} mouse {dx} {dy}")
+    return "\n".join(out) + "\n"
+
+
 for movie in movies:
     here = work / movie.stem
     shutil.rmtree(here, ignore_errors=True)
@@ -47,7 +67,9 @@ for movie in movies:
         (here / d).mkdir(parents=True)
     shutil.copy(movie, here / "root/games/Flash")
     (here / "root/config/Flash.s0").write_text(f"games/Flash/{movie.name}")
-    (here / "script").write_text(script(opts["--seed"], opts["--seconds"] * 60, opts["--shots"]))
+    (here / "script").write_text(
+        own(Path(opts["--script"]).read_text().splitlines()) if opts["--script"]
+        else script(opts["--seed"], opts["--seconds"] * 60, opts["--shots"]))
     env = dict(os.environ, FLASH_FAKE=str(here / "script"), FLASH_OUT=str(here / "out"),
                FLASH_ROOT=str(here / "root"), FLASH_TMP=str(here / "tmp"),
                FLASH_START="1800000000")

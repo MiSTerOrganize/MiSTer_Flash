@@ -15,6 +15,7 @@ mod backends;
 mod card;
 mod clock;
 mod fake;
+mod games;
 mod input;
 mod keys;
 mod link;
@@ -138,6 +139,7 @@ struct Session {
     player: Arc<Mutex<Player>>,
     executor: NullExecutor,
     translator: Translator,
+    pad: games::Pad,
     pointer: Pointer,
     start: u64,
     rate: u32,
@@ -178,7 +180,7 @@ impl Session {
         })?;
         sound.wait();
         sound.play(proxy);
-        Ok(Session { player, executor, translator: Translator::new(), pointer, start, rate, step: 0 })
+        Ok(Session { player, executor, translator: Translator::new(), pad: games::Pad::default(), pointer, start, rate, step: 0 })
     }
 
     /// One picture's worth of the movie.
@@ -186,11 +188,13 @@ impl Session {
         sound.wait();
         let mut player = self.player.lock().unwrap();
         let (translator, executor, step) = (&mut self.translator, &mut self.executor, self.step);
+        let (pad, hand) = (&mut self.pad, self.pointer.hand.get());
         clock::at(self.start, self.step * STEP_NS, || {
             while !player.preload(&mut ExecutionLimit::exhausted()) {}
-            for event in translator.step(raw, controls) {
+            for event in translator.step(raw, controls, hand) {
                 player.handle_event(event);
             }
+            pad.step(&mut player, raw, controls, translator.pointer);
             player.tick(FloatDuration::from_millis(STEP_NS as f64 / 1e6));
             // People switch a MiSTer off without warning, so save as we go.
             if step % 300 == 299 {
@@ -383,7 +387,9 @@ impl App {
     fn run(&mut self, movie: &Movie) -> ! {
         let dir = root("saves/Flash").join(&movie.name);
         let controls_file = dir.join("controls.txt");
-        self.state.controls = Controls::from_text(&std::fs::read_to_string(&controls_file).unwrap_or_default());
+        self.state.usual = Controls::for_movie(&movie.name);
+        self.state.controls =
+            self.state.usual.clone().changed(&std::fs::read_to_string(&controls_file).unwrap_or_default());
 
         let mut start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
         if let Some(s) = std::env::var("FLASH_START").ok().and_then(|s| s.parse::<u64>().ok()) {
@@ -428,7 +434,7 @@ impl App {
                 Ok(t) => {
                     (start, zone, rate) = (t.start, t.zone, t.rate);
                     self.state.quality = t.quality.min(1);
-                    self.state.controls = Controls::from_text(&t.controls);
+                    self.state.controls = self.state.usual.clone().changed(&t.controls);
                     saves = Saves::in_memory(t.saves.clone());
                     take = t;
                     self.state.mode = Mode::Playing;
@@ -714,10 +720,13 @@ fn main() {
         .with_max_level(tracing::Level::INFO)
         .finish()
         .with(
-            // These have something to say about nearly every sound and click.
+            // These can have something to say a dozen times a picture.
             Targets::new()
                 .with_default(LevelFilter::INFO)
                 .with_target("symphonia", LevelFilter::ERROR)
+                .with_target("avm_trace", LevelFilter::OFF)
+                .with_target("ruffle_core::avm1", LevelFilter::ERROR)
+                .with_target("ruffle_core::avm2", LevelFilter::ERROR)
                 .with_target("ruffle_core::focus_tracker", LevelFilter::WARN),
         )
         .init();
@@ -756,6 +765,7 @@ fn main() {
         slot: 1,
         used: [false; take::SLOTS as usize],
         controls: Controls::default(),
+        usual: Controls::default(),
     };
     load_settings(&mut state);
     let sound = SoundThread::start(link.clone());
