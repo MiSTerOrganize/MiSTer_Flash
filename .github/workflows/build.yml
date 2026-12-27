@@ -257,6 +257,8 @@ jobs:
       - name: Upload artifact
         # Also when the commit above lost its race, so the build is not lost.
         if: always()
+        # Full artifact storage must not fail a good build or lose its cache.
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: MiSTer-Flash
