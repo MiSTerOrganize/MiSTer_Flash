@@ -1,6 +1,7 @@
 //! What is being played: a plain SWF, or a ZIP holding a movie's web site the
 //! way Flashpoint Archive packs it (`content/<host>/<path>`).
 
+use ruffle_core::tag_utils::SwfMovieData;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
@@ -210,6 +211,10 @@ impl Movie {
             archive.by_index(i).ok()?.read_to_end(&mut data).ok()?;
             (is_swf(&data) && data != self.swf).then_some(data)
         }).collect()
+    }
+
+    pub fn unpack(&self) -> Result<SwfMovieData, String> {
+        SwfMovieData::from_data(&self.swf, self.url.to_string(), None, None).map_err(|e| e.to_string())
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {

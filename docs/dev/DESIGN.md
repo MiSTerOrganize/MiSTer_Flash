@@ -126,8 +126,8 @@ drawing; when it is far behind, steps are dropped and it runs slower.
   keeps outside the scripts are read too, and library code is skipped. If the
   first movie asks for no keys, the others in the ZIP are read. It gives up after
   a fixed number of steps. `Flash --keys <files>` prints what it finds. In 170
-  games whose keys Flashpoint describes, 212 of 255 actions get a button and
-  136 games are complete; the usual buttons alone manage 163 and 101. What it
+  games whose keys Flashpoint describes, 215 of 255 actions get a button and
+  139 games are complete; the usual buttons alone manage 163 and 101. What it
   cannot read: packed movies, and games that are given their keys while running.
 - A recording holds all of its movie's controls, so other files on another
   card do not change it.

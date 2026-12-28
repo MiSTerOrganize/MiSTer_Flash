@@ -5,13 +5,41 @@
 //! enough of a stack to see what a key is compared with, and what is named
 //! close by ("jump", "shoot") tells what the key is for.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
 use swf::avm1::types::{Action as Act, Value};
 use swf::avm2::types::{AbcFile, DefaultValue, Index, MethodBody, Multiname, Namespace, Op, TraitKind};
 use swf::extensions::ReadSwfExt;
 use swf::Tag;
+
+/// The usual one takes a good part of the time on the MiSTer. This one also
+/// gives the same order every time.
+#[derive(Default)]
+struct Quick(usize);
+
+impl Hasher for Quick {
+    fn write(&mut self, bytes: &[u8]) {
+        for four in bytes.chunks(4) {
+            self.write_usize(four.iter().fold(0, |n, b| n << 8 | usize::from(*b)));
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x9E37_79B9);
+    }
+    fn write_u32(&mut self, n: u32) { self.write_usize(n as usize) }
+    fn write_i32(&mut self, n: i32) { self.write_usize(n as usize) }
+    fn write_u8(&mut self, n: u8) { self.write_usize(n.into()) }
+    fn write_u16(&mut self, n: u16) { self.write_usize(n.into()) }
+    fn finish(&self) -> u64 {
+        // The table looks at both ends of it.
+        u64::from(self.0 as u32 ^ self.0 as u32 >> 15).wrapping_mul(0x0200_0000_0000_0001)
+    }
+}
+
+type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Quick>>;
+type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<Quick>>;
 
 /// What a key does. The order is that of `WORDS`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -98,10 +126,9 @@ fn from_press(c: u8) -> i32 {
 
 /// Functions that are asked for a key: `isDown(37)`, `pressed("LEFT")`.
 fn asks_for_key(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
     ["isdown", "iskeydown", "keydown", "keyisdown", "pressed", "justpressed", "ispressed", "iskeypressed", "keypressed",
         "waspressed", "check", "iskey", "getkey", "keycheck", "checkkey", "key_down", "held", "ishit", "keyhit", "iskeyhit"]
-        .contains(&n.as_str())
+        .iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
 /// Something a script has on its stack.
@@ -185,19 +212,20 @@ fn add(to: &mut Asked, from: Asked) {
 
 impl Wanted {
     /// What the movie asks for, or else the ones that came with it.
-    pub fn in_movie(movie: &crate::movie::Movie) -> Self {
-        let first = Self::of(&movie.swf);
+    /// `data` is the movie unpacked, which can take seconds on the MiSTer.
+    pub fn in_movie(movie: &crate::movie::Movie, data: &ruffle_core::tag_utils::SwfMovieData) -> Self {
+        let first = Self::of(swf::SwfBuf { header: data.header().clone(), data: data.data().to_vec() });
         if !first.keys.is_empty() {
             return first;
         }
-        movie.others().iter().map(|swf| Self::of(swf)).find(|w| !w.keys.is_empty()).unwrap_or(first)
+        movie.others().iter().filter_map(|swf| Some(Self::of(swf::decompress_swf(&swf[..]).ok()?))).find(|w| !w.keys.is_empty()).unwrap_or(first)
     }
 
-    pub fn of(swf: &[u8]) -> Self {
+    fn of(swf: swf::SwfBuf) -> Self {
         let mut all = Wanted::default();
         // Scrambled scripts would fill the log.
         tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
-            all.movie(swf, 2);
+            all.movie(&swf, 2);
         });
         let moves = |a: &Asked| a.contains_key(&37) && a.contains_key(&39) || a.contains_key(&65) && a.contains_key(&68);
         if !all.listed.is_empty() {
@@ -271,9 +299,8 @@ impl Wanted {
         self.listed.extend(found);
     }
 
-    fn movie(&mut self, data: &[u8], depth: u32) {
-        let Ok(data) = swf::decompress_swf(data) else { return };
-        let Ok(movie) = swf::parse_swf(&data) else { return };
+    fn movie(&mut self, data: &swf::SwfBuf, depth: u32) {
+        let Ok(movie) = swf::parse_swf(data) else { return };
         let how = Avm1 { whole: &data.data, version: movie.header.version(), encoding: swf::SwfStr::encoding_for_version(movie.header.version()) };
         // The first time shows which variables hold keys, the second what is asked of them.
         for sure in [false, true] {
@@ -311,7 +338,9 @@ impl Wanted {
                 Tag::DoAbc2(abc) => self.abc(abc.data),
                 // A movie packed in a movie, as preloaders do.
                 Tag::DefineBinaryData(b) if depth > 0 && matches!(b.data.get(..3), Some(b"FWS" | b"CWS" | b"ZWS")) => {
-                    self.movie(b.data, depth - 1);
+                    if let Ok(data) = swf::decompress_swf(b.data) {
+                        self.movie(&data, depth - 1);
+                    }
                 }
                 Tag::DefineBinaryData(b) => self.file(b.data),
                 _ => {}
@@ -422,9 +451,9 @@ impl Wanted {
             return V::Ascii;
         }
         let asked = asks_for_key(name);
-        let hint = args.iter().find_map(|a| if let V::Str(s) = a { job_of(s) } else { None });
+        let hint = || args.iter().find_map(|a| if let V::Str(s) = a { job_of(s) } else { None });
         for (i, a) in args.iter().enumerate() {
-            let asked = asked || self.takes.contains(&(name.to_string(), i));
+            let asked = asked || !self.takes.is_empty() && self.takes.contains(&(name.to_string(), i));
             if let (true, V::Param(p)) = (asked, a) {
                 self.takes.insert((self.inside.clone(), *p));
             }
@@ -432,7 +461,7 @@ impl Wanted {
             if asked || matches!(a, V::Num(_, true)) {
                 let (keys, job) = self.keys_in(a);
                 for k in keys {
-                    self.want(k, job.or(hint));
+                    self.want(k, job.or_else(hint));
                 }
             }
         }
@@ -507,7 +536,7 @@ impl Wanted {
         }
         let data = how.whole;
         let mut ways = vec![(start, pool.clone(), Vec::new(), None)];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut regs: HashMap<u8, V> = self.params.iter().filter(|p| p.0 > 0).map(|p| (p.0, p.2.clone())).collect();
         let text = |s: &swf::SwfStr| s.to_string_lossy(how.encoding);
         while let Some((from, mut pool, mut stack, mut turn)) = ways.pop() {
@@ -687,7 +716,7 @@ impl Wanted {
         let all = || abc.instances.iter().flat_map(|i| &i.traits)
             .chain(abc.classes.iter().flat_map(|c| &c.traits))
             .chain(abc.scripts.iter().flat_map(|s| &s.traits));
-        let mut called: HashMap<u32, &str> = HashMap::new();
+        let mut called: HashMap<u32, &str> = HashMap::default();
         for t in all() {
             let Some(n) = names.get(t.name) else { continue };
             match &t.kind {
@@ -700,7 +729,7 @@ impl Wanted {
                 _ => {}
             }
         }
-        let mut library = HashSet::new();
+        let mut library = HashSet::default();
         for (i, c) in abc.instances.iter().zip(&abc.classes) {
             if names.package(i.name).is_some_and(is_library) {
                 library.extend([i.init_method.as_u30(), c.init_method.as_u30()]);
@@ -719,8 +748,8 @@ impl Wanted {
     fn body(&mut self, body: &MethodBody, names: &Names, called: &str) {
         let code = &body.code[..];
         let mut ways: Vec<(usize, Vec<V>)> = body.exceptions.iter().map(|e| (e.target_offset as usize, vec![V::Other])).chain([(0, Vec::new())]).collect();
-        let mut seen = HashSet::new();
-        let mut locals: HashMap<u32, V> = HashMap::new();
+        let mut seen = vec![false; code.len()];
+        let mut locals: HashMap<u32, V> = HashMap::default();
         self.inside = called.to_string();
         for i in 0..6 {
             let v = if self.handed.contains(&(called.to_string(), i)) { V::Code } else { V::Param(i) };
@@ -735,7 +764,7 @@ impl Wanted {
             self.at += GROUP;
             loop {
             let start = reader.pos(code);
-            if start >= code.len() || !seen.insert(start) {
+            if start >= code.len() || std::mem::replace(&mut seen[start], true) {
                 break;
             }
             self.steps += 1;
@@ -971,6 +1000,14 @@ impl Wanted {
             let Some(b) = ["X", "B", "Y", "LB", "RB"].into_iter().find(|b| !taken(&pads, b)) else { break };
             pads.push((b, name(k).unwrap()));
         }
+        // What was found may not be all. A usual key that had to go takes the
+        // place of one that is there twice now.
+        const USUAL: [(&str, &str); 5] = [("A", "Space"), ("B", "Ctrl"), ("X", "Z"), ("Y", "X"), ("LB", "Shift")];
+        let there = |k: &str| pads.iter().any(|(_, p)| p == k);
+        let twice = USUAL.iter().filter(|(b, k)| !taken(&pads, b) && there(k));
+        let gone = USUAL.iter().filter(|(b, k)| taken(&pads, b) && !there(k));
+        let more: Vec<_> = twice.zip(gone).map(|((b, _), (_, k))| (*b, (*k).to_owned())).collect();
+        pads.extend(more);
         pads.into_iter().map(|(b, k)| format!("{b} = {k}\n")).collect()
     }
 }
@@ -1138,7 +1175,7 @@ mod tests {
         assert_eq!(with(&[]), "A = Up;");
         // Jumping goes on A, whatever its key.
         assert_eq!(with(&[(32, Some(Job::Attack)), (90, Some(Job::Jump)), (80, None)]), "A = Z;X = Space;");
-        assert_eq!(with(&[(90, None), (88, None)]), "A = Z;X = X;");
+        assert_eq!(with(&[(90, None), (88, None)]), "A = Z;X = X;Y = Space;");
         let mut up = arrows;
         up[2].1 = Some(Job::Jump);
         assert_eq!(layout(&[&up[..], &[(32, Some(Job::Attack))]].concat()), "X = Space;A = Up;");

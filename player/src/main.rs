@@ -160,15 +160,13 @@ struct Session {
 }
 
 impl Session {
-    fn new(movie: &Movie, s: &State, saves: Saves, start: u64, zone: i32, rate: u32, sound: &mut SoundThread)
+    fn new(movie: &Movie, data: SwfMovieData, s: &State, saves: Saves, start: u64, zone: i32, rate: u32, sound: &mut SoundThread)
         -> Result<Self, String> {
         let (mixer, proxy) = Sound::new(rate);
         let executor = NullExecutor::new();
         let buttons = buttons::Buttons::default();
         let pointer = Pointer { visible: Rc::new(Cell::new(true)), hand: Rc::new(Cell::new(false)) };
         let player = clock::at(start, 0, || {
-            let data = SwfMovieData::from_data(&movie.swf, movie.url.to_string(), None, None)
-                .map_err(|e| e.to_string())?;
             Ok::<_, String>(PlayerBuilder::new()
                 .with_renderer(TinySkiaRenderBackend::new(WIDTH as u32, HEIGHT as u32, STAGE.0, STAGE.1))
                 .with_viewport_dimensions(STAGE.0, STAGE.1, 1.0)
@@ -411,7 +409,11 @@ impl App {
 
     fn run(&mut self, movie: &Movie) -> ! {
         let dir = root("saves/Flash").join(&movie.name);
-        self.load_controls(movie, &dir.join("controls.txt"));
+        let data = match movie.unpack() {
+            Ok(data) => data,
+            Err(e) => self.idle(Some(e)),
+        };
+        self.load_controls(movie, &data, &dir.join("controls.txt"));
 
         let mut start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
         if let Some(s) = std::env::var("FLASH_START").ok().and_then(|s| s.parse::<u64>().ok()) {
@@ -467,7 +469,7 @@ impl App {
         }
         tracing::info!("playing {} ({}), {:?}, slot {}", movie.name, movie.url, self.state.mode, self.state.slot);
 
-        let mut session = match Session::new(movie, &self.state, saves, start, zone, rate, &mut self.sound) {
+        let mut session = match Session::new(movie, data, &self.state, saves, start, zone, rate, &mut self.sound) {
             Ok(s) => s,
             Err(e) => self.idle(Some(e)),
         };
@@ -624,12 +626,12 @@ impl App {
 
     /// The movie's controls: the usual ones, then what layouts.txt has for it or
     /// else what its own scripts ask for, then the player's own file. `old` is where that was before.
-    fn load_controls(&mut self, movie: &Movie, old: &Path) {
+    fn load_controls(&mut self, movie: &Movie, data: &SwfMovieData, old: &Path) {
         let layouts = read_text(&root("config/Flash/layouts.txt"));
         let known = games::for_movie(layouts.as_deref().unwrap_or(games::LAYOUTS), &movie.name);
         let usual = if known.is_empty() {
             let from = std::time::Instant::now();
-            let found = wanted::Wanted::in_movie(movie).layout();
+            let found = wanted::Wanted::in_movie(movie, data).layout();
             tracing::info!("controls found in {} ms: {}", from.elapsed().as_millis(), found.trim().replace('\n', "; "));
             Controls::default().changed(&found)
         } else {
@@ -818,8 +820,12 @@ fn main() {
         for file in args {
             match movie::Movie::open(file.as_ref()) {
                 Ok(m) if what == "--keys" => {
+                    let Ok(data) = m.unpack() else {
+                        bad += 1;
+                        continue;
+                    };
                     let from = std::time::Instant::now();
-                    let wanted = wanted::Wanted::in_movie(&m);
+                    let wanted = wanted::Wanted::in_movie(&m, &data);
                     let took = from.elapsed().as_millis();
                     println!("{}\t{}\t{}\t{took} ms", m.name, wanted.list(), wanted.layout().trim().replace('\n', "; "));
                 }
