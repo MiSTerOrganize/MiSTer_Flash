@@ -119,6 +119,16 @@ drawing; when it is far behind, steps are dropped and it runs slower.
   carries a copy of `layouts.txt`, for a card without one. Its second half is made
   by `tools/layouts_from_notes.py` from Flashpoint's descriptions; run that again
   instead of editing it.
+- `wanted.rs` makes the layout for a movie that `layouts.txt` does not know. It
+  reads the scripts without running them, both kinds: which key codes are
+  compared, asked for or kept in variables with a name like `jumpKey`, and what
+  is named close by, which tells jumping from shooting. Key lists that Stencyl
+  keeps outside the scripts are read too, and library code is skipped. If the
+  first movie asks for no keys, the others in the ZIP are read. It gives up after
+  a fixed number of steps. `Flash --keys <files>` prints what it finds. In 170
+  games whose keys Flashpoint describes, 212 of 255 actions get a button and
+  136 games are complete; the usual buttons alone manage 163 and 101. What it
+  cannot read: packed movies, and games that are given their keys while running.
 - A recording holds all of its movie's controls, so other files on another
   card do not change it.
 - `games.rs` can also move a slider's handle with a stick and click a fixed
@@ -130,6 +140,8 @@ drawing; when it is far behind, steps are dropped and it runs slower.
   Buttons that are on the screen during play are left alone until they are gone,
   and links that only open a web page are left out. `FLASH_BUTTONS=1` prints what
   it sees and picks. `Menu = Click` in `layouts.txt` is for menus it cannot see.
+- Where there is nothing to press and the game has not begun, A clicks the
+  middle and presses Space and Enter as well.
 - The MiSTer menu shows a ZIP as a folder. A movie picked inside one starts from
   there, with the rest of the ZIP as its web site, and has its own saves unless
   it is the movie the ZIP starts with anyway.

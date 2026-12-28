@@ -17,6 +17,9 @@ use crate::input::{Controls, Raw, STAGE, pad};
 /// Steps between looks at the stage, which take a little time.
 const EVERY: u64 = 12;
 
+/// Their PS/2 codes.
+const SPACE_ENTER: [u16; 2] = [0x29, 0x5A];
+
 /// Words on buttons that a player wants first.
 const GO: &[&str] = &["play", "start", "begin", "go", "continue", "next", "new game", "newgame", "resume", "again",
     "retry", "restart", "ok", "okay", "yes", "skip", "enter", "ready", "proceed", "click here", "try",
@@ -115,6 +118,8 @@ pub struct Buttons {
     mouse: bool,
     /// A click in progress, and its next part.
     click: Option<((f64, f64), u32)>,
+    /// Space and Enter go with it.
+    typing: bool,
     tried: HashMap<String, Tried>,
     /// The last one pressed, when, and what there was to press.
     last: Option<(String, u64, Vec<usize>)>,
@@ -268,7 +273,9 @@ impl Buttons {
             self.moved = self.steps;
         }
         if on && self.anywhere && self.click.is_none() && pressed & pad::B != 0 {
-            // Its usual key goes to the movie as well.
+            // Its usual key goes to the movie as well, and the two that games
+            // ask for by name: "press Space", "press Enter".
+            self.typing = true;
             let middle = (f64::from(STAGE.0) / 2.0, f64::from(STAGE.1) / 2.0);
             self.click = Some((layout.menu.map_or(middle, |(x, y)| games::place(player, x, y).0), 0));
         }
@@ -304,6 +311,8 @@ impl Buttons {
             match part {
                 0 => player.handle_event(PlayerEvent::MouseMove { x, y }),
                 2 => player.handle_event(PlayerEvent::MouseDown { x, y, button: MouseButton::Left, index: None }),
+                4 if self.typing => { rest.keys.extend(SPACE_ENTER.map(|k| k | 0x200)); false }
+                5 if self.typing && now & pad::B == 0 => { rest.keys.extend(SPACE_ENTER); self.typing = false; false }
                 6 => player.handle_event(PlayerEvent::MouseUp { x, y, button: MouseButton::Left }),
                 8 => player.handle_event(PlayerEvent::MouseMove { x: pointer.0, y: pointer.1 }),
                 _ => false,

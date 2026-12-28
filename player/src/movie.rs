@@ -189,6 +189,29 @@ fn open_zip(path: &Path, wanted: Option<&str>) -> Result<(Url, Vec<u8>, Site), S
 }
 
 impl Movie {
+    /// The other movies that came with this one, the biggest first: some
+    /// games are a small movie that loads the real one.
+    pub fn others(&self) -> Vec<Vec<u8>> {
+        // Enough for all but a few, and it does not take long.
+        const MOST: u64 = 16 << 20;
+        let Site::Zip { archive, names } = &*self.site else { return Vec::new() };
+        let mut archive = archive.lock().unwrap();
+        let mut found: Vec<(u64, usize)> = names.iter().filter(|(n, _)| n.ends_with(".swf"))
+            .filter_map(|(_, i)| Some((archive.by_index_raw(*i).ok()?.size(), *i))).collect();
+        found.sort_by_key(|(size, i)| (std::cmp::Reverse(*size), *i));
+        let mut left = MOST;
+        found.retain(|(size, _)| {
+            let fits = *size <= left;
+            left -= if fits { *size } else { 0 };
+            fits
+        });
+        found.into_iter().filter_map(|(_, i)| {
+            let mut data = Vec::new();
+            archive.by_index(i).ok()?.read_to_end(&mut data).ok()?;
+            (is_swf(&data) && data != self.swf).then_some(data)
+        }).collect()
+    }
+
     pub fn open(path: &Path) -> Result<Self, String> {
         let stem = |p: &Path| p.file_stem().map(|n| n.to_string_lossy().into_owned()).ok_or("no file name");
         if let Some((zip, wanted)) = inside(path) {

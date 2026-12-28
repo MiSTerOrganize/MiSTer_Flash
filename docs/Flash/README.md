@@ -44,7 +44,9 @@ Plays Flash games and animations on MiSTer FPGA. [Ruffle](https://github.com/ruf
 
 ### Buttons
 
-On an Xbox pad:
+**Each game gets its own buttons.** When a game loads, the core reads which keys it uses and puts them on the pad: moving on the D-pad and left stick, whether the game uses the arrow keys or W A S D, and jumping, shooting and the rest on A, X, B and Y first, then LB and RB. To see what each button does, press Start and open **Options**, **Controls**; you can change them there too.
+
+A few games hide their keys, and some use only a mouse. Those get these buttons on an Xbox pad:
 
 | Button | Pad 1 | Pad 2 |
 |---|---|---|
@@ -59,6 +61,8 @@ On an Xbox pad:
 | Start | Pause menu | Pause menu |
 
 With only one pad in use it is player 1, whatever number the MiSTer gave it.
+
+**Starting a game:** press A. On a title screen it also clicks and presses Space and Enter, so "click to start", "press Space" and "press Enter" all work.
 
 **Menus:** when a movie has buttons on the screen, such as Play, just press A. If there are several, a yellow frame shows which one A will press, and the D-pad or left stick moves it. Once you are playing, A goes back to its normal job. If the core guesses wrong in a game, turn **Menu buttons** off in the pause menu under **Options**, **Controls**. Some games draw their own buttons, which the core cannot see; those need the pointer below.
 

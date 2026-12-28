@@ -27,6 +27,7 @@ mod osd;
 mod profile;
 mod sound;
 mod take;
+mod wanted;
 
 use std::any::Any;
 use std::cell::Cell;
@@ -621,11 +622,19 @@ impl App {
         }
     }
 
-    /// The movie's controls: the usual ones, then what layouts.txt has for it,
-    /// then the player's own file. `old` is where that was before.
+    /// The movie's controls: the usual ones, then what layouts.txt has for it or
+    /// else what its own scripts ask for, then the player's own file. `old` is where that was before.
     fn load_controls(&mut self, movie: &Movie, old: &Path) {
         let layouts = read_text(&root("config/Flash/layouts.txt"));
-        let usual = Controls::for_movie(layouts.as_deref().unwrap_or(games::LAYOUTS), &movie.name);
+        let known = games::for_movie(layouts.as_deref().unwrap_or(games::LAYOUTS), &movie.name);
+        let usual = if known.is_empty() {
+            let from = std::time::Instant::now();
+            let found = wanted::Wanted::in_movie(movie).layout();
+            tracing::info!("controls found in {} ms: {}", from.elapsed().as_millis(), found.trim().replace('\n', "; "));
+            Controls::default().changed(&found)
+        } else {
+            Controls::default().changed(&known)
+        };
         self.state.controls = usual.clone().changed(&read_text(&own_controls(movie)).unwrap_or_default());
         self.state.usual = usual;
         if let Some(text) = read_text(old) {
@@ -802,11 +811,18 @@ fn main() {
         )
         .init();
     // Flash --what <files>: say what each would start, for checking a collection.
+    // --keys: and the keys that each listens for, with the pad layout from them.
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|a| a == "--what") {
+    if let Some(what) = args.next().filter(|a| a == "--what" || a == "--keys") {
         let mut bad = 0;
         for file in args {
             match movie::Movie::open(file.as_ref()) {
+                Ok(m) if what == "--keys" => {
+                    let from = std::time::Instant::now();
+                    let wanted = wanted::Wanted::in_movie(&m);
+                    let took = from.elapsed().as_millis();
+                    println!("{}\t{}\t{}\t{took} ms", m.name, wanted.list(), wanted.layout().trim().replace('\n', "; "));
+                }
                 Ok(m) => println!("{}\t{}", m.name, m.url),
                 Err(e) => {
                     bad += 1;

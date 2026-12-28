@@ -148,6 +148,7 @@ impl Default for Controls {
 
 impl Controls {
     /// What a movie starts with, before the player's own changes.
+    #[cfg(test)]
     pub fn for_movie(layouts: &str, name: &str) -> Self {
         Self::default().changed(&games::for_movie(layouts, name))
     }
