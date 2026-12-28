@@ -321,8 +321,24 @@ impl Translator {
         }
     }
 
-    fn key(&mut self, key: u8, down: bool, events: &mut Vec<PlayerEvent>) {
-        let shift = ["Shift", "Right Shift"].iter().any(|n| self.held[usize::from(keys::by_name(n).unwrap())] > 0);
+    fn on(&self, names: [&str; 2]) -> bool {
+        names.iter().any(|n| self.held[usize::from(keys::by_name(n).unwrap())] > 0)
+    }
+
+    /// What a pressed key types. A movie's `on (keyPress "a")` listens for it.
+    fn types(&self, key: u8, events: &mut Vec<PlayerEvent>) {
+        let ctrl = self.on(["Ctrl", "Right Ctrl"]);
+        let shift = self.on(["Shift", "Right Shift"]);
+        if let Some(code) = keys::control(key, shift, ctrl) {
+            events.push(PlayerEvent::TextControl { code });
+        } else if let Some(codepoint) = keys::typed(key, shift).filter(|_| !ctrl) {
+            events.push(PlayerEvent::TextInput { codepoint });
+        }
+    }
+
+    /// Whether it was not held down yet.
+    fn key(&mut self, key: u8, down: bool, events: &mut Vec<PlayerEvent>) -> bool {
+        let shift = self.on(["Shift", "Right Shift"]);
         let held = &mut self.held[usize::from(key)];
         let (was, now) = (*held > 0, if down { *held + 1 } else { held.saturating_sub(1) });
         *held = now;
@@ -332,6 +348,7 @@ impl Translator {
         } else if was && now == 0 {
             events.push(PlayerEvent::KeyUp { key: descriptor });
         }
+        down && !was
     }
 
     fn click(&mut self, button: usize, down: bool, events: &mut Vec<PlayerEvent>) {
@@ -420,7 +437,7 @@ impl Translator {
         for (list, down) in [(missing(&old, &actions), false), (missing(&actions, &old), true)] {
             for action in list {
                 match action {
-                    Action::Key(k) => self.key(k, down, &mut events),
+                    Action::Key(k) => if self.key(k, down, &mut events) { self.types(k, &mut events) },
                     Action::Click => self.click(0, down, &mut events),
                     Action::RightClick => self.click(1, down, &mut events),
                     Action::None | Action::Game => {}
@@ -438,20 +455,17 @@ impl Translator {
             let Some(key) = keys::by_code(k & 0x1FF) else { continue };
             let down = k & 0x200 != 0;
             let seen = &mut self.keyboard[usize::from(key)];
-            if down != *seen {
+            let types = if down != *seen {
                 *seen = down;
-                self.key(key, down, &mut events);
-            } else if down {
-                events.push(PlayerEvent::KeyDown { key: keys::descriptor(key, false) });
-            }
-            if down {
-                let on = |n: &str| self.held[usize::from(keys::by_name(n).unwrap())] > 0;
-                let (shift, ctrl) = (on("Shift") || on("Right Shift"), on("Ctrl") || on("Right Ctrl"));
-                if let Some(code) = keys::control(key, shift, ctrl) {
-                    events.push(PlayerEvent::TextControl { code });
-                } else if let Some(codepoint) = keys::typed(key, shift).filter(|_| !ctrl) {
-                    events.push(PlayerEvent::TextInput { codepoint });
+                self.key(key, down, &mut events)
+            } else {
+                if down {
+                    events.push(PlayerEvent::KeyDown { key: keys::descriptor(key, false) });
                 }
+                down
+            };
+            if types {
+                self.types(key, &mut events);
             }
         }
         events
@@ -597,6 +611,22 @@ mod tests {
         assert!(events.iter().any(|e| matches!(e, PlayerEvent::KeyUp { key: k } if *k == key("Right"))));
         step([0, 0]);
         assert!(down(&step([0, pad::RIGHT])[0], key("D")));
+    }
+
+    #[test]
+    fn a_pad_types_as_a_keyboard_does() {
+        let (mut t, c) = (Translator::new(), from_text("A = S\nX = Space\n"));
+        let typed = |e: Vec<PlayerEvent>| e.iter().filter_map(|e| match e {
+            PlayerEvent::TextInput { codepoint } => Some(*codepoint),
+            _ => None,
+        }).collect::<String>();
+        let held = Raw { pads: [pad::B, 0], ..Raw::default() };
+        assert_eq!(typed(t.step(&held, &c, false)), "s");
+        // Once a press, and not again for a key that is down already.
+        assert_eq!(typed(t.step(&Raw { keys: vec![0x1B | 0x200], ..held.clone() }, &c, false)), "");
+        assert_eq!(typed(t.step(&Raw::default(), &c, false)), "");
+        // A keyboard repeats.
+        assert_eq!(typed(t.step(&Raw { keys: vec![0x1B | 0x200], ..Raw::default() }, &c, false)), "s");
     }
 
     #[test]

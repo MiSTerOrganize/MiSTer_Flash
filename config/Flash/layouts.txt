@@ -27,8 +27,11 @@
 [Alien Hominid]
 A = S
 X = A
-# Its two "Go!" buttons, before the game and after Game Over.
+# Its two "Go!" buttons, before the game and after Game Over, and between
+# them the lesson and the opening film, which a click skips.
 A on frame 10 = Click 487 346
+A on frame 13 = Click 275 200
+A on frame 15 = Click 275 200
 A on frame 24 = Click 138 315
 
 [Ball Revamped]

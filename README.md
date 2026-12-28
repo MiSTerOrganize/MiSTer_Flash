@@ -80,7 +80,7 @@ It can make a button click somewhere in the movie too; the top of `config/Flash/
 
 Some games come with their own controls:
 
-- **Alien Hominid** - A jumps, X shoots. A also presses the Go! buttons before the game and after Game Over.
+- **Alien Hominid** - A jumps, X shoots. A also presses the Go! buttons and skips the tutorial and the opening film.
 - **Fancy Pants Adventures** (World 2 and 3) - A or B jumps, X swings the pencil in World 3.
 - **Mario Combat** - A jumps, X attacks, Y is the Space key.
 - **The Kill Kar** (I and II) - A or B is the handbrake; in II, LB fires missiles and RB shoots.
