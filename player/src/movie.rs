@@ -246,8 +246,12 @@ impl Movie {
         file.write_all(&self.swf).map_err(|e| bad(&e))?;
         let mut zip = zip::ZipWriter::new(file);
         let mut archive = archive.lock().unwrap();
+        // A plain ZIP is on a made-up site; here that has to be said.
+        let plain = !names.keys().any(|n| archive.index_for_name(n).is_some() || !n.starts_with("content/localhost/"));
         for i in (0..archive.len()).filter(|i| *i != main) {
-            zip.raw_copy_file(archive.by_index_raw(i).map_err(|e| bad(&e))?).map_err(|e| bad(&e))?;
+            let file = archive.by_index_raw(i).map_err(|e| bad(&e))?;
+            let name = format!("{}{}", if plain { "content/localhost/" } else { "" }, file.name().replace('\\', "/"));
+            zip.raw_copy_file_rename(file, name).map_err(|e| bad(&e))?;
         }
         zip.set_comment(comment);
         zip.finish().map_err(|e| bad(&e))?.sync_all().map_err(|e| bad(&e))
@@ -422,6 +426,15 @@ mod tests {
     fn a_swf_carries_the_rest() {
         let files: [(&str, &[u8]); 3] = [("content/a.com/x/Game.swf", b"FWS1"), ("content/a.com/x/level.swf", b"FWS22"), ("content/a.com/i.html", b"<embed src='x/Game.swf' flashvars='a=1'>")];
         let alone: [(&str, &[u8]); 2] = [files[0], ("content.json", b"{}")];
+        let plain = zip(&[("game.swf", b"FWS1"), ("sub/level.swf", b"FWS22")], "", "carry_plain");
+        let to = plain.with_extension("swf");
+        let _ = std::fs::remove_file(&to);
+        Movie::open(&plain).unwrap().write_swf(&to).unwrap();
+        let s = Movie::open(&to).unwrap();
+        assert_eq!(s.site.read(&s.url.join("sub/level.swf").unwrap()).unwrap(), b"FWS22");
+        Movie::open(&plain).unwrap().same(&s).unwrap();
+        std::fs::remove_file(plain).unwrap();
+        std::fs::remove_file(to).unwrap();
         for (n, files) in [&files[..], &alone[..]].iter().enumerate() {
             let p = zip(files, ["http://a.com/i.html", "http://a.com/x/Game.swf"][n], &format!("carry{n}"));
             let to = p.with_extension("swf");
