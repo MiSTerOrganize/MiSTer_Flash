@@ -15,6 +15,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import zipfile
 import zlib
 from pathlib import Path
 
@@ -58,7 +59,7 @@ class Card:
         return dict(l.split() for l in (self.out / "trace").read_text().splitlines())
 
     def markers(self):
-        return {p.name: p.read_text() for p in self.tmp.glob("flash_*")}
+        return {p.name: p.read_text() for p in self.tmp.glob("flash_*") if p.name != "flash_last"}
 
     def handler(self):
         for name in ("flash_reset_marker", "flash_hotswap_marker"):
@@ -126,9 +127,35 @@ print("nothing picked")
 a = Card("a", "America/New_York")
 a.run(["10 shot idle", "11 end"])
 
+print("the list of games")
+l = Card("l")
+(l.root / "games/Flash/Games/T").mkdir(parents=True)
+with zipfile.ZipFile(l.root / "games/Flash/Games/T/Test Game.zip", "w") as z:
+    z.write(movie, "content/a.com/x/movie.swf")
+    z.writestr("content/a.com/data.txt", "x")
+    z.comment = b"http://a.com/x/movie.swf"
+menu, at = presses(20, "A", "A", "A")
+l.run(["15 shot top"] + by_time(menu) + [f"{at + 60} end"])
+picked = (l.root / "config/Flash.s0").read_bytes()
+check("a ZIP starts with one press", picked.rstrip(b"\0") == b"games/Flash/Games/T/Test Game.zip" and len(picked) == 1024
+      and "flash_hotswap_marker" in l.markers(), (picked[:60], l.markers()))
+l.handler()
+menu, at = presses(40, "Pause", "Down", "A")
+log = l.run(by_time(menu) + [f"{at + 5} shot list", f"{at + 10} + X", f"{at + 12} - X", f"{at + 20} end"])
+check("its movie plays", "playing Test Game (http://a.com/x/movie.swf)" in log, log[-500:])
+back, at = presses(at + 5, "X", "X", "X", "Pause")
+log = l.run(by_time(menu + back) + [f"{at + 60} end"])
+check("and goes on after the list is closed", int(max(l.trace(), key=int)) > 60 and "flash_hotswap_marker" not in l.markers(), log[-500:])
+l.handler()
+menu, at = presses(40, "Pause", "Up", "A")
+l.run(by_time(menu) + [f"{at + 20} end"])
+menu, at = presses(20, "A")
+l.run(["15 shot again"] + by_time(menu) + [f"{at + 60} end"])
+check("after Quit the list opens at the last game", (l.root / "config/Flash.s0").read_bytes() == picked)
+
 print("record")
 a.pick(movie)
-menu, at = presses(30, "Pause", "Down", "Down", "A", "Right", "Right", "Down", "A")
+menu, at = presses(30, "Pause", "Down", "Down", "Down", "A", "Right", "Right", "Down", "A")
 a.run(by_time(menu) + [f"{at + 20} end"])
 marks = a.markers()
 check("asks for a recording in slot 3", marks.get("flash_recmode") == "REC" and marks.get("flash_recslot") == "3", marks)
@@ -138,7 +165,7 @@ lines = play_input(5, 20, 420, lag=True)
 # A pause in the middle must leave no trace.
 mid, _ = presses(200, "Pause", "Down", "Up", "Pause")
 lines = [l for l in lines if not 195 <= int(l.split()[0]) < 235] + mid
-stop, at = presses(500, "Pause", "Down", "Down", "A", "A")
+stop, at = presses(500, "Pause", "Down", "Down", "Down", "A", "A")
 log = a.run(by_time(lines + stop) + [f"{at + 30} shot after", f"{at + 31} end"])
 recorded = a.trace()
 take = a.root / "replays/Flash" / f"{movie.stem}_3.inp"
@@ -148,14 +175,14 @@ print("replay on another MiSTer")
 b = Card("b", "Asia/Tokyo")
 b.pick(movie)
 (b.root / "config/flash_player.cfg").write_text("volume=50\nquality=0\n")
-menu, at = presses(30, "Pause", "Down", "Down", "A", "Down", "Down", "A")
+menu, at = presses(30, "Pause", "Down", "Down", "Down", "A", "Down", "Down", "A")
 log = b.run(by_time(menu) + [f"{at} end"])
 check("says there is no recording", "No recording for this game" in log)
 (b.root / "replays/Flash").mkdir(parents=True)
 shutil.copy(take, b.root / "replays/Flash")
 log = b.run(by_time(menu) + [f"{at} end"])
 check("says the slot is empty", "Slot 1 is empty" in log)
-menu, at = presses(30, "Pause", "Down", "Down", "A", "Right", "Right", "Down", "Down", "A")
+menu, at = presses(30, "Pause", "Down", "Down", "Down", "A", "Right", "Right", "Down", "Down", "A")
 b.run(by_time(menu) + [f"{at} end"])
 check("asks for slot 3", b.markers().get("flash_recslot") == "3" and b.markers().get("flash_recmode") == "PLAY")
 b.handler()
@@ -247,7 +274,7 @@ lines = lambda: [l for l in own.read_text().splitlines() if not l.startswith("#"
 check("an older file is moved", lines() == ["A = Q", "Stick pointer = Slow"] and not old.exists())
 own.write_bytes(b"# mine\r\nA = Q\r\nB on frame 3 = Click 10 20\r\n")
 # Options, Controls, down to the button called A, one key on; then Reset, which restarts.
-menu, at = presses(30, "Pause", "Down", "A", "Down", "Down", "Down", "A", *["Down"] * 5, "Right", "X", "X", "Down", "Down", "A")
+menu, at = presses(30, "Pause", "Down", "Down", "A", "Down", "Down", "Down", "A", *["Down"] * 5, "Right", "X", "X", "Down", "Down", "A")
 d.run(by_time(menu) + [f"{at} end"])
 check("the menu writes the file", lines() == ["B on frame 3 = Click 10 20", "A = R"], own.read_text())
 check("a reset keeps it", "flash_reset_marker" in d.markers() and own.read_text().startswith("# mine\n"))
@@ -256,11 +283,11 @@ d.handler()
 log = d.run(["10 end"])
 check("a mistake in a file is named", "not understood: X = Nonsense" in log, log[-400:])
 own.unlink()
-menu, at = presses(30, "Pause", "Down", "A", "Down", "Down", "Down", "A", *["Down"] * 5, "Right")
+menu, at = presses(30, "Pause", "Down", "Down", "A", "Down", "Down", "Down", "A", *["Down"] * 5, "Right")
 undo, at = presses(at, "Left", "Down", "Down", "Right", "Pause")
 d.run(by_time(menu + undo) + [f"{at} end"])
 check("only what differs from the layout is written", lines() == ["X = 0"], own.read_text())
-menu, at = presses(30, "Pause", "Down", "A", "Down", "Down", "Down", "A", "Up", "Up", "A", "Pause")
+menu, at = presses(30, "Pause", "Down", "Down", "A", "Down", "Down", "Down", "A", "Up", "Up", "A", "Pause")
 d.run(by_time(menu) + [f"{at} end"])
 check("back to the default removes it", not own.exists() and not list(own.parent.glob("*.new")))
 

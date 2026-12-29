@@ -145,6 +145,10 @@ drawing; when it is far behind, steps are dropped and it runs slower.
 - The MiSTer menu shows a ZIP as a folder. A movie picked inside one starts from
   there, with the rest of the ZIP as its web site, and has its own saves unless
   it is the movie the ZIP starts with anyway.
+- The core has its own list of games (`browse.rs`) where a ZIP is one item, as
+  for the Neo Geo core. MiSTer only does that for cores its main program knows by
+  name. The list is what an empty core shows, and Load Game in the pause menu.
+  A pick is written to `config/Flash.s0`, just as the MiSTer menu does it.
 
 ## 4. CPU renderer
 
