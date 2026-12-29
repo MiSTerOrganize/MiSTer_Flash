@@ -826,7 +826,24 @@ fn main() {
         .init();
     // Flash --what <files>: say what each would start, for checking a collection.
     // --keys: and the keys that each listens for, with the pad layout from them.
-    let mut args = std::env::args_os().skip(1);
+    // --swf <folder> <zips>: make one SWF of each, which carries the other files.
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|a| a == "--swf").is_some() {
+        let to = std::path::PathBuf::from(args.next().expect("a folder"));
+        let mut bad = 0;
+        for file in args {
+            let made = movie::Movie::open(file.as_ref()).and_then(|m| {
+                let to = to.join(format!("{}.swf", m.name));
+                m.write_swf(&to)?;
+                m.same(&movie::Movie::open(&to)?).inspect_err(|_| drop(std::fs::remove_file(&to)))
+            });
+            if let Err(e) = made {
+                bad += 1;
+                println!("{}\tFAILED: {e}", file.to_string_lossy());
+            }
+        }
+        std::process::exit(i32::from(bad != 0));
+    }
     if let Some(what) = args.next().filter(|a| a == "--what" || a == "--keys") {
         let mut bad = 0;
         for file in args {

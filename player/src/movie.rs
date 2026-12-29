@@ -1,5 +1,10 @@
 //! What is being played: a plain SWF, or a ZIP holding a movie's web site the
 //! way Flashpoint Archive packs it (`content/<host>/<path>`).
+//!
+//! A SWF can also carry the rest of its web site. The movie comes first, as in
+//! any SWF, then a ZIP with the other files. The ZIP's comment has the address
+//! and then `movie <bytes> <name>`: where the movie ends and what it was called.
+//! `Flash --swf <folder> <zips>` makes them.
 
 use ruffle_core::tag_utils::SwfMovieData;
 use std::collections::HashMap;
@@ -16,7 +21,23 @@ type Archive = zip::ZipArchive<BufReader<File>>;
 pub enum Site {
     /// The folder a plain SWF sits in; its neighbours can be loaded.
     Folder(PathBuf),
-    Zip { archive: Mutex<Archive>, names: HashMap<String, usize> },
+    Zip { archive: Mutex<Archive>, names: HashMap<String, usize>, front: Option<Front> },
+}
+
+/// The movie at the front of a SWF that carries more.
+pub struct Front {
+    file: PathBuf,
+    size: u64,
+    /// As in `names`.
+    name: String,
+}
+
+impl Front {
+    fn read(&self) -> Option<Vec<u8>> {
+        let mut data = Vec::new();
+        File::open(&self.file).ok()?.take(self.size).read_to_end(&mut data).ok()?;
+        (data.len() as u64 == self.size).then_some(data)
+    }
 }
 
 pub struct Movie {
@@ -51,24 +72,36 @@ impl Site {
                 }
                 std::fs::read(dir.join(name)).ok()
             }
-            Site::Zip { archive, names } => {
-                let key = key(url);
-                // The address may say www. where the archive does not.
-                let www = key.strip_prefix("content/www.").map(|k| format!("content/{k}"));
-                let index = std::iter::once(&key).chain(&www).find_map(|key| {
-                    // A folder means the page in it.
-                    let folder = key.trim_end_matches('/');
-                    names.get(key).or_else(|| {
-                        ["index.html", "index.htm", "index.php", "default.htm", "default.html"]
-                            .iter()
-                            .find_map(|page| names.get(&format!("{folder}/{page}")))
-                    })
-                })?;
+            Site::Zip { archive, front, .. } => {
+                let index = match self.find(url)? {
+                    Some(index) => index,
+                    None => return front.as_ref()?.read(),
+                };
                 let mut data = Vec::new();
-                archive.lock().unwrap().by_index(*index).ok()?.read_to_end(&mut data).ok()?;
+                archive.lock().unwrap().by_index(index).ok()?.read_to_end(&mut data).ok()?;
                 Some(data)
             }
         }
+    }
+
+    /// Which file of the ZIP an address means; `Some(None)` is the movie in front.
+    fn find(&self, url: &Url) -> Option<Option<usize>> {
+        let Site::Zip { names, front, .. } = self else { return None };
+        let get = |name: &str| {
+            if front.as_ref().is_some_and(|f| f.name == name) { Some(None) } else { names.get(name).map(|i| Some(*i)) }
+        };
+                let key = key(url);
+                // The address may say www. where the archive does not.
+                let www = key.strip_prefix("content/www.").map(|k| format!("content/{k}"));
+                std::iter::once(&key).chain(&www).find_map(|key| {
+                    // A folder means the page in it.
+                    let folder = key.trim_end_matches('/');
+                    get(key).or_else(|| {
+                        ["index.html", "index.htm", "index.php", "default.htm", "default.html"]
+                            .iter()
+                            .find_map(|page| get(&format!("{folder}/{page}")))
+                    })
+                })
     }
 }
 
@@ -142,6 +175,8 @@ fn open_zip(path: &Path, wanted: Option<&str>) -> Result<(Url, Vec<u8>, Site), S
     // it as the first line of the ZIP's comment.
     let comment = String::from_utf8_lossy(archive.comment()).into_owned();
     let start = comment.lines().next().unwrap_or("").trim();
+    let front = comment.lines().nth(1).and_then(|l| l.strip_prefix("movie ")?.split_once(' '))
+        .and_then(|(size, name)| Some(Front { file: path.into(), size: size.parse().ok()?, name: name.trim().into() }));
     let mut names = HashMap::new();
     let mut movies = Vec::new();
     for i in 0..archive.len() {
@@ -161,10 +196,10 @@ fn open_zip(path: &Path, wanted: Option<&str>) -> Result<(Url, Vec<u8>, Site), S
     let start = Url::parse(start).ok().filter(|u| u.has_host());
     let guess = guess.and_then(|g| Url::parse(&g).ok());
     // A ZIP that is not Flashpoint's: everything is on one made-up site.
-    if !names.keys().any(|n| n.starts_with("content/")) {
+    if front.is_none() && !names.keys().any(|n| n.starts_with("content/")) {
         names = names.into_iter().map(|(n, i)| (format!("content/localhost/{n}"), i)).collect();
     }
-    let site = Site::Zip { archive: Mutex::new(archive), names };
+    let site = Site::Zip { archive: Mutex::new(archive), names, front };
     if let Some(name) = wanted {
         let name = name.strip_prefix("content/").map_or_else(|| format!("localhost/{name}"), String::from);
         let url = Url::parse(&format!("http://{}", name.replace('%', "%25").replace('#', "%23").replace('?', "%3F")));
@@ -189,13 +224,67 @@ fn open_zip(path: &Path, wanted: Option<&str>) -> Result<(Url, Vec<u8>, Site), S
     Ok((url, swf, site))
 }
 
+/// A SWF with the rest of its web site behind it.
+fn carries_more(path: &Path) -> Option<Result<(Url, Vec<u8>, Site), String>> {
+    let archive = Archive::new(BufReader::new(File::open(path).ok()?)).ok()?;
+    let ours = String::from_utf8_lossy(archive.comment()).lines().nth(1).is_some_and(|l| l.starts_with("movie "));
+    ours.then(|| open_zip(path, None))
+}
+
 impl Movie {
+    /// Writes it as one SWF that carries the other files of its ZIP.
+    pub fn write_swf(&self, to: &Path) -> Result<(), String> {
+        let bad = |e: &dyn std::fmt::Display| e.to_string();
+        let Site::Zip { archive, names, .. } = &*self.site else { return Err("not from a ZIP".into()) };
+        let Some(Some(main)) = self.site.find(&self.url) else { return Err("no movie".into()) };
+        let name = names.iter().find(|(_, i)| **i == main).map(|(n, _)| n).ok_or("no name")?;
+        let comment = format!("{}\nmovie {} {name}", self.url, self.swf.len());
+        if comment.len() > 0xFFFF || name.contains('\n') {
+            return Err("the address is too long".into());
+        }
+        let mut file = File::options().read(true).write(true).create_new(true).open(to).map_err(|e| bad(&e))?;
+        file.write_all(&self.swf).map_err(|e| bad(&e))?;
+        let mut zip = zip::ZipWriter::new(file);
+        let mut archive = archive.lock().unwrap();
+        for i in (0..archive.len()).filter(|i| *i != main) {
+            zip.raw_copy_file(archive.by_index_raw(i).map_err(|e| bad(&e))?).map_err(|e| bad(&e))?;
+        }
+        zip.set_comment(comment);
+        zip.finish().map_err(|e| bad(&e))?.sync_all().map_err(|e| bad(&e))
+    }
+
+    /// The same game, file for file?
+    pub fn same(&self, other: &Self) -> Result<(), String> {
+        let (Site::Zip { names, .. }, Site::Zip { names: more, .. }) = (&*self.site, &*other.site) else { return Err("not ZIPs".into()) };
+        if (&self.name, &self.url, &self.swf) != (&other.name, &other.url, &other.swf) {
+            return Err("another movie".into());
+        }
+        if names.len() != more.len() + 1 || self.others() != other.others() {
+            return Err("not as many files".into());
+        }
+        for name in names.keys() {
+            let read = |m: &Self| {
+                let Site::Zip { archive, names, front } = &*m.site else { return None };
+                if front.as_ref().is_some_and(|f| f.name == *name) {
+                    return front.as_ref()?.read();
+                }
+                let mut data = Vec::new();
+                archive.lock().unwrap().by_index(*names.get(name)?).ok()?.read_to_end(&mut data).ok()?;
+                Some(data)
+            };
+            if read(self).is_none_or(|a| read(other) != Some(a)) {
+                return Err(format!("{name} differs"));
+            }
+        }
+        Ok(())
+    }
+
     /// The other movies that came with this one, the biggest first: some
     /// games are a small movie that loads the real one.
     pub fn others(&self) -> Vec<Vec<u8>> {
         // Enough for all but a few, and it does not take long.
         const MOST: u64 = 16 << 20;
-        let Site::Zip { archive, names } = &*self.site else { return Vec::new() };
+        let Site::Zip { archive, names, .. } = &*self.site else { return Vec::new() };
         let mut archive = archive.lock().unwrap();
         let mut found: Vec<(u64, usize)> = names.iter().filter(|(n, _)| n.ends_with(".swf"))
             .filter_map(|(_, i)| Some((archive.by_index_raw(*i).ok()?.size(), *i))).collect();
@@ -234,6 +323,8 @@ impl Movie {
         let zip = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
         let (url, swf, site) = if zip {
             open_zip(path, None)?
+        } else if let Some(found) = carries_more(path) {
+            found?
         } else {
             let path = path.canonicalize().map_err(|e| e.to_string())?;
             let url = Url::from_file_path(&path).map_err(|()| "bad path")?;
@@ -325,6 +416,27 @@ mod tests {
             assert!(read(bad).is_none(), "{bad}");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_swf_carries_the_rest() {
+        let files: [(&str, &[u8]); 3] = [("content/a.com/x/Game.swf", b"FWS1"), ("content/a.com/x/level.swf", b"FWS22"), ("content/a.com/i.html", b"<embed src='x/Game.swf' flashvars='a=1'>")];
+        let alone: [(&str, &[u8]); 2] = [files[0], ("content.json", b"{}")];
+        for (n, files) in [&files[..], &alone[..]].iter().enumerate() {
+            let p = zip(files, ["http://a.com/i.html", "http://a.com/x/Game.swf"][n], &format!("carry{n}"));
+            let to = p.with_extension("swf");
+            let _ = std::fs::remove_file(&to);
+            let m = Movie::open(&p).unwrap();
+            m.write_swf(&to).unwrap();
+            assert!(m.write_swf(&to).is_err(), "it must not write over anything");
+            let s = Movie::open(&to).unwrap();
+            m.same(&s).unwrap();
+            assert_eq!(s.url.query(), [Some("a=1"), None][n]);
+            assert_eq!(s.site.read(&s.url).unwrap(), b"FWS1");
+            assert_eq!(s.site.read(&s.url.join("level.swf?x").unwrap()).is_some(), n == 0);
+            std::fs::remove_file(&p).unwrap();
+            std::fs::remove_file(&to).unwrap();
+        }
     }
 
     fn starts(files: &[(&str, &[u8])], comment: &str, name: &str) -> String {

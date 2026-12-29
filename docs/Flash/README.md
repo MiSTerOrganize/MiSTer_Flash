@@ -8,7 +8,7 @@ Plays Flash games and animations on MiSTer FPGA. [Ruffle](https://github.com/ruf
 
 - **Picture** - 512x224 at 60.10 Hz with the timing of the MiSTer SNES core in its high-resolution mode. The whole stage of the movie is always on the screen.
 - **Sound** - 32,070 Hz stereo, clocked the way the SNES core clocks it.
-- **Movies** - `.swf` files, and `.zip` files that hold a movie together with the other files of its web site, such as those of Flashpoint Archive. The MiSTer menu shows a ZIP as a folder: go into it and pick the `.swf`.
+- **Movies** - `.swf` files, and `.zip` files that hold a movie together with the other files of its web site, such as those of Flashpoint Archive. The MiSTer menu shows a ZIP as a folder: go into it and pick the `.swf`. A `.swf` can also carry those other files itself, so that the game is one file which starts with one press; `Flash --swf <folder> <zips>` makes such files from ZIPs.
 - **Controls** - two pads, a mouse and a keyboard. Every pad button can be set for each movie.
 - **Recordings** - eight for each movie. A recording plays back exactly, on any MiSTer.
 - **Saves** - what a game stores is kept for each movie.

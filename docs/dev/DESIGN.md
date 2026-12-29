@@ -150,6 +150,10 @@ drawing; when it is far behind, steps are dropped and it runs slower.
 - The MiSTer menu shows a ZIP as a folder. A movie picked inside one starts from
   there, with the rest of the ZIP as its web site, and has its own saves unless
   it is the movie the ZIP starts with anyway.
+- All-in-one SWF: the movie, then a ZIP with the other files, in one `.swf`. The
+  ZIP's comment holds the address and `movie <bytes> <name>`. `--swf` makes them
+  and compares each with its ZIP, file by file. Of 100 random games all played
+  the same as their ZIP; a bare SWF did not in 12 of 20 games with more files.
 
 ## 4. CPU renderer
 
