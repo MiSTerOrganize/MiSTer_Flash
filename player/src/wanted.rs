@@ -170,6 +170,12 @@ type Asked = BTreeMap<i32, (u32, BTreeMap<Job, u32>)>;
 #[derive(Default)]
 pub struct Wanted {
     keys: Asked,
+    /// It reads where the mouse is.
+    mouse: bool,
+    /// It has something to click.
+    clicks: bool,
+    /// It was made with a game engine or Adobe's components.
+    engine: bool,
     /// Those of the script at hand.
     here: Asked,
     /// Numbers in variables like jumpKey, for when nothing better is found.
@@ -300,6 +306,10 @@ impl Wanted {
     }
 
     fn movie(&mut self, data: &swf::SwfBuf, depth: u32) {
+        let has = |words: &[&str]| words.iter().any(|w| memchr::memmem::find(&data.data, w.as_bytes()).is_some());
+        self.mouse |= has(&["_xmouse", "_ymouse", "mouseX", "mouseY", "onMouseDown", "startDrag"]);
+        self.clicks |= has(&["onRelease", "onPress", "onMouse", "MouseEvent", "mouseDown"]);
+        self.engine |= has(&["flixel", "flashpunk", "stencyl", "mx.core", "mx.managers", "fl.controls"]);
         let Ok(movie) = swf::parse_swf(data) else { return };
         let how = Avm1 { whole: &data.data, version: movie.header.version(), encoding: swf::SwfStr::encoding_for_version(movie.header.version()) };
         // The first time shows which variables hold keys, the second what is asked of them.
@@ -327,6 +337,7 @@ impl Wanted {
                     }
                 }
                 Tag::DefineButton(b) | Tag::DefineButton2(b) => {
+                    self.clicks = true;
                     for a in &b.actions {
                         self.script1(a.action_data, how);
                         if let Some(k) = a.key_press() {
@@ -920,6 +931,14 @@ impl Wanted {
     // --- The pad ----------------------------------------------------------
 
     /// For the log: the keys, how often, and what for.
+    /// Whether the player needs a mouse, as far as can be told: nothing moves
+    /// with keys and there is something to click, or it reads where the mouse
+    /// is. Engines do that in every game, so theirs does not count.
+    pub fn wants_mouse(&self) -> bool {
+        let moves = [[37, 39], [38, 40], [65, 68]].iter().any(|two| two.iter().all(|k| self.keys.contains_key(k)));
+        self.mouse && !(moves && self.engine) || self.clicks && !moves
+    }
+
     pub fn list(&self) -> String {
         let one = |(k, (n, jobs)): (&i32, &(u32, BTreeMap<Job, u32>))| {
             format!("{}x{n}{}", name(*k).unwrap_or(k.to_string()), jobs.iter().map(|(j, n)| format!(" {j:?}{n}")).collect::<String>())

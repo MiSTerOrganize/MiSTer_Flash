@@ -46,8 +46,6 @@ pub const QUALITIES: [&str; 2] = ["Low", "High"];
 pub enum Outcome {
     None,
     Close,
-    /// Show the list of games.
-    Load,
     Record,
     StopRecording,
     Play,
@@ -58,50 +56,13 @@ pub enum Outcome {
     SlotChanged,
 }
 
-/// What is newly pressed on the pads and the keyboard, for moving in a list.
-pub struct Buttons {
-    old: u32,
-    held: u32,
-}
-
-impl Buttons {
-    /// What is down now does not count until it is let go of.
-    pub fn new(raw: &Raw) -> Self {
-        Buttons { old: raw.pads[0] | raw.pads[1], held: 0 }
-    }
-
-    pub fn step(&mut self, raw: &Raw) -> u32 {
-        const REPEATS: u32 = pad::UP | pad::DOWN | pad::LEFT | pad::RIGHT;
-        let now = raw.pads[0] | raw.pads[1];
-        let mut pressed = now & !self.old;
-        // Held directions repeat: after 24 pictures, then every 6.
-        self.held = if now & REPEATS != 0 && now == self.old { self.held + 1 } else { 0 };
-        if self.held >= 24 && self.held % 6 == 0 {
-            pressed |= now & REPEATS;
-        }
-        self.old = now;
-        for key in raw.keys.iter().filter(|k| **k & 0x200 != 0) {
-            pressed |= match key & 0x1FF {
-                0x175 => pad::UP,
-                0x172 => pad::DOWN,
-                0x16B => pad::LEFT,
-                0x174 => pad::RIGHT,
-                0x5A | 0x15A | 0x29 => pad::A,
-                0x76 | 0x66 => pad::Y,
-                F11 => pad::PAUSE,
-                _ => 0,
-            };
-        }
-        pressed
-    }
-}
-
 pub struct Menu {
     screen: Screen,
     row: usize,
     /// Which pad the controls page shows.
     player: usize,
-    buttons: Buttons,
+    old: u32,
+    held: u32,
     /// Where the row was on the screen before.
     back: usize,
 }
@@ -114,14 +75,14 @@ pub fn pause_pressed(raw: &Raw, old: &Raw) -> bool {
 
 impl Menu {
     pub fn open(raw: &Raw) -> Self {
-        Menu { screen: Screen::Main, row: 0, player: 0, buttons: Buttons::new(raw), back: 0 }
+        Menu { screen: Screen::Main, row: 0, player: 0, old: raw.pads[0] | raw.pads[1], held: 0, back: 0 }
     }
 
     fn rows(&self, s: &State) -> Vec<String> {
         let mut rows: Vec<String> = Vec::new();
         match self.screen {
             Screen::Main => {
-                rows.extend(["Continue", "Load Game", "Options", "Recording", "Reset", "Quit"].map(String::from));
+                rows.extend(["Continue", "Options", "Recording", "Reset", "Quit"].map(String::from));
             }
             Screen::Options => rows.extend([
                 format!("Volume       {}%", s.volume),
@@ -193,9 +154,9 @@ impl Menu {
     fn up_a_screen(&mut self) -> Outcome {
         match self.screen {
             Screen::Main => return Outcome::Close,
-            Screen::Options => self.go(Screen::Main, 2),
-            Screen::Recording => self.go(Screen::Main, 3),
-            Screen::Confirm => self.go(Screen::Main, 5),
+            Screen::Options => self.go(Screen::Main, 1),
+            Screen::Recording => self.go(Screen::Main, 2),
+            Screen::Confirm => self.go(Screen::Main, 4),
             Screen::Controls => self.go(Screen::Options, self.back),
         }
         Outcome::None
@@ -203,7 +164,27 @@ impl Menu {
 
     /// One picture's worth of input. The second value is whether to draw again.
     pub fn step(&mut self, raw: &Raw, s: &mut State) -> (Outcome, bool) {
-        let pressed = self.buttons.step(raw);
+        const REPEATS: u32 = pad::UP | pad::DOWN | pad::LEFT | pad::RIGHT;
+        let now = raw.pads[0] | raw.pads[1];
+        let mut pressed = now & !self.old;
+        // Held directions repeat: after 24 pictures, then every 6.
+        self.held = if now & REPEATS != 0 && now == self.old { self.held + 1 } else { 0 };
+        if self.held >= 24 && self.held % 6 == 0 {
+            pressed |= now & REPEATS;
+        }
+        self.old = now;
+        for key in raw.keys.iter().filter(|k| **k & 0x200 != 0) {
+            pressed |= match key & 0x1FF {
+                0x175 => pad::UP,
+                0x172 => pad::DOWN,
+                0x16B => pad::LEFT,
+                0x174 => pad::RIGHT,
+                0x5A | 0x15A | 0x29 => pad::A,
+                0x76 | 0x66 => pad::Y,
+                F11 => pad::PAUSE,
+                _ => 0,
+            };
+        }
         if pressed == 0 {
             return (Outcome::None, false);
         }
@@ -258,11 +239,9 @@ impl Menu {
     fn choose(&mut self, s: &mut State) -> Outcome {
         match (self.screen, self.row) {
             (Screen::Main, 0) => return Outcome::Close,
-            (Screen::Main, 1) if s.mode == Mode::Recording => return Outcome::Refused,
-            (Screen::Main, 1) => return Outcome::Load,
-            (Screen::Main, 2) => self.go(Screen::Options, 0),
-            (Screen::Main, 3) => self.go(Screen::Recording, 0),
-            (Screen::Main, 4) => return Outcome::Reset,
+            (Screen::Main, 1) => self.go(Screen::Options, 0),
+            (Screen::Main, 2) => self.go(Screen::Recording, 0),
+            (Screen::Main, 3) => return Outcome::Reset,
             (Screen::Main, _) if s.mode != Mode::Idle => self.go(Screen::Confirm, 0),
             (Screen::Main, _) => return Outcome::Quit,
             (Screen::Options, 3) => {
@@ -324,7 +303,7 @@ mod tests {
             if asks {
                 // Back is first, and returns with Quit still chosen.
                 assert_eq!(press(&mut m, &mut s, &[A]), Outcome::None);
-                assert_eq!((m.screen, m.row), (Screen::Main, 5));
+                assert_eq!((m.screen, m.row), (Screen::Main, 4));
                 assert_eq!(press(&mut m, &mut s, &[A, DOWN, A]), Outcome::Quit);
             }
         }
@@ -344,14 +323,13 @@ mod tests {
     fn slots_go_round_and_settings_lock() {
         use pad::{A, DOWN, LEFT, RIGHT};
         let (mut m, mut s) = (Menu::open(&Raw::default()), state(Mode::Idle));
-        assert_eq!(press(&mut m, &mut s, &[DOWN, DOWN, DOWN, A, LEFT]), Outcome::SlotChanged);
+        assert_eq!(press(&mut m, &mut s, &[DOWN, DOWN, A, LEFT]), Outcome::SlotChanged);
         assert_eq!(s.slot, 8);
         press(&mut m, &mut s, &[RIGHT]);
         assert_eq!(s.slot, 1);
         assert_eq!(press(&mut m, &mut s, &[DOWN, A]), Outcome::Record);
 
         let (mut m, mut s) = (Menu::open(&Raw::default()), state(Mode::Recording));
-        assert_eq!(press(&mut m, &mut s, &[DOWN, A]), Outcome::Refused);
         assert_eq!(press(&mut m, &mut s, &[DOWN, A, DOWN, LEFT]), Outcome::Refused);
         assert_eq!(press(&mut m, &mut s, &[DOWN, DOWN, A, DOWN, RIGHT]), Outcome::Refused);
         assert_eq!((s.quality, &s.controls), (1, &Controls::default()));

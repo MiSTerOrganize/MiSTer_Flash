@@ -909,6 +909,7 @@ dependencies = [
  "indexmap",
  "libc",
  "log",
+ "memchr",
  "percent-encoding",
  "ruffle_core",
  "ruffle_render",

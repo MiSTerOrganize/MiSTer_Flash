@@ -16,8 +16,8 @@ pub const RED: [u8; 3] = [255, 60, 60];
 pub const GREEN: [u8; 3] = [60, 255, 60];
 pub const BLACK: [u8; 3] = [0, 0, 0];
 
-const LETTERS: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-.:?!()>=/%,'#&+";
-const DOTS: [[u8; 7]; 52] = [
+const LETTERS: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-.:?!()>=/%,'";
+const DOTS: [[u8; 7]; 49] = [
     [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E], // 0
     [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
     [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
@@ -67,31 +67,7 @@ const DOTS: [[u8; 7]; 52] = [
     [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
     [0x00, 0x00, 0x00, 0x00, 0x0C, 0x04, 0x08],
     [0x0C, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
-    [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A], // #
-    [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
-    [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
 ];
-
-/// The letter to draw it with: names of games have more kinds than there are here.
-fn plain(letter: char) -> char {
-    match letter.to_lowercase().next().unwrap_or(letter) {
-        'à'..='å' | 'ā' => 'A',
-        'ç' | 'č' | 'ć' => 'C',
-        'è'..='ë' | 'ē' => 'E',
-        'ì'..='ï' => 'I',
-        'ñ' | 'ń' => 'N',
-        'ò'..='ö' | 'ø' | 'ō' => 'O',
-        'š' | 'ś' => 'S',
-        'ù'..='ü' | 'ū' => 'U',
-        'ý' | 'ÿ' => 'Y',
-        'ž' | 'ź' | 'ż' => 'Z',
-        '[' | '{' => '(',
-        ']' | '}' => ')',
-        '_' | '–' | '—' | '~' => '-',
-        '’' | '‘' | '`' | '´' => '\'',
-        c => c.to_ascii_uppercase(),
-    }
-}
 
 /// A picture being drawn on: R G B x, WIDTH across.
 pub struct Canvas<'a>(pub &'a mut [u8]);
@@ -120,7 +96,7 @@ impl Canvas<'_> {
     /// Unknown characters leave a gap.
     pub fn text(&mut self, x: usize, y: usize, text: &str, c: [u8; 3]) {
         for (i, letter) in text.chars().enumerate() {
-            let Some(n) = LETTERS.find(plain(letter)) else { continue };
+            let Some(n) = LETTERS.find(letter.to_ascii_uppercase()) else { continue };
             for (row, bits) in DOTS[n].iter().enumerate() {
                 for column in 0..5 {
                     if bits >> (4 - column) & 1 != 0 {
@@ -212,7 +188,6 @@ mod tests {
 
     #[test]
     fn letters_and_edges() {
-        assert!("Pokémon ÀÖ [2]_#&+".chars().all(|c| c == ' ' || LETTERS.contains(plain(c))));
         assert_eq!(LETTERS.chars().count(), DOTS.len());
         assert!(DOTS.iter().all(|d| d.iter().any(|r| *r != 0)));
         let mut p = vec![0; WIDTH * HEIGHT * 4];

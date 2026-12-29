@@ -9,11 +9,9 @@
 //! small files in `/tmp` say what to do next:
 //!   flash_reset_marker    keep the loaded movie
 //!   flash_hotswap_marker  keep the movie just picked
-//!   flash_last            the movie last played, for where the list of games opens
 //!   flash_recmode         REC or PLAY, with flash_recslot = 1 to 8
 
 mod backends;
-mod browse;
 mod buttons;
 mod card;
 mod clock;
@@ -53,7 +51,6 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use backends::{Files, Pointer, Saves, Sound, Ui};
-use browse::List;
 use input::{Controls, Raw, STAGE, Translator, pad};
 use link::{HEIGHT, Link, Reader, WIDTH};
 use menu::{Menu, Mode, Outcome, State};
@@ -148,27 +145,6 @@ fn picked() -> (Option<SystemTime>, Option<PathBuf>) {
     (time, (!path.is_empty()).then(|| root(&path)))
 }
 
-/// Picks a movie the way the MiSTer menu does.
-fn pick(movie: &Path) -> bool {
-    let name = movie.strip_prefix(root("")).unwrap_or(movie).to_string_lossy();
-    let mut block = name.into_owned().into_bytes();
-    // A whole block, as the menu writes it, with a zero at the end.
-    if block.len() >= 1024 {
-        return false;
-    }
-    block.resize(1024, 0);
-    std::fs::write(root("config/Flash.s0"), block).inspect_err(|e| tracing::error!("Flash.s0: {e}")).is_ok()
-}
-
-/// The folder of the games, where the MiSTer menu looks for it: USB drives and
-/// network shares come before the SD card.
-fn games_folder() -> PathBuf {
-    (0..6).map(|n| format!("../usb{n}/games/Flash"))
-        .chain(["../network/games/Flash", "cifs/games/Flash"].map(String::from))
-        .find_map(|p| root(&p).canonicalize().ok().filter(|p| p.is_dir()))
-        .unwrap_or_else(|| root("games/Flash").canonicalize().unwrap_or_else(|_| root("games/Flash")))
-}
-
 //------------------------------------------------------------------- session
 
 struct Session {
@@ -230,7 +206,7 @@ impl Session {
         clock::at(self.start, self.step * STEP_NS, || {
             while !player.preload(&mut ExecutionLimit::exhausted()) {}
             let rest = buttons.step(&mut player, raw, controls, translator.pointer);
-            for event in translator.step(&rest, controls, hand) {
+            for event in translator.step(&rest, controls, hand && buttons.pointing) {
                 player.handle_event(event);
             }
             pad.step(&mut player, raw, controls, translator.pointer);
@@ -281,6 +257,10 @@ struct App {
     picture: Vec<u8>,
     shown: Vec<u8>,
     notice: Option<(String, u64)>,
+    /// The movie seems to need a mouse.
+    wants_mouse: bool,
+    /// It lies in a folder of animations, which are only watched.
+    cartoon: bool,
     last_vblank: u16,
     old: Raw,
     /// Which pick of the MiSTer menu is being played.
@@ -375,74 +355,23 @@ impl App {
         }
     }
 
-    /// The list of games. Starts the one that is picked; returns the input it was
-    /// closed with, but with no movie to go back to it stays open.
-    fn browse(&mut self, raw: &Raw, stay: bool, late_keys: &mut Vec<u16>) -> Raw {
-        let last = std::fs::read_to_string(tmp("flash_last")).ok().map(PathBuf::from);
-        let mut list = List::open(games_folder(), last.as_deref(), raw);
-        let mut redraw = true;
-        loop {
-            if redraw {
-                let mut c = Canvas(&mut self.shown);
-                list.draw(&mut c);
-                if let Some((text, _)) = &self.notice {
-                    c.notice(text);
-                }
-                self.link.show(&self.shown);
-            }
-            let (_, raw, requests) = self.wait();
-            if requests.reset {
-                self.leave(Some("flash_reset_marker"));
-            }
-            late_keys.extend(raw.keys.iter().filter(|k| **k & 0x200 == 0));
-            let (outcome, drawn) = list.step(&raw);
-            redraw = drawn | self.notice_over();
-            match outcome {
-                browse::Outcome::None => {}
-                browse::Outcome::Close if stay => {}
-                browse::Outcome::Close => return raw,
-                browse::Outcome::Start(movie) => {
-                    self.shown.fill(0);
-                    Canvas(&mut self.shown).text((WIDTH - 10 * osd::CELL.0) / 2, 106, "Loading...", osd::WHITE);
-                    self.link.show(&self.shown);
-                    if pick(&movie) {
-                        self.leave(Some("flash_hotswap_marker"));
-                    }
-                    self.say("Could not start this game", 5);
-                    redraw = true;
-                }
-            }
-        }
-    }
-
     /// Nothing loaded, or it could not be: wait for a pick.
     fn idle(&mut self, error: Option<String>) -> ! {
-        if error.is_none() {
-            let (mut raw, _) = self.link.inputs(&mut self.reader);
-            loop {
-                raw = self.browse(&raw, true, &mut Vec::new());
-            }
-        }
         self.picture.fill(0);
         {
             let mut c = Canvas(&mut self.picture);
             c.text(226, 90, "Flash", osd::YELLOW);
             let lines = match &error {
                 Some(e) => osd::wrap(&format!("Cannot play this file: {e}"), 38),
-                None => Vec::new(),
+                None => vec!["Pick a movie in the MiSTer menu".into()],
             };
             for (i, line) in lines.iter().enumerate().take(8) {
                 c.text((WIDTH - line.len() * osd::CELL.0) / 2, 112 + i * 12, line, osd::WHITE);
             }
-            c.text((WIDTH - 22 * osd::CELL.0) / 2, 196, "Press A to pick a game", osd::GREY);
         }
         let mut shown = false;
-        let mut buttons = menu::Buttons::new(&self.link.inputs(&mut self.reader).0);
         loop {
-            let (_, raw, requests) = self.wait();
-            if buttons.step(&raw) != 0 {
-                self.idle(None);
-            }
+            let (_, _, requests) = self.wait();
             if self.notice_over() || !shown {
                 self.shown.copy_from_slice(&self.picture);
                 if let Some((text, _)) = &self.notice {
@@ -548,6 +477,9 @@ impl App {
             Ok(s) => s,
             Err(e) => self.idle(Some(e)),
         };
+        if self.wants_mouse && !self.cartoon && self.state.controls.speed != 0 && self.state.mode == Mode::Idle && self.notice.is_none() {
+            self.say("Mouse: right stick moves, RB clicks", 5);
+        }
         self.player = Some(session.player.clone());
         // Loading took a while; start in step with the picture.
         self.last_vblank = self.link.vblank();
@@ -706,11 +638,16 @@ impl App {
         let known = games::for_movie(layouts.as_deref().unwrap_or(games::LAYOUTS), &movie.name);
         let usual = if known.is_empty() {
             let from = std::time::Instant::now();
-            let found = wanted::Wanted::in_movie(movie, data).layout();
+            let wanted = wanted::Wanted::in_movie(movie, data);
+            let found = wanted.layout();
+            self.wants_mouse = wanted.wants_mouse();
             tracing::info!("controls found in {} ms: {}", from.elapsed().as_millis(), found.trim().replace('\n', "; "));
             Controls::default().changed(&found)
         } else {
-            Controls::default().changed(&known)
+            let usual = Controls::default().changed(&known);
+            self.wants_mouse = usual.layout.presses.is_empty() && usual.layout.rows.is_empty()
+                && wanted::Wanted::in_movie(movie, data).wants_mouse();
+            usual
         };
         self.state.controls = usual.clone().changed(&read_text(&own_controls(movie)).unwrap_or_default());
         self.state.usual = usual;
@@ -801,12 +738,6 @@ impl App {
             match outcome {
                 Outcome::None => {}
                 Outcome::Close => break raw,
-                Outcome::Load => {
-                    let raw = self.browse(&raw, false, late_keys);
-                    menu = Menu::open(&raw);
-                    self.old = raw;
-                    redraw = true;
-                }
                 Outcome::Record => self.restart_for("REC"),
                 Outcome::Play => self.try_play(movie),
                 Outcome::StopRecording => {
@@ -908,7 +839,8 @@ fn main() {
                     let from = std::time::Instant::now();
                     let wanted = wanted::Wanted::in_movie(&m, &data);
                     let took = from.elapsed().as_millis();
-                    println!("{}\t{}\t{}\t{took} ms", m.name, wanted.list(), wanted.layout().trim().replace('\n', "; "));
+                    println!("{}\t{}\t{}\t{}\t{took} ms", m.name, wanted.list(), wanted.layout().trim().replace('\n', "; "),
+                        if wanted.wants_mouse() { "mouse" } else { "" });
                 }
                 Ok(m) => println!("{}\t{}", m.name, m.url),
                 Err(e) => {
@@ -954,6 +886,8 @@ fn main() {
         picture: vec![0; WIDTH * HEIGHT * 4],
         shown: vec![0; WIDTH * HEIGHT * 4],
         notice: None,
+        wants_mouse: false,
+        cartoon: path.as_deref().and_then(Path::parent).is_some_and(|p| p.to_string_lossy().contains("Animations")),
         old: Raw::default(),
         pick_time,
         new_pick: Arc::default(),
@@ -965,9 +899,6 @@ fn main() {
     app.link.show(&app.picture);
     if let Some(text) = taken("flash_recwarn") {
         app.say(&text, 6);
-    }
-    if let Some(path) = &path {
-        mark("flash_last", &path.canonicalize().unwrap_or_else(|_| path.clone()).to_string_lossy());
     }
     match path.map(|p| Movie::open(&p)) {
         Some(Ok(movie)) => app.run(&movie),

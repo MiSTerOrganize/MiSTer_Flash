@@ -114,8 +114,10 @@ pub struct Buttons {
     old: u32,
     /// Buttons whose press was ours: the movie does not see them.
     taken: u32,
-    /// A mouse is in use, so its owner needs no frame.
-    mouse: bool,
+    /// A mouse or the right stick is in use, so the player needs no frame.
+    pub pointing: bool,
+    /// It was the right stick, and until when that counts.
+    aimed: u64,
     /// A click in progress, and its next part.
     click: Option<((f64, f64), u32)>,
     /// Space and Enter go with it.
@@ -254,9 +256,19 @@ impl Buttons {
     pub fn step(&mut self, player: &mut Player, raw: &Raw, controls: &Controls, pointer: (f64, f64)) -> Raw {
         let mut rest = raw.clone();
         self.steps += 1;
-        self.mouse = if raw.mouse != [0, 0] || raw.buttons != 0 { true } else { self.mouse && raw.pads == [0, 0] };
+        let moves = (raw.pads[0] | raw.pads[1]) & (pad::RIGHT | pad::LEFT | pad::DOWN | pad::UP) != 0;
+        if raw.mouse != [0, 0] || raw.buttons != 0 {
+            (self.pointing, self.aimed) = (true, 0);
+        } else if controls.speed != 0 && raw.sticks[2..].iter().any(|v| games::push(*v) != 0.0) {
+            // Someone who aims and walks stops aiming for a moment now and then.
+            (self.pointing, self.aimed) = (true, self.steps + 120);
+        } else if self.aimed != 0 {
+            self.pointing &= !moves || self.steps < self.aimed;
+        } else {
+            self.pointing &= raw.pads == [0, 0];
+        }
         let layout = &controls.layout;
-        let on = controls.buttons && controls.speed == 0 && !self.mouse
+        let on = controls.buttons && !self.pointing
             && layout.presses.is_empty() && layout.rows.is_empty();
         if !on {
             self.all.clear();

@@ -16,8 +16,6 @@ pub mod pad {
     pub const B: u32 = 1 << 5;
     pub const X: u32 = 1 << 6;
     pub const Y: u32 = 1 << 7;
-    pub const L: u32 = 1 << 8;
-    pub const R: u32 = 1 << 9;
     pub const PAUSE: u32 = 1 << 11;
 }
 
@@ -124,13 +122,16 @@ pub fn button_called(name: &str) -> Option<usize> {
     BUTTONS.iter().position(|b| b.eq_ignore_ascii_case(name))
 }
 
+/// Its place in BUTTONS.
+const RB: usize = 9;
+
 pub const SPEEDS: [&str; 4] = ["Off", "Slow", "Normal", "Fast"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Controls {
     pub keys: [[Action; 11]; 2],
-    /// How fast the right stick moves the pointer: one of SPEEDS. Off, which it
-    /// is at first, means that a pad does not point or click at all.
+    /// How fast the right stick moves the pointer: one of SPEEDS. Off
+    /// means that a pad does not point or click at all.
     pub speed: u8,
     /// Xbox A presses the movie's own buttons.
     pub buttons: bool,
@@ -144,7 +145,7 @@ impl Default for Controls {
             set(["Right", "Left", "Down", "Up", "Ctrl", "Space", "X", "Z", "Shift", "Click", "Enter"]),
             set(["D", "A", "S", "W", "G", "F", "T", "R", "Q", "E", "Tab"]),
         ];
-        Controls { keys, speed: 0, buttons: true, layout: Layout::default() }
+        Controls { keys, speed: 2, buttons: true, layout: Layout::default() }
     }
 }
 
@@ -302,6 +303,8 @@ pub struct Translator {
     pub pointer_used: bool,
     /// A pad used it last, not a mouse.
     by_pad: bool,
+    /// The right stick has moved it, so the pad needs a button that clicks.
+    stick: bool,
     /// The first pad has been used.
     first_pad: bool,
 }
@@ -319,6 +322,7 @@ impl Translator {
             pointer: (f64::from(STAGE.0) / 2.0, f64::from(STAGE.1) / 2.0),
             pointer_used: false,
             by_pad: false,
+            stick: false,
             first_pad: false,
         }
     }
@@ -368,7 +372,7 @@ impl Translator {
         }
     }
 
-    /// `hand` says that the pointer is on something that can be clicked.
+    /// `hand` says that the player is pointing at something that can be clicked.
     pub fn step(&mut self, raw: &Raw, controls: &Controls, hand: bool) -> Vec<PlayerEvent> {
         let mut events = Vec::new();
 
@@ -381,7 +385,7 @@ impl Translator {
         if raw.mouse != [0, 0] || raw.buttons != 0 {
             self.by_pad = false;
         } else if rx != 0.0 || ry != 0.0 {
-            self.by_pad = true;
+            (self.by_pad, self.stick) = (true, true);
         }
         let dx = rx + f64::from(raw.mouse[0]) * 0.5;
         let dy = ry + f64::from(raw.mouse[1]) * 0.5;
@@ -409,7 +413,13 @@ impl Translator {
         // used, the second one plays for player 1.
         self.first_pad |= raw.pads[0] != 0;
         let pads = if self.first_pad { raw.pads } else { [raw.pads[1], 0] };
-        for (set, pad) in controls.keys.iter().zip(pads) {
+        // RB clicks once the right stick is used, also where the game has a key
+        // on it, unless another button does.
+        let mut sets = controls.keys;
+        if points && self.stick && !sets[0].contains(&Action::Click) {
+            sets[0][RB] = Action::Click;
+        }
+        for (set, pad) in sets.iter().zip(pads) {
             for (b, action) in set.iter().enumerate() {
                 let clicks = matches!(action, Action::Click | Action::RightClick);
                 if pad >> b & 1 != 0 && *action != Action::None && (points || !clicks) {
@@ -562,13 +572,13 @@ mod tests {
         // Off: it goes away, and the click button lets go.
         let bumper = Raw { pads: [1 << 9, 0], ..Raw::default() };
         assert_eq!(t.step(&bumper, &on, false).len(), 1);
-        assert_eq!(t.step(&bumper, &Controls::default(), false).len(), 1);
+        assert_eq!(t.step(&bumper, &Controls { speed: 0, ..Controls::default() }, false).len(), 1);
         assert!(!t.pointer_used);
     }
 
     #[test]
-    fn a_pad_does_not_point_or_click_at_first() {
-        let (mut t, c) = (Translator::new(), Controls::default());
+    fn switched_off_a_pad_does_not_point_or_click() {
+        let (mut t, c) = (Translator::new(), Controls { speed: 0, ..Controls::default() });
         let at = t.pointer;
         for pads in [[1 << 9, 0], [0, 0]] {
             assert!(t.step(&Raw { pads, sticks: [0, 0, 127, 127], ..Raw::default() }, &c, true).is_empty());
@@ -577,8 +587,24 @@ mod tests {
         // A mouse still does, and what an older version wrote changes nothing.
         assert_eq!(t.step(&Raw { mouse: [9, 0], buttons: 1, ..Raw::default() }, &c, false).len(), 2);
         assert!(t.pointer_used);
-        assert_eq!(from_text("Pointer = Fast\n"), c);
+        assert_eq!(from_text("Pointer = Fast\n"), Controls::default());
         assert_eq!(from_text("Stick pointer = Fast\n").speed, 3);
+    }
+
+    #[test]
+    fn rb_clicks_once_the_stick_is_used() {
+        let clicks = |text: &str, moved: bool| {
+            let (mut t, c) = (Translator::new(), from_text(text));
+            if moved {
+                t.step(&Raw { sticks: [0, 0, 127, 0], ..Raw::default() }, &c, false);
+            }
+            let events = t.step(&Raw { pads: [1 << RB, 0], ..Raw::default() }, &c, false);
+            matches!(events[0], PlayerEvent::MouseDown { .. })
+        };
+        assert!(clicks("", false) && clicks("", true));
+        assert!(!clicks("RB = C\n", false) && clicks("RB = C\n", true));
+        // Another button clicks, so RB keeps its key.
+        assert!(!clicks("RB = C\nLB = Click\n", true));
     }
 
     #[test]

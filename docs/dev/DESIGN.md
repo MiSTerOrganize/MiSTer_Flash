@@ -142,13 +142,14 @@ drawing; when it is far behind, steps are dropped and it runs slower.
   it sees and picks. `Menu = Click` in `layouts.txt` is for menus it cannot see.
 - Where there is nothing to press and the game has not begun, A clicks the
   middle and presses Space and Enter as well.
+- The right stick is a mouse and RB its button, from the start. Using it puts
+  the yellow frame away until the player goes back to the D-pad or left stick.
+  Where a game has a key on RB, RB clicks from the first push of the stick on.
+- A notice says that a game uses the mouse when its scripts read where the
+  mouse is (`Wanted::wants_mouse`; `Flash --keys` prints it).
 - The MiSTer menu shows a ZIP as a folder. A movie picked inside one starts from
   there, with the rest of the ZIP as its web site, and has its own saves unless
   it is the movie the ZIP starts with anyway.
-- The core has its own list of games (`browse.rs`) where a ZIP is one item, as
-  for the Neo Geo core. MiSTer only does that for cores its main program knows by
-  name. The list is what an empty core shows, and Load Game in the pause menu.
-  A pick is written to `config/Flash.s0`, just as the MiSTer menu does it.
 
 ## 4. CPU renderer
 

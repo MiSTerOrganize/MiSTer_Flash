@@ -8,7 +8,7 @@ Plays Flash games and animations on MiSTer FPGA. [Ruffle](https://github.com/ruf
 
 - **Picture** - 512x224 at 60.10 Hz with the timing of the MiSTer SNES core in its high-resolution mode. The whole stage of the movie is always on the screen.
 - **Sound** - 32,070 Hz stereo, clocked the way the SNES core clocks it.
-- **Movies** - `.swf` files, and `.zip` files that hold a movie together with the other files of its web site, such as those of Flashpoint Archive. The core's own list of games starts a ZIP with one press; the MiSTer menu shows it as a folder, so there you go into it and pick the `.swf`.
+- **Movies** - `.swf` files, and `.zip` files that hold a movie together with the other files of its web site, such as those of Flashpoint Archive. The MiSTer menu shows a ZIP as a folder: go into it and pick the `.swf`.
 - **Controls** - two pads, a mouse and a keyboard. Every pad button can be set for each movie.
 - **Recordings** - eight for each movie. A recording plays back exactly, on any MiSTer.
 - **Saves** - what a game stores is kept for each movie.
@@ -39,10 +39,8 @@ Plays Flash games and animations on MiSTer FPGA. [Ruffle](https://github.com/ruf
 ## Playing
 
 1. Start the Flash core from the MiSTer menu.
-2. The list of games opens by itself. The D-pad moves, A opens a folder or starts a game, and X goes back. Left and right turn the page, and LB and RB go to the next letter.
-3. To pick another game, press Start and choose **Load Game**.
-
-**Load Flash** in the MiSTer menu does the same with the menu's own file list.
+2. Open the core's menu and choose **Load Flash**.
+3. Pick a movie. You can pick another at any time.
 
 ### Buttons
 
@@ -58,7 +56,8 @@ A few games hide their keys, and some use only a mouse. Those get these buttons 
 | X | Z | R |
 | Y | X | T |
 | LB | Shift | Q |
-| RB | - | E |
+| RB | Mouse click | E |
+| Right stick | Mouse pointer | - |
 | Select | Enter | Tab |
 | Start | Pause menu | Pause menu |
 
@@ -66,9 +65,9 @@ With only one pad in use it is player 1, whatever number the MiSTer gave it.
 
 **Starting a game:** press A. On a title screen it also clicks and presses Space and Enter, so "click to start", "press Space" and "press Enter" all work.
 
-**Menus:** when a movie has buttons on the screen, such as Play, just press A. If there are several, a yellow frame shows which one A will press, and the D-pad or left stick moves it. Once you are playing, A goes back to its normal job. If the core guesses wrong in a game, turn **Menu buttons** off in the pause menu under **Options**, **Controls**. Some games draw their own buttons, which the core cannot see; those need the pointer below.
+**Menus:** when a movie has buttons on the screen, such as Play, just press A. If there are several, a yellow frame shows which one A will press, and the D-pad or left stick moves it. Once you are playing, A goes back to its normal job. If the core guesses wrong in a game, turn **Menu buttons** off in the pause menu under **Options**, **Controls**. Some games draw their own buttons, which the core cannot see; use the right stick and RB for those.
 
-**Games made for a mouse:** plug in a USB mouse, or set **Stick pointer** to Slow, Normal or Fast in the pause menu under **Options**, **Controls**. The right stick then moves a pointer and RB clicks; A clicks as well when the pointer is on something that can be clicked. It is off at first, and is remembered for each game.
+**Games made for a mouse:** the right stick moves the mouse pointer and RB clicks. A clicks as well when the pointer is on something that can be clicked. When a game looks like it needs the mouse, the core says so as it starts. **Stick pointer** in the pause menu under **Options**, **Controls** sets the speed or turns it off, and is remembered for each game. A USB mouse works too.
 
 Change the buttons in the pause menu under **Options**, **Controls**. A mouse and a keyboard work as on a PC; **F11** opens the pause menu.
 
@@ -93,7 +92,6 @@ Some games come with their own controls:
 
 ### Pause menu
 
-- **Load Game** - the list of games.
 - **Options** - volume, picture quality, frame rate display and controls. Flash has one volume for everything, so there is no separate one for music.
 - **Recording** - choose one of eight slots, then record or play. Recording starts the movie from the beginning and replaces what was in the slot.
 - **Reset** starts the movie again. **Quit** goes back to picking one.
