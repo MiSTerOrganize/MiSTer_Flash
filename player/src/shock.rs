@@ -169,7 +169,8 @@ struct Scaler {
     across: Vec<(usize, Vec<u16>)>,
     down: Vec<(usize, Vec<u16>)>,
     at: (usize, usize),
-    row: Vec<u16>,
+    row: Vec<[u8; 4]>,
+    sums: Vec<u16>,
 }
 
 fn parts(from: usize, to: usize) -> Vec<(usize, Vec<u16>)> {
@@ -188,6 +189,31 @@ fn parts(from: usize, to: usize) -> Vec<(usize, Vec<u16>)> {
     }).collect()
 }
 
+/// One line of the picture. Two colours are counted at a time: the parts add up
+/// to 256, so that neither runs into the other.
+fn across<const N: usize>(row: &[[u8; 4]], parts: &[(usize, Vec<u16>)], out: &mut [[u8; 4]]) {
+    const TWO: u32 = 0x00FF_00FF;
+    for (out, (first, part)) in out.iter_mut().zip(parts) {
+        let (mut rb, mut g) = (0, 0);
+        // One part more or less from pixel to pixel is usual.
+        if part.len() == N {
+            let (row, part): (&[[u8; 4]; N], &[u16; N]) = (row[*first..][..N].try_into().unwrap(), part[..].try_into().unwrap());
+            for (v, p) in row.iter().zip(part) {
+                let v = u32::from_le_bytes(*v);
+                rb += (v & TWO) * u32::from(*p);
+                g += (v >> 8 & 0xFF) * u32::from(*p);
+            }
+        } else {
+            for (v, p) in row[*first..].iter().zip(part) {
+                let v = u32::from_le_bytes(*v);
+                rb += (v & TWO) * u32::from(*p);
+                g += (v >> 8 & 0xFF) * u32::from(*p);
+            }
+        }
+        *out = (rb >> 8 & TWO | g & 0xFF00 | 0xFF00_0000).to_le_bytes();
+    }
+}
+
 impl Scaler {
     fn show(&mut self, data: &[u8], from: (usize, usize), to: &mut [u8]) {
         if from.0 == 0 || from.1 == 0 || data.len() < from.0 * from.1 * 4 {
@@ -200,30 +226,41 @@ impl Scaler {
             let (w, h) = (size(from.0 as f64 * by * wide, WIDTH), size(from.1 as f64 * by, HEIGHT));
             self.at = (((left * wide).round() as usize).min(WIDTH - w), (top.round() as usize).min(HEIGHT - h));
             (self.across, self.down, self.from) = (parts(from.0, w), parts(from.1, h), from);
+            self.row = vec![[0; 4]; from.0];
             to.as_chunks_mut::<4>().0.fill([0, 0, 0, 255]);
         }
         let stride = from.0 * 4;
+        // As many parts as most pixels have.
+        let usual = self.across[self.across.len() / 2..].iter().take(2).map(|p| p.1.len()).max().unwrap_or(1);
         for (y, (first, part)) in self.down.iter().enumerate() {
             let line = |k: usize| &data[(first + k) * stride..][..stride];
-            self.row.clear();
-            match part[..] {
-                [_] => self.row.extend(line(0).iter().map(|v| u16::from(*v))),
-                [a, b] => self.row.extend(line(0).iter().zip(line(1)).map(|(x, y)| (u16::from(*x) * a + u16::from(*y) * b) >> 8)),
-                [a, b, c] => self.row.extend(line(0).iter().zip(line(1)).zip(line(2))
-                    .map(|((x, y), z)| (u16::from(*x) * a + u16::from(*y) * b + u16::from(*z) * c) >> 8)),
-                _ => {
-                    self.row.resize(stride, 0);
-                    for (k, p) in part.iter().enumerate() {
-                        self.row.iter_mut().zip(line(k)).for_each(|(to, v)| *to += u16::from(*v) * p);
-                    }
-                    self.row.iter_mut().for_each(|v| *v >>= 8);
+            let whole = self.row.as_flattened_mut();
+            let row = match part[..] {
+                [_] => line(0).as_chunks::<4>().0,
+                [a, b] => {
+                    whole.iter_mut().zip(line(0)).zip(line(1)).for_each(|((to, x), y)| *to = ((u16::from(*x) * a + u16::from(*y) * b) >> 8) as u8);
+                    &self.row
                 }
-            }
-            let row = self.row.as_chunks::<4>().0;
-            let out = &mut to[((y + self.at.1) * WIDTH + self.at.0) * 4..][..self.across.len() * 4];
-            for (out, (first, part)) in out.as_chunks_mut::<4>().0.iter_mut().zip(&self.across) {
-                let sum = part.iter().zip(&row[*first..]).fold([0u16; 3], |s, (p, v)| [s[0] + v[0] * p, s[1] + v[1] * p, s[2] + v[2] * p]);
-                *out = [(sum[0] >> 8) as u8, (sum[1] >> 8) as u8, (sum[2] >> 8) as u8, 255];
+                [a, b, c] => {
+                    whole.iter_mut().zip(line(0)).zip(line(1)).zip(line(2))
+                        .for_each(|(((to, x), y), z)| *to = ((u16::from(*x) * a + u16::from(*y) * b + u16::from(*z) * c) >> 8) as u8);
+                    &self.row
+                }
+                _ => {
+                    self.sums.clear();
+                    self.sums.resize(stride, 0);
+                    for (k, p) in part.iter().enumerate() {
+                        self.sums.iter_mut().zip(line(k)).for_each(|(to, v)| *to += u16::from(*v) * p);
+                    }
+                    whole.iter_mut().zip(&self.sums).for_each(|(to, v)| *to = (*v >> 8) as u8);
+                    &self.row
+                }
+            };
+            let out = to[((y + self.at.1) * WIDTH + self.at.0) * 4..][..self.across.len() * 4].as_chunks_mut::<4>().0;
+            match usual {
+                1 => across::<1>(row, &self.across, out),
+                2 => across::<2>(row, &self.across, out),
+                _ => across::<3>(row, &self.across, out),
             }
         }
     }

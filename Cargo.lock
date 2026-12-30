@@ -3228,6 +3228,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "regress"
+version = "0.10.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2057b2325e68a893284d1538021ab90279adac1139957ca2a74426c6f118fb48"
+dependencies = [
+ "hashbrown 0.16.1",
+ "memchr",
+]
+
+[[package]]
 name = "rgb"
 version = "0.8.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3263,7 +3273,7 @@ dependencies = [
  "gc-arena",
  "hashbrown 0.17.1",
  "quick-xml",
- "regress",
+ "regress 0.10.3",
  "ruffle_macros",
  "ruffle_wstr",
  "swf 0.4.0",
@@ -3312,7 +3322,7 @@ dependencies = [
  "quick-xml",
  "rand 0.10.4",
  "realfft",
- "regress",
+ "regress 0.10.3",
  "ruffle_common",
  "ruffle_macros",
  "ruffle_render",
@@ -4452,6 +4462,7 @@ dependencies = [
  "pest",
  "pest_derive",
  "rand 0.9.5",
+ "regress 0.10.5",
  "rgb565",
  "ruffle_core",
  "ruffle_render",

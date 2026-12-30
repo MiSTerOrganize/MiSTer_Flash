@@ -481,6 +481,48 @@ pub fn rect(dst: &mut Bitmap, x1: i32, y1: i32, x2: i32, y2: i32, c: Rgb) -> boo
     true
 }
 
+/// The same for an 8x8 pattern of two colours, or a colour mixed with what is there.
+pub fn pattern(dst: &mut Bitmap, x1: i32, y1: i32, x2: i32, y2: i32, pattern: &[u8; 8], fore: Rgb, back: Rgb, alpha: f32) -> bool {
+    if dst.bit_depth != 32 {
+        return false;
+    }
+    let (w, h) = (dst.width as i32, dst.height as i32);
+    let (left, right, top, bottom) = (x1.max(0), x2.min(w), y1.max(0), y2.min(h));
+    if left >= right || top >= bottom {
+        return true;
+    }
+    if (right - left) * (bottom - top) < 400 {
+        return false; // not worth the tables
+    }
+    dst.matte = None;
+    let table = |c: Rgb| {
+        let mut t = Box::new([[0u8; 4]; 256]);
+        for (v, t) in t.iter_mut().enumerate() {
+            let m = blend_color_alpha((v as u8, v as u8, v as u8), c, alpha);
+            *t = [m.0, m.1, m.2, 0];
+        }
+        t
+    };
+    let (fore, back) = (table(fore), table(back));
+    for y in top..bottom {
+        let row = pattern[(y - y1).rem_euclid(8) as usize];
+        let line = &mut dst.data[(y * w + left) as usize * 4..][..(right - left) as usize * 4];
+        let mix = |p: &mut [u8; 4], t: &[[u8; 4]; 256]| *p = [t[p[0] as usize][0], t[p[1] as usize][1], t[p[2] as usize][2], 0xFF];
+        let line = line.as_chunks_mut::<4>().0;
+        match row {
+            0xFF => line.iter_mut().for_each(|p| mix(p, &fore)),
+            0 => line.iter_mut().for_each(|p| mix(p, &back)),
+            _ => {
+                let first = (left - x1) as u32;
+                for (i, p) in line.iter_mut().enumerate() {
+                    mix(p, if row >> (7 - (i as u32 + first) % 8) & 1 != 0 { &fore } else { &back });
+                }
+            }
+        }
+    }
+    true
+}
+
 thread_local! {
     static SHAPES: RefCell<(usize, FxHashMap<Vec<u32>, std::rc::Rc<Bitmap>>)> = RefCell::default();
 }

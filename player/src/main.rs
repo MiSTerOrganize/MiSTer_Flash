@@ -667,8 +667,13 @@ impl App {
             }
             let logic = now_ns();
             let new = session.draw(&mut self.picture);
+            // Keeping check of the pictures is not part of drawing them.
+            let (mut began, mut logic) = (began, logic);
             if let Some(fake) = &self.link.fake {
+                let from = now_ns();
                 fake.trace(session.steps(), &self.picture);
+                let took = now_ns() - from;
+                (began, logic) = (began + took, logic + took);
             }
             let changed = self.notice_over();
             if now_ns() - fps_from >= 500_000_000 {

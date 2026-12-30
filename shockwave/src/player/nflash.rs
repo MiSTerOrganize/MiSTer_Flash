@@ -50,6 +50,16 @@ thread_local! {
 }
 
 fn clip(sprite: i32) -> Option<Rc<Clip>> { CLIPS.with_borrow(|c| c.get(&sprite).cloned()) }
+thread_local! {
+    /// What scripts set before the clip was there: a variable, or a property of something in it.
+    static EARLY: RefCell<Vec<(i32, String, Option<i32>, HostValue)>> = RefCell::default();
+}
+fn early(sprite: i32, path: &str, property: Option<i32>, value: HostValue) {
+    EARLY.with_borrow_mut(|e| {
+        e.retain(|(s, p, n, _)| (*s, &**p, *n) != (sprite, path, property));
+        if e.len() < 1000 { e.push((sprite, path.into(), property, value)); }
+    });
+}
 fn with<R>(sprite: i32, f: impl FnOnce(&Clip, &mut Player) -> R) -> Option<R> {
     let c = clip(sprite)?;
     let mut p = c.player.lock().unwrap();
@@ -205,10 +215,18 @@ pub fn loaded(sprite: i32, cast_lib: i32, cast_member: i32, data: &[u8], w: u32,
         let mut p = clip.player.lock().unwrap();
         p.run_frame();
         if frame >= 1 || still { p.host_goto(&frame.max(1).to_string(), !still); }
+        for (_, path, property, value) in EARLY.with_borrow_mut(|e| e.extract_if(.., |e| e.0 == sprite).collect::<Vec<_>>()) {
+            match property { Some(n) => p.host_set_property(&path, n.max(0) as usize, &value), None => p.host_set(&path, &value) }
+        }
     }
     note(format_args!("clip for sprite {sprite}: {w}x{h}"));
     nsound::flash(sprite, Some(heard));
     CLIPS.with_borrow_mut(|c| c.insert(sprite, Rc::new(clip)));
+}
+/// Width and height of a Flash file, packed or not.
+pub fn dimensions(data: &[u8]) -> Option<(u16, u16)> {
+    let m = SwfMovieData::from_data(data, String::new(), None, None).ok()?;
+    Some((m.width().to_pixels() as u16, m.height().to_pixels() as u16))
 }
 pub fn unloaded(sprite: i32) {
     nsound::flash(sprite, None);
@@ -216,6 +234,7 @@ pub fn unloaded(sprite: i32) {
     drop(old);
 }
 pub fn reset_all() {
+    EARLY.take();
     let all: Vec<i32> = CLIPS.with_borrow(|c| c.keys().copied().collect());
     for s in all { unloaded(s); }
 }
@@ -298,6 +317,7 @@ fn get(sprite: i32, path: &str) -> HostValue {
 pub fn set_variable(sprite: i32, path: &str, value: &str) -> Result<Fv, JsValue> {
     note(format_args!("sprite {sprite} set {path} = {value}"));
     let done = with(sprite, |_, p| p.host_set(path, &HostValue::String(value.into()))).is_some();
+    if !done { early(sprite, path, None, HostValue::String(value.into())); }
     Ok(Fv(HostValue::Bool(done)))
 }
 fn from_json(v: &serde_json::Value) -> HostValue {
@@ -324,7 +344,7 @@ pub fn get_flash_property(sprite: i32, target: &str, n: i32) -> Result<Fv, JsVal
 }
 pub fn set_flash_property(sprite: i32, target: &str, n: i32, value: &str) {
     let value = value.trim().parse().map_or_else(|_| HostValue::String(value.into()), HostValue::Number);
-    with(sprite, |_, p| p.host_set_property(target, n.max(0) as usize, &value));
+    if with(sprite, |_, p| p.host_set_property(target, n.max(0) as usize, &value)).is_none() { early(sprite, target, Some(n), value); }
 }
 pub fn goto_frame(sprite: i32, to: &str) { note(format_args!("sprite {sprite} goto {to}")); with(sprite, |_, p| p.host_goto(to, true)); }
 /// "the frame of sprite": only a clip that was made to stand still stays there.

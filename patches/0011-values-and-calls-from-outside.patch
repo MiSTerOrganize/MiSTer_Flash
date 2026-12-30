@@ -16,7 +16,7 @@ new file mode 100644
 index 0000000..b787f7f
 --- /dev/null
 +++ b/core/src/host.rs
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,262 @@
 +//! For a program that shows a movie as a part of something of its own (a Flash clip in a
 +//! Shockwave movie): reads and writes variables, calls functions and moves the playhead.
 +
@@ -97,9 +97,25 @@ index 0000000..b787f7f
 +    HostValue::Object(format!("_level0.{name}"))
 +}
 +
++/// Names are the variables of the main timeline unless they say otherwise.
++fn own(path: &str) -> String {
++    let first = path.split(['.', ':', '/']).next().unwrap_or("").to_ascii_lowercase();
++    if path.is_empty() || path.starts_with(['/', '.', ':']) || first.starts_with("_level") || ["_root", "_global"].contains(&&*first) {
++        path.to_owned()
++    } else if path.contains('/') {
++        format!("/{path}")
++    } else {
++        format!("_level0.{path}")
++    }
++}
++
 +fn find<'gc>(act: &mut Activation<'_, 'gc>, path: &str) -> Result<Value<'gc>, Error<'gc>> {
 +    if path.is_empty() {
 +        return Ok(act.context.stage.root_clip().and_then(|r| r.object1()).map_or(Value::Undefined, Value::Object));
++    }
++    let value: Value = act.get_variable(AvmString::new_utf8(act.gc(), own(path)))?.into();
++    if value != Value::Undefined {
++        return Ok(value);
 +    }
 +    let path = AvmString::new_utf8(act.gc(), path);
 +    Ok(act.get_variable(path)?.into())
@@ -158,7 +174,7 @@ index 0000000..b787f7f
 +    pub fn host_set(&mut self, path: &str, value: &HostValue) {
 +        self.host(|act| {
 +            let value = take(act, value)?;
-+            let path = AvmString::new_utf8(act.gc(), path);
++            let path = AvmString::new_utf8(act.gc(), own(path));
 +            act.set_variable(path, value)
 +        });
 +    }
