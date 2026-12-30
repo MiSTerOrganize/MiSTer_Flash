@@ -594,7 +594,17 @@ impl WebGl2RenderingContext {
     fn draw(&self, mode: u32, idx: &[u32]) {
         let s = &mut *self.s.borrow_mut();
         let (Some(p), Some(fb)) = (s.prog.clone(), s.fb.clone()) else { return };
-        let Some(&hi) = idx.iter().max() else { return };
+        let kept;
+        let mut idx = idx;
+        let Some(&(mut hi)) = idx.iter().max() else { return };
+        if hi as usize >= s.corners() {
+            // A triangle with a corner there is no such thing as is left out.
+            let all = s.corners();
+            kept = idx.chunks_exact(3).filter(|t| t.iter().all(|&i| (i as usize) < all)).flatten().copied().collect::<Vec<u32>>();
+            idx = &kept;
+            let Some(&h) = idx.iter().max() else { return };
+            hi = h;
+        }
         let fb = fb.0.borrow();
         let (Some(ct), Some(dt)) = (fb.color.clone(), fb.depth.clone()) else { return };
         let mut verts = std::mem::take(&mut s.out);
@@ -2018,3 +2028,14 @@ fn check() -> bool {
 }
 #[cfg(target_arch = "arm")]
 pub static mut APART: [u64; 34] = [0; 34];
+
+impl State {
+    /// How many corners the model now set has.
+    fn corners(&self) -> usize {
+        let vao = self.vao.0.borrow();
+        let Some(a) = &vao.attr[0] else { return 0 };
+        let b = a.buf.0.borrow();
+        let js_sys::Object::F(v) = &*b else { return 0 };
+        v.len().saturating_sub(a.offset + a.size).checked_div(a.stride).map_or(0, |n| n + 1)
+    }
+}

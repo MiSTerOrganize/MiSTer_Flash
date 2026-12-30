@@ -20,6 +20,8 @@ thread_local! {
     static NOW: Cell<u64> = const { Cell::new(OFF) };
     static START: Cell<u64> = const { Cell::new(0) };
     static SINCE: Cell<u64> = const { Cell::new(0) };
+    static READS: Cell<u32> = const { Cell::new(0) };
+    static STUCK: Cell<bool> = const { Cell::new(false) };
 }
 
 fn real(clock: libc::clockid_t) -> libc::timespec {
@@ -37,6 +39,8 @@ pub fn real_ns(clock: libc::clockid_t) -> u64 {
 pub fn at<R>(start: u64, elapsed: u64, f: impl FnOnce() -> R) -> R {
     START.set(start);
     SINCE.set(real_ns(libc::CLOCK_MONOTONIC));
+    READS.set(0);
+    STUCK.set(false);
     NOW.set(elapsed);
     let result = f();
     NOW.set(OFF);
@@ -49,7 +53,11 @@ unsafe extern "C" fn clock_gettime(clock: libc::clockid_t, out: *mut libc::times
     if now == OFF {
         return unsafe { libc::syscall(libc::SYS_clock_gettime, clock, out) } as libc::c_int;
     }
-    let stuck = real_ns(libc::CLOCK_MONOTONIC) - SINCE.get() > STUCK_NS;
+    // The real clock is slow to ask, so only one time in 64.
+    let n = READS.get().wrapping_add(1);
+    READS.set(n);
+    if n % 64 == 0 && real_ns(libc::CLOCK_MONOTONIC) - SINCE.get() > STUCK_NS { STUCK.set(true); }
+    let stuck = STUCK.get();
     let base = if clock == libc::CLOCK_REALTIME { START.get() } else { JUMP_NS };
     let ns = base + now + if stuck { JUMP_NS } else { 0 };
     unsafe {

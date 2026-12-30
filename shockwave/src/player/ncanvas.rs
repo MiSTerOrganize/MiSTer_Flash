@@ -65,6 +65,19 @@ fn advance(f: &Face, t: Table, c: char, id: GlyphId) -> (f32, f32) {
         _ => (own, 1.0),
     }
 }
+/// The font that has Japanese letters: read only when a movie shows one.
+const JAPANESE: &str = "VL-PGothic-Regular";
+/// The font a letter comes from: the asked one, or the Japanese one for letters that one lacks.
+fn font_of(name: &'static str, f: &Rc<Face>, c: char) -> (&'static str, Rc<Face>, GlyphId) {
+    let id = f.font.glyph_id(c);
+    if id.0 == 0 && c >= '\u{2000}' {
+        if let Some(j) = face(JAPANESE) {
+            let other = j.font.glyph_id(c);
+            if other.0 != 0 { return (JAPANESE, j, other); }
+        }
+    }
+    (name, f.clone(), id)
+}
 fn glyph(name: &'static str, f: &Face, px: f32, wide: f32, id: GlyphId) -> Rc<Glyph> {
     let key = (name, px.to_bits(), wide.to_bits(), id.0);
     if let Some(g) = FONTS.with(|s| s.borrow().glyphs.get(&key).cloned()) { return g; }
@@ -117,7 +130,7 @@ impl Canvas {
     pub fn measure_text(&self, t: &str) -> Result<Metrics, JsValue> {
         let f = self.face().ok_or(JsValue::UNDEFINED)?;
         let (k, table) = (self.px.get(), self.table.get());
-        let w: f32 = t.chars().map(|c| advance(&f, table, c, f.font.glyph_id(c)).0).sum();
+        let w: f32 = t.chars().map(|c| { let (_, f, id) = font_of(self.name.get(), &f, c); advance(&f, table, c, id).0 }).sum();
         Ok(Metrics { width: (w * k) as f64, asc: (f.asc * self.px.get()) as f64, desc: (f.desc * self.px.get()) as f64 })
     }
     pub fn fill_text(&self, t: &str, x: f64, y: f64) {
@@ -126,10 +139,10 @@ impl Canvas {
         let base = ((y + self.dy.get() + (f.top * px) as f64) * self.zoom).round() as i32;
         let mut x = x * self.zoom;
         for c in t.chars() {
-            let id = f.font.glyph_id(c);
+            let (name, f, id) = font_of(self.name.get(), &f, c);
             let (step, wide) = advance(&f, self.table.get(), c, id);
             if !c.is_whitespace() && !c.is_control() {
-                let g = glyph(self.name.get(), &f, px * self.zoom as f32, wide, id);
+                let g = glyph(name, &f, px * self.zoom as f32, wide, id);
                 let left = x.round() as i32 + g.x;
                 for (r, row) in g.dots.chunks(g.w.max(1)).enumerate() {
                     let y = base + g.y + r as i32;

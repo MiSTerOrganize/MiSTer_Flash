@@ -51,7 +51,9 @@ pub fn fetch(url: &Url) -> super::net_task::NetResult {
     let got = FILES.with(|f| {
         let f = f.borrow();
         let f = f.as_ref()?;
-        [host.to_string(), bare.to_string(), format!("www.{bare}")].iter().find_map(|h| f(&format!("{h}{path}")))
+        let hosts = [host.to_string(), bare.to_string(), format!("www.{bare}")];
+        let all = |path: &str| hosts.iter().find_map(|h| f(&format!("{h}{path}")));
+        all(&path).or_else(|| all(path.strip_suffix(".dcr")?))
     });
     if got.is_none() { log::warn!("not in the game's files: {url}"); }
     got.ok_or(4)
@@ -165,6 +167,21 @@ pub fn system_font() {
     });
 }
 
+/// The movie a starter movie has put in a window, and whether it has opened it.
+static WINDOW: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What `go` really has to do: after a window was opened, its movie is shown instead.
+pub fn go_args(args: &Vec<super::DatumRef>) -> Vec<super::DatumRef> {
+    use crate::director::lingo::datum::Datum;
+    if OPENED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        if let Some(name) = WINDOW.lock().unwrap().take() {
+            return reserve_player_mut(|p| vec![p.alloc_datum(Datum::Int(1)), p.alloc_datum(Datum::String(name))]);
+        }
+    }
+    args.clone()
+}
+
 /// Commands the engine does not know. None: really unknown.
 pub fn missing(name: super::symbols::symbol::Symbol, args: &Vec<super::DatumRef>) -> Option<Result<super::DatumRef, super::ScriptError>> {
     use crate::director::lingo::datum::Datum;
@@ -172,7 +189,13 @@ pub fn missing(name: super::symbols::symbol::Symbol, args: &Vec<super::DatumRef>
     match name.to_string().to_lowercase().as_str() {
         "startdropfile" | "closedropfile" => int(0),
         "quit" | "shutdown" | "restart" => Some(super::handlers::movie::MovieHandlers::halt(args)),
-        "windowpresent" => int(0),
+        "windowpresent" => int(WINDOW.lock().unwrap().is_some() as i32),
+        "open" if args.len() == 1 && WINDOW.lock().unwrap().is_some() => { OPENED.store(true, std::sync::atomic::Ordering::Relaxed); Some(Ok(super::DatumRef::Void)) }
+        "window" if args.len() == 1 && super::reserve_player_ref(|p| p.movie.file_name.to_lowercase().contains("wrapper")) => {
+            let name = super::reserve_player_ref(|p| p.get_datum(&args[0]).string_value().ok()).filter(|n| !n.is_empty());
+            if name.is_some() { *WINDOW.lock().unwrap() = name; }
+            Some(Ok(super::DatumRef::Void))
+        }
         "move_cursor" if args.len() == 2 => Some(reserve_player_mut(|p| {
             p.mouse_loc = (p.get_datum(&args[0]).int_value()?, p.get_datum(&args[1]).int_value()?);
             if p.cursor_is_hidden { p.wants_pointer_lock = true; }
@@ -185,10 +208,17 @@ pub fn missing(name: super::symbols::symbol::Symbol, args: &Vec<super::DatumRef>
         "getnthfilenameinfolder" => Some(Ok(reserve_player_mut(|p| p.alloc_datum(Datum::String(String::new()))))),
         "getosdirectory" => Some(Ok(reserve_player_mut(|p| p.alloc_datum(Datum::String("C:\\WINDOWS".into()))))),
         "getlatestnetid" => int(reserve_player_mut(|p| p.net_manager.get_last_task_id().unwrap_or(0)) as i32),
+        n @ ("markerlist" | "keycode") => Some(reserve_player_mut(|p| p.get_movie_prop(super::symbols::symbol::Symbol::from_str(n)))),
+        "fontlist" => Some(Ok(fonts())),
+        "joygetnumattacheddevs" => int(0),
+        "paletteindex" if args.len() == 1 => Some(super::handlers::types::TypeHandlers::color(args)),
+        "pointtoword" | "pointtoline" | "pointtoitem" | "pointtoparagraph" if args.len() == 2 => Some(point_to(&name.to_string(), &args[0], &args[1])),
+        "erase" if args.len() == 1 => Some(super::handlers::datum_handlers::cast_member_ref::CastMemberRefHandlers::call(&args[0], name, &Vec::new())),
+        "intersects" if args.len() == 2 => Some(super::handlers::datum_handlers::sprite::SpriteDatumHandlers::call(&args[0], "intersects", &vec![args[1].clone()])),
         "close" | "minimize" | "maximize" | "movetoback" | "movetofront" if args.len() < 2 => Some(Ok(super::DatumRef::Void)),
         "proplist" if args.is_empty() => Some(Ok(reserve_player_mut(|p| p.alloc_datum(Datum::PropList(Default::default(), false))))),
         "movie" if args.is_empty() => Some(Ok(reserve_player_mut(|p| p.alloc_datum(Datum::MovieRef)))),
-        "trace" | "cachedocverify" | "cachesize" | "clearcache" | "switchcolordepth" | "netstatus" | "browsername" | "proxyserver" => Some(Ok(super::DatumRef::Void)),
+        "puppetpalette" | "installmenu" | "trace" | "cachedocverify" | "cachesize" | "clearcache" | "switchcolordepth" | "netstatus" | "browsername" | "proxyserver" => Some(Ok(super::DatumRef::Void)),
         // Nothing here can speak.
         "voiceinitialize" | "voicecount" | "voicespeak" | "voicestate" | "voicewordpos" | "voicegetvolume" | "voicegetrate" | "voicegetpitch" => int(0),
         "voicestop" | "voicepause" | "voiceresume" | "voiceset" | "voicesetvolume" | "voicesetrate" | "voicesetpitch" => Some(Ok(super::DatumRef::Void)),
@@ -213,6 +243,7 @@ pub fn movie_prop(name: &str) -> i32 {
 }
 /// "set the P of sprite N=V" (or "to V") written as "sprite(N).P = V".
 pub fn old_set(code: &str) -> String {
+    let code = &dotted(code);
     let low = code.to_ascii_lowercase();
     // "set x = 5": the word may be left away. (Not with "to", which is read elsewhere.)
     let first = low.lines().next().unwrap_or("");
@@ -539,6 +570,107 @@ pub fn scripted_sprite(datum: &super::DatumRef, args: &Vec<super::DatumRef>, mak
 /// a × b, both stored by columns.
 pub fn times(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     std::array::from_fn(|i| (0..4).map(|k| a[k * 4 + i % 4] * b[i / 4 * 4 + k]).sum())
+}
+
+thread_local! { static LOOPS: std::cell::RefCell<Vec<super::cast_lib::CastMemberRef>> = const { std::cell::RefCell::new(Vec::new()) }; }
+/// Film loops being entered, so that one that holds itself is entered once.
+pub fn enter_loop(member: &super::cast_lib::CastMemberRef) -> bool {
+    LOOPS.with_borrow_mut(|l| if l.contains(member) { false } else { l.push(member.clone()); true })
+}
+pub fn leave_loop() { LOOPS.with_borrow_mut(|l| { l.pop(); }); }
+
+/// The number of a letter in the one-byte alphabet movies were written with.
+pub fn letter(c: char) -> i32 {
+    if (c as u32) < 128 { return c as i32; }
+    let mut b = [0; 4];
+    let (bytes, _, lost) = encoding_rs::WINDOWS_1252.encode(c.encode_utf8(&mut b));
+    if lost || bytes.len() != 1 { c as i32 } else { bytes[0] as i32 }
+}
+pub fn from_letter(n: u8) -> char {
+    let bytes = [n];
+    let text = encoding_rs::WINDOWS_1252.decode_without_bom_handling(&bytes).0;
+    text.chars().next().unwrap_or(n as char)
+}
+/// A file of the game, by the name or address a script gives.
+pub fn read(name: &str) -> Option<Vec<u8>> {
+    let url = reserve_player_mut(|p| {
+        let name = name.replace('\\', "/");
+        Url::parse(&name).ok().filter(|u| u.has_host()).or_else(|| p.net_manager.base_path.as_ref()?.join(&name).ok())
+    })?;
+    fetch(&url).ok()
+}
+/// sprite.pointToLine(point) and its kind: which line, word or item of the text is there; -1 for none.
+pub fn point_to(what: &str, sprite: &super::DatumRef, point: &super::DatumRef) -> Result<super::DatumRef, super::ScriptError> {
+    use super::cast_member::CastMemberType;
+    use crate::director::lingo::datum::Datum;
+    reserve_player_mut(|p| {
+        let n = p.get_datum(sprite).to_sprite_ref()?;
+        let (at, _) = p.get_datum(point).to_point_inline()?;
+        let c = super::compute_char_at(p, n, at[0] as i32, at[1] as i32);
+        let text = p.movie.score.get_sprite(n).and_then(|s| s.member.clone()).and_then(|m| p.movie.cast_manager.find_member_by_ref(&m)).map(|m| match &m.member_type {
+            CastMemberType::Field(f) => f.text.clone(),
+            CastMemberType::Text(t) => t.text.clone(),
+            _ => String::new(),
+        }).unwrap_or_default();
+        let found = if c < 1 { -1 } else {
+            let before: Vec<char> = text.chars().take(c as usize).collect();
+            let passed = &before[..before.len().saturating_sub(1)];
+            match what.to_ascii_lowercase().as_str() {
+                "pointtoword" => before.iter().enumerate().filter(|(i, c)| !c.is_whitespace() && (*i == 0 || before[i - 1].is_whitespace())).count().max(1) as i32,
+                "pointtoitem" => { let d = p.movie.item_delimiter; passed.iter().filter(|c| **c == d).count() as i32 + 1 }
+                _ => passed.iter().enumerate().filter(|(i, c)| **c == '\r' || (**c == '\n' && (*i == 0 || passed[i - 1] != '\r'))).count() as i32 + 1,
+            }
+        };
+        Ok(p.alloc_datum(Datum::Int(found)))
+    })
+}
+/// "the A of the B of C" written as "C.B.A" (528).
+fn dotted(code: &str) -> String {
+    let mut w: Vec<String> = code.split(' ').map(str::to_string).collect();
+    let mut i = 0;
+    while i + 6 < w.len() {
+        let is = |k: usize, s: &str| w[k].eq_ignore_ascii_case(s);
+        let open = w[i].len() - w[i].trim_start_matches('(').len();
+        let name = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+        let end = w[i + 6].trim_end_matches(')').to_string();
+        if w[i][open..].eq_ignore_ascii_case("the") && is(i + 2, "of") && is(i + 3, "the") && is(i + 5, "of") && name(&w[i + 1]) && name(&w[i + 4]) && name(&end)
+            && !["sprite", "member", "cast", "field", "window", "castlib", "sound", "script"].iter().any(|s| end.eq_ignore_ascii_case(s)) {
+            let whole = format!("{}{}.{}.{}{}", "(".repeat(open), end, w[i + 4], w[i + 1], &w[i + 6][end.len()..]);
+            w.splice(i..i + 7, [whole]);
+        }
+        i += 1;
+    }
+    w.join(" ")
+}
+
+/// A corner of a four-cornered picture: a point, or the first corner of a rect.
+pub fn corner(d: &crate::director::lingo::datum::Datum) -> Result<[f64; 2], super::ScriptError> {
+    match d {
+        crate::director::lingo::datum::Datum::Rect(r, _) => Ok([r[0], r[1]]),
+        d => d.to_point_inline().map(|(p, _)| p),
+    }
+}
+/// The script up the line of ancestors, set on the script itself, that has the handler.
+pub fn in_ancestor(p: &super::DirPlayer, script: &super::cast_lib::CastMemberRef, handler: super::symbols::symbol::Symbol) -> Option<super::cast_lib::CastMemberRef> {
+    let mut at = script.clone();
+    for _ in 0..16 {
+        let up = {
+            let s = p.movie.cast_manager.get_script_by_ref(&at)?;
+            let props = s.properties.borrow();
+            match p.get_datum(props.get(&super::symbols::symbol::Symbol::from_str("ancestor"))?) {
+                crate::director::lingo::datum::Datum::ScriptRef(r) => r.clone(),
+                _ => return None,
+            }
+        };
+        if p.movie.cast_manager.get_script_by_ref(&up)?.get_own_handler(handler).is_some() { return Some(up); }
+        at = up;
+    }
+    None
+}
+/// The fonts there are.
+pub fn fonts() -> super::DatumRef {
+    use crate::director::lingo::datum::{Datum, DatumType};
+    reserve_player_mut(|p| { let l = ["Arial", "Courier New", "Times New Roman", "Verdana"].map(|n| p.alloc_datum(Datum::String(n.to_owned()))); p.alloc_datum(Datum::List(DatumType::List, l.into(), false)) })
 }
 
 /// A list as "put" writes it.

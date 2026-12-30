@@ -355,7 +355,7 @@ fn go(dst: &mut Bitmap, palettes: &PaletteMap, src: &Bitmap, dst_rect: &IntRect,
         return true;
     }
     let keyed = ink == 36 || ink == 2;
-    if !(keyed || ink == 8 || (ink == 0 && !((has_fg || has_bg) && depth == 32))) {
+    if !(keyed || ink == 8 || (ink == 32 && depth == 32 && params.mask_image.is_none()) || (ink == 0 && !((has_fg || has_bg) && depth == 32))) {
         return false;
     }
     let mask = if keyed { None } else { params.mask_image };
@@ -370,10 +370,38 @@ fn go(dst: &mut Bitmap, palettes: &PaletteMap, src: &Bitmap, dst_rect: &IntRect,
             ((r as f32 / 31.0 * 255.0) as u8, (g as f32 / 63.0 * 255.0) as u8, (b as f32 / 31.0 * 255.0) as u8, 255)
         }
     };
-    let hole = (ink == 8 && depth == 32 && src.trim_white_space && !clear).then(|| {
+    let find_hole = || (ink == 8 && depth == 32 && src.trim_white_space && !clear).then(|| {
         let e = read(0, 0);
         matte(src, &|x, y| { let p = read(x, y); (p.0, p.1, p.2) }, (e.0, e.1, e.2))
     });
+    // Under the picture's own mask: which parts show is known from the first time.
+    if let (Some(m), Some(own), true) = (mask, &src.matte, straight && ink == 8 && depth == 32 && !clear && !(has_fg && fg != (0, 0, 0)) && params.mask_offset == (0, 0)) {
+        if std::ptr::eq(m, &**own) && (m.width, m.height) == (src.width, src.height) {
+            let shown = m.shown[src.trim_white_space as usize].get_or_init(|| {
+                let hole = find_hole();
+                super::mask::Shown::new(sw, src.height as usize, |x, y| m.get_bit(x as u16, y as u16) && !hole.as_ref().is_some_and(|h| h[y * sw + x]))
+            });
+            let (first, last) = (cols[0] as usize, cols[0] as usize + cols.len());
+            for (r, &y) in rows.iter().enumerate() {
+                if y < 0 { continue; }
+                let y = y as usize;
+                let line = &mut dst.data[((y0 + r) * dw + x0) * 4..][..cols.len() * 4];
+                for &(a, b) in shown.line(y) {
+                    let (a, b) = ((a as usize).max(first), (b as usize).min(last));
+                    if a >= b { continue; }
+                    let (to, from) = (&mut line[(a - first) * 4..(b - first) * 4], &src.data[(y * sw + a) * 4..(y * sw + b) * 4]);
+                    if alpha >= 0.999 {
+                        to.copy_from_slice(from);
+                        for d in to.chunks_exact_mut(4) { d[3] = 0xFF; }
+                    } else {
+                        for (d, s) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) { mix(d, (s[0], s[1], s[2]), a256); }
+                    }
+                }
+            }
+            return true;
+        }
+    }
+    let hole = find_hole();
     let solid = ink == 0 && depth == 32 && alpha >= 0.999 && !clear && mask.is_none();
     for (r, &y) in rows.iter().enumerate() {
         if y < 0 { continue; }
@@ -389,6 +417,15 @@ fn go(dst: &mut Bitmap, palettes: &PaletteMap, src: &Bitmap, dst_rect: &IntRect,
             let (a, b) = (a256 as u16, 256 - a256 as u16);
             for (d, s) in line.iter_mut().zip(from) { *d = ((*s as u16 * a + *d as u16 * b).wrapping_add(128) >> 8) as u8; }
             for d in line.chunks_exact_mut(4) { d[3] = 0xFF; }
+            continue;
+        }
+        if ink == 32 {
+            for (d, &x) in line.chunks_exact_mut(4).zip(&cols) {
+                if x < 0 { continue; }
+                let s = &src.data[(y * sw + x as usize) * 4..][..4];
+                let a = if s[3] == 255 { a256 } else { (s[3] as u32 * a256 + 127) / 255 };
+                if a > 0 { mix(d, (s[0], s[1], s[2]), a); }
+            }
             continue;
         }
         for (d, &x) in line.chunks_exact_mut(4).zip(&cols) {
