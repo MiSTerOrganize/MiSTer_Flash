@@ -120,6 +120,7 @@ impl Engine {
     /// Does all there is to do at this moment of the clock.
     pub fn step(&mut self) -> Result<(), String> {
         super::nsound::pump();
+        SINCE.set(seconds());
         let now = Instant::now();
         NAPS.with_borrow_mut(|n| n.retain(|(t, w)| { if *t <= now { w.wake_by_ref(); } *t > now }));
         // The limit is for a task that only ever waits for another.
@@ -151,6 +152,7 @@ pub fn size() -> (usize, usize) {
 }
 /// The pointer moves to a place on the stage, or by a distance for a movie that looks around with the mouse.
 pub fn pointer(to: (i32, i32), by: (i32, i32)) {
+    super::native::happened(0);
     let at = reserve_player_mut(|p| {
         p.mouse_loc = if p.wants_pointer_lock { (p.mouse_loc.0 + by.0, p.mouse_loc.1 + by.1) } else { to };
         p.mouse_loc
@@ -159,6 +161,7 @@ pub fn pointer(to: (i32, i32), by: (i32, i32)) {
     crate::forward_mouse_to_nested(2, at.0, at.1);
 }
 pub fn button(down: bool) {
+    if down { super::native::happened(1); }
     let at = reserve_player_mut(|p| { p.movie.mouse_down = down; p.mouse_loc });
     player_dispatch(if down { PlayerVMCommand::MouseDown(at) } else { PlayerVMCommand::MouseUp(at) });
     crate::forward_mouse_to_nested(!down as u8, at.0, at.1);
@@ -169,6 +172,7 @@ pub fn right_button(down: bool) {
 }
 /// `key` and `code` as a browser names them ("a", "ArrowUp" and keyCode).
 pub fn key(down: bool, key: &str, code: u16) {
+    if down { super::native::happened(2); }
     if down { crate::key_down(key.into(), code) } else { crate::key_up(key.into(), code) }
 }
 /// Whether the pointer can be seen, and whether it is a hand.
@@ -177,4 +181,33 @@ pub fn cursor() -> (bool, bool) {
         let over = get_sprite_at(p, p.mouse_loc.0, p.mouse_loc.1, false).and_then(|n| p.movie.score.get_sprite(n as i16)).and_then(|s| s.cursor_ref.as_ref());
         match *over.unwrap_or(&p.cursor) { CursorRef::System(n) => (n != 200 && !p.wants_pointer_lock, n == 280), _ => (true, false) }
     })
+}
+
+/// A wait of the scripts went round once more: true when it has to wait for the next step now.
+pub fn polled() -> bool {
+    let n = WAITS.get() + 1;
+    WAITS.set(if n >= POLLS { 0 } else { n });
+    n >= POLLS
+}
+thread_local! {
+    static WAITS: Cell<u32> = const { Cell::new(0) };
+    static ROUNDS: Cell<u32> = const { Cell::new(0) };
+    static SINCE: Cell<u64> = const { Cell::new(0) };
+    static PATIENCE: Cell<u64> = const { Cell::new(30) };
+}
+/// Real seconds, which do not stand still in a step.
+fn seconds() -> u64 {
+    let mut t = [0 as std::os::raw::c_long; 2];
+    unsafe { libc::syscall(libc::SYS_clock_gettime, libc::CLOCK_MONOTONIC, &mut t) };
+    t[0] as u64
+}
+/// A loop went round (`cost` for a long one): true when this step has taken so long that it will never end.
+/// The first time gets half a minute, as a slow machine may have a lot to prepare.
+pub fn stuck(cost: u32) -> bool {
+    let n = ROUNDS.get() + cost;
+    ROUNDS.set(if n >= 256 { 0 } else { n });
+    if !on() || n < 256 || seconds() - SINCE.get() < PATIENCE.get() { return false; }
+    PATIENCE.set(5);
+    SINCE.set(seconds());
+    true
 }

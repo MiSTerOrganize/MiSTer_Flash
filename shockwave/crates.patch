@@ -547,7 +547,7 @@ index 1a4ba60..ae72908 100644
 +    pub fn as_string(&self) -> Option<std::string::String> { Some(self.0.clone()) }
 +}
 diff --git a/wasm-bindgen-0.2.108/src/lib.rs b/wasm-bindgen-0.2.108/src/lib.rs
-index 9df4a90..28a61db 100644
+index 9df4a90..d7073c0 100644
 --- a/wasm-bindgen-0.2.108/src/lib.rs
 +++ b/wasm-bindgen-0.2.108/src/lib.rs
 @@ -98,7 +98,7 @@ macro_rules! externs {
@@ -615,12 +615,19 @@ index 9df4a90..28a61db 100644
      }
  
      /// Tests whether the type of this JS value is `symbol`
-@@ -1268,7 +1273,7 @@ externs! {
+@@ -1268,13 +1273,13 @@ externs! {
  impl Clone for JsValue {
      #[inline]
      fn clone(&self) -> JsValue {
 -        JsValue::_new(unsafe { __wbindgen_object_clone_ref(self.idx) })
 +        JsValue::_new(self.idx)
+     }
+ }
+ 
+ impl core::fmt::Debug for JsValue {
+     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+-        write!(f, "JsValue({})", self.as_debug_string())
++        write!(f, "JsValue({})", self.idx)
      }
  }
  

@@ -280,11 +280,16 @@ pub fn draw() {
 //---------------------------------------------------------------- what scripts do with a clip
 
 fn number(n: f64) -> String { if n.fract() == 0.0 && n.abs() < 1e15 { (n as i64).to_string() } else { n.to_string() } }
-/// Flash gives numbers as text here.
-fn text(v: HostValue) -> Fv { Fv(if let HostValue::Number(n) = v { HostValue::String(number(n)) } else { v }) }
+/// Flash gives numbers, true and false as text here.
+fn text(v: HostValue) -> Fv { Fv(match v { HostValue::Number(n) => HostValue::String(number(n)), HostValue::Bool(b) => HostValue::String(b.to_string()), v => v }) }
 
 pub fn get_variable(sprite: i32, path: &str) -> Result<Fv, JsValue> { Ok(text(get(sprite, path))) }
 pub fn get_variable_global(sprite: i32, path: &str) -> Result<Fv, JsValue> { Ok(Fv(get(sprite, path))) }
+/// The value itself when it is a number, true or false.
+pub fn plain(sprite: i32, path: &str) -> Option<DatumRef> {
+    let v = get(sprite, path);
+    matches!(v, HostValue::Number(_) | HostValue::Bool(_)).then(|| lingo(&v, 0, 0))
+}
 fn get(sprite: i32, path: &str) -> HostValue {
     let v = with(sprite, |_, p| p.host_get(path)).unwrap_or(HostValue::Void);
     note(format_args!("sprite {sprite} get {path} = {v:?}"));

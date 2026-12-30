@@ -113,6 +113,8 @@ pub fn launch(line: &str) -> Launch {
     l.before = before.join("\n");
     l
 }
+/// How long the movie's own file is.
+pub fn movie_size() -> i32 { (SIZE.load(std::sync::atomic::Ordering::Relaxed) as i32).max(1) }
 /// Loads the movie of a launch line. `run_movie_init` comes next.
 pub async fn load(l: &Launch) -> Result<(), String> {
     let mut more = Vec::new();
@@ -171,13 +173,34 @@ pub fn missing(name: super::symbols::symbol::Symbol, args: &Vec<super::DatumRef>
         "startdropfile" | "closedropfile" => int(0),
         "quit" | "shutdown" | "restart" => Some(super::handlers::movie::MovieHandlers::halt(args)),
         "windowpresent" => int(0),
+        "move_cursor" if args.len() == 2 => Some(reserve_player_mut(|p| {
+            p.mouse_loc = (p.get_datum(&args[0]).int_value()?, p.get_datum(&args[1]).int_value()?);
+            if p.cursor_is_hidden { p.wants_pointer_lock = true; }
+            Ok(super::DatumRef::Void)
+        })),
+        "clickon" => int(CLICK_ON.load(std::sync::atomic::Ordering::Relaxed)),
+        "channel" if args.len() == 1 => Some(reserve_player_mut(|p| p.get_datum(&args[0]).int_value().map(|n| p.alloc_datum(Datum::SpriteRef(n as i16))))),
         // No other windows, and no files of the PC's own.
         "window" => Some(Ok(super::DatumRef::Void)),
         "getnthfilenameinfolder" => Some(Ok(reserve_player_mut(|p| p.alloc_datum(Datum::String(String::new()))))),
         "getosdirectory" => Some(Ok(reserve_player_mut(|p| p.alloc_datum(Datum::String("C:\\WINDOWS".into()))))),
         "getlatestnetid" => int(reserve_player_mut(|p| p.net_manager.get_last_task_id().unwrap_or(0)) as i32),
+        "close" | "minimize" | "maximize" | "movetoback" | "movetofront" if args.len() < 2 => Some(Ok(super::DatumRef::Void)),
+        "proplist" if args.is_empty() => Some(Ok(reserve_player_mut(|p| p.alloc_datum(Datum::PropList(Default::default(), false))))),
+        "movie" if args.is_empty() => Some(Ok(reserve_player_mut(|p| p.alloc_datum(Datum::MovieRef)))),
+        "trace" | "cachedocverify" | "cachesize" | "clearcache" | "switchcolordepth" | "netstatus" | "browsername" | "proxyserver" => Some(Ok(super::DatumRef::Void)),
+        // Nothing here can speak.
+        "voiceinitialize" | "voicecount" | "voicespeak" | "voicestate" | "voicewordpos" | "voicegetvolume" | "voicegetrate" | "voicegetpitch" => int(0),
+        "voicestop" | "voicepause" | "voiceresume" | "voiceset" | "voicesetvolume" | "voicesetrate" | "voicesetpitch" => Some(Ok(super::DatumRef::Void)),
+        _ if !args.is_empty() => {
+            use super::handlers::datum_handlers::{transform3d::*, vector::*};
+            match reserve_player_mut(|p| p.get_datum(&args[0]).clone()) {
+                Datum::Vector(_) => Some(VectorDatumHandlers::call(&args[0], name, &args[1..].to_vec())),
+                Datum::Transform3d(_) => Some(Transform3dDatumHandlers::call(&args[0], name, &args[1..])),
+                _ => None,
+            }
+        }
         "ticks" => Some(reserve_player_mut(|p| p.get_movie_prop(super::symbols::symbol::Symbol::from_str("ticks")))),
-        "cachedocverify" | "cachesize" | "clearcache" | "switchcolordepth" | "netstatus" | "browsername" | "proxyserver" => Some(Ok(super::DatumRef::Void)),
         _ => None,
     }
 }
@@ -191,6 +214,11 @@ pub fn movie_prop(name: &str) -> i32 {
 /// "set the P of sprite N=V" (or "to V") written as "sprite(N).P = V".
 pub fn old_set(code: &str) -> String {
     let low = code.to_ascii_lowercase();
+    // "set x = 5": the word may be left away. (Not with "to", which is read elsewhere.)
+    let first = low.lines().next().unwrap_or("");
+    if low.starts_with("set ") && !low.contains(" of sprite ") && first.contains('=') && !first.split('=').next().unwrap().contains(" to ") {
+        return code[4..].trim_start().to_string();
+    }
     let Some(rest) = low.strip_prefix("set the ") else { return code.to_string() };
     let Some(at) = rest.find(" of sprite ") else { return code.to_string() };
     let (prop, n) = (&code[8..8 + at], &code[8 + at + 11..]);
@@ -294,6 +322,7 @@ pub fn stage() -> String {
             let sc = &p.movie.score;
             for l in &sc.frame_labels { o += &format!("  label {} '{}'\n", l.frame_num, l.label); }
             for (f, t) in &sc.tempo_channel_data { o += &format!("  tempo at {} mode {} value {} wait {} flags {}\n", f + 1, t.tempo, t.tempo_cue_point, t.wait_flags, t.channel_flags); }
+            for (f, c, d) in &sc.sound_channel_data { o += &format!("  sound at {} channel {} member {}\n", f + 1, c, d.cast_member); }
             let mut last = String::new();
             for f in 1..=200 {
                 let s = sc.get_script_in_frame(f).map(|r| format!("{}:{}", r.cast_lib, r.cast_member)).unwrap_or_default();
@@ -339,7 +368,7 @@ pub fn draw_stage(b: &mut Option<crate::player::bitmap::bitmap::Bitmap>) {
         if b.as_ref().is_none_or(|b| (b.width, b.height) != (w, h)) {
             *b = Some(Bitmap::new(w, h, 32, 32, 0, PaletteRef::BuiltIn(get_system_default_palette())));
         }
-        crate::rendering::render_stage_to_bitmap(p, b.as_mut().unwrap(), None);
+        crate::rendering::stage_picture(p, b.as_mut().unwrap());
     })
 }
 
@@ -350,3 +379,184 @@ thread_local!(static PREFS: RefCell<Option<(Get, Set)>> = const { RefCell::new(N
 pub fn set_prefs(get: Get, set: Set) { PREFS.set(Some((get, set))) }
 pub fn pref(name: &str) -> Option<String> { PREFS.with_borrow(|p| p.as_ref().and_then(|p| (p.0)(name))) }
 pub fn set_pref(name: &str, value: &str) { PREFS.with_borrow(|p| if let Some(p) = p { (p.1)(name, value) }) }
+
+/// Runs a line of Lingo inside the running movie, for finding faults.
+pub fn say(code: String) {
+    crate::player::spawn_player_local(async move { if let Err(e) = crate::player::eval::eval_lingo_command(code).await { log::warn!("say: {}", e.message); } });
+}
+
+/// The sprite "the clickOn" speaks of: the topmost one with a script where the button went down.
+pub static CLICK_ON: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// A physics property under the spelling the handlers know: Lingo doesn't tell Active from active.
+pub fn body_prop(name: &str) -> std::borrow::Cow<'_, str> {
+    const MIXED: [&str; 22] = [
+        "angularDamping", "angularMomentum", "angularVelocity", "axisAffinity", "axisMotion", "centerOfMass", "halfExtents", "halfHeight",
+        "isPinned", "isSleeping", "linearDamping", "linearLimit", "linearMomentum", "linearVelocity", "maxDistance", "normalMotion",
+        "pointA", "pointB", "restLength", "sleepMode", "sleepThreshold", "userData",
+    ];
+    if !name.bytes().any(|b| b.is_ascii_uppercase()) && !MIXED.iter().any(|m| m.eq_ignore_ascii_case(name)) { return name.into(); }
+    if let Some(m) = MIXED.iter().find(|m| m.eq_ignore_ascii_case(name)) { return (*m).into(); }
+    const PLAIN: [&str; 16] = ["active", "pinned", "position", "rotation", "mass", "restitution", "friction", "force", "torque", "corrector", "name", "shape", "type", "radius", "orientation", "damping"];
+    match PLAIN.iter().find(|m| m.eq_ignore_ascii_case(name)) { Some(m) => (*m).into(), None => name.into() }
+}
+
+/// crop(member, rect): the member's picture becomes that part of it; its registration point stays where it is in the picture.
+pub fn crop(member: &super::DatumRef, rect: &super::DatumRef) -> Result<super::DatumRef, super::ScriptError> {
+    use crate::director::lingo::datum::Datum;
+    use super::{cast_member::CastMemberType, ScriptError};
+    let image = reserve_player_mut(|p| {
+        let Datum::CastMember(r) = p.get_datum(member).clone() else { return Ok(None) };
+        let m = p.movie.cast_manager.find_member_by_ref(&r).ok_or_else(|| ScriptError::new("crop: member not found".to_string()))?;
+        let CastMemberType::Bitmap(b) = &m.member_type else { return Err(ScriptError::new("crop needs a bitmap member".to_string())) };
+        let image = b.image_ref;
+        Ok(Some((r, image, p.alloc_datum(Datum::BitmapRef(image)))))
+    })?;
+    use super::handlers::datum_handlers::bitmap::BitmapDatumHandlers;
+    let Some((r, old, image)) = image else { return BitmapDatumHandlers::crop(member, &vec![rect.clone()]) };
+    let part = BitmapDatumHandlers::crop(&image, &vec![rect.clone()])?;
+    reserve_player_mut(|p| {
+        let new = *p.get_datum(&part).to_bitmap_ref()?;
+        let (at, _) = p.get_datum(rect).to_rect_inline()?;
+        let Some(bitmap) = p.bitmap_manager.get_bitmap(new).cloned() else { return Ok(super::DatumRef::Void) };
+        let (w, h) = (bitmap.width, bitmap.height);
+        p.bitmap_manager.replace_bitmap(old, bitmap);
+        if let Some(m) = p.movie.cast_manager.find_mut_member_by_ref(&r) {
+            if let CastMemberType::Bitmap(b) = &mut m.member_type {
+                b.info.width = w;
+                b.info.height = h;
+                b.reg_point = (b.reg_point.0 - at[0] as i16, b.reg_point.1 - at[1] as i16);
+                m.reg_point = (b.reg_point.0 as i32, b.reg_point.1 as i32);
+            }
+        }
+        Ok(super::DatumRef::Void)
+    })
+}
+
+/// A model and a group may share a name, and most of the 3D code looks a name up in one list: the models have to come first.
+pub fn models_first(nodes: &mut Vec<crate::director::chunks::w3d::types::W3dNode>) {
+    use crate::director::chunks::w3d::types::W3dNodeType::Model;
+    let models: std::collections::HashSet<_> = nodes.iter().filter(|n| n.node_type == Model).map(|n| n.name).collect();
+    let mut last_model = std::collections::HashMap::new();
+    for (i, n) in nodes.iter().enumerate() { if n.node_type == Model { last_model.insert(n.name, i); } }
+    if !nodes.iter().enumerate().any(|(i, n)| n.node_type != Model && last_model.get(&n.name).is_some_and(|m| *m > i)) { return; }
+    let (after, mut first): (Vec<_>, Vec<_>) = std::mem::take(nodes).into_iter().partition(|n| n.node_type != Model && models.contains(&n.name));
+    first.extend(after);
+    *nodes = first;
+}
+
+type Corners = [Vec<[i32; 4]>; 3];
+#[derive(Clone)]
+struct Face { id: usize, member: crate::player::cast_lib::CastMemberRef, key: super::symbols::symbol::Symbol, mesh: usize, face: usize }
+thread_local! {
+    static LAST_FACE: RefCell<Option<Face>> = const { RefCell::new(None) };
+    static TOUCHING: RefCell<Option<((i32, i32, super::symbols::symbol::Symbol, usize, usize), Rc<Vec<Vec<Corners>>>)>> = const { RefCell::new(None) };
+}
+
+/// Remembers which face of a mesh this list of three corners is, for "face[i].neighbor".
+pub fn face_served(list: super::DatumRef, member: &crate::player::cast_lib::CastMemberRef, key: super::symbols::symbol::Symbol, mesh: usize, face: usize) -> super::DatumRef {
+    if let super::DatumRef::Ref(id, ..) = &list {
+        let id = *id as usize;
+        LAST_FACE.with(|l| *l.borrow_mut() = Some(Face { id, member: member.clone(), key, mesh, face }));
+    }
+    list
+}
+
+/// face[i].neighbor: for each corner, the faces across the edge opposite of it as [mesh, face, its corner, flipped].
+pub fn neighbors(player: &mut super::DirPlayer, list: &super::DatumRef) -> Option<super::DatumRef> {
+    use crate::director::lingo::datum::{Datum, DatumType};
+    let super::DatumRef::Ref(id, ..) = list else { return None };
+    let f = LAST_FACE.with(|l| l.borrow().clone()).filter(|f| f.id == *id as usize)?;
+    let scene = player.movie.cast_manager.find_member_by_ref(&f.member)?.member_type.as_shockwave3d()?.parsed_scene.clone()?;
+    let meshes: Vec<(&[[f32; 3]], &[[u32; 3]])> = match scene.clod_meshes.get(&f.key) {
+        Some(m) => m.iter().map(|m| (&m.positions[..], &m.faces[..])).collect(),
+        None => {
+            let mut raw: Vec<_> = scene.raw_meshes.iter().filter(|m| m.name == f.key).collect();
+            raw.sort_by_key(|m| m.chain_index);
+            raw.into_iter().map(|m| (&m.positions[..], &m.faces[..])).collect()
+        }
+    };
+    let what = (f.member.cast_lib, f.member.cast_member, f.key, meshes.iter().map(|m| m.0.len()).sum(), meshes.iter().map(|m| m.1.len()).sum());
+    let known = TOUCHING.with(|t| t.borrow().as_ref().filter(|t| t.0 == what).map(|t| t.1.clone()));
+    let all = known.unwrap_or_else(|| {
+        let all = Rc::new(touching(&meshes));
+        TOUCHING.with(|t| *t.borrow_mut() = Some((what, all.clone())));
+        all
+    });
+    let corners = all.get(f.mesh)?.get(f.face)?;
+    let mut out = std::collections::VecDeque::new();
+    for corner in corners {
+        let mut faces = std::collections::VecDeque::new();
+        for n in corner {
+            let four = n.iter().map(|v| player.alloc_datum(Datum::Int(*v))).collect();
+            faces.push_back(player.alloc_datum(Datum::List(DatumType::List, four, false)));
+        }
+        out.push_back(player.alloc_datum(Datum::List(DatumType::List, faces, false)));
+    }
+    Some(player.alloc_datum(Datum::List(DatumType::List, out, false)))
+}
+
+/// Which faces share an edge, by where the corners are (corners are doubled where materials meet).
+fn touching(meshes: &[(&[[f32; 3]], &[[u32; 3]])]) -> Vec<Vec<Corners>> {
+    let spot = |m: usize, v: u32| meshes[m].0.get(v as usize).map_or([0u32; 3], |p| p.map(|c| (c + 0.0).to_bits()));
+    let mut edges: std::collections::HashMap<_, Vec<(usize, usize, usize, bool)>> = std::collections::HashMap::new();
+    let edge = |m: usize, f: &[u32; 3], k: usize| {
+        let (a, b) = (spot(m, f[(k + 1) % 3]), spot(m, f[(k + 2) % 3]));
+        if a <= b { ((a, b), true) } else { ((b, a), false) }
+    };
+    for (m, (_, faces)) in meshes.iter().enumerate() {
+        for (i, f) in faces.iter().enumerate() {
+            for k in 0..3 {
+                let (e, up) = edge(m, f, k);
+                if e.0 != e.1 { edges.entry(e).or_default().push((m, i, k, up)); }
+            }
+        }
+    }
+    meshes.iter().enumerate().map(|(m, (_, faces))| faces.iter().enumerate().map(|(i, f)| {
+        std::array::from_fn(|k| {
+            let (e, up) = edge(m, f, k);
+            edges.get(&e).into_iter().flatten().filter(|n| (n.0, n.1) != (m, i))
+                .map(|n| [n.0 as i32 + 1, n.1 as i32 + 1, n.2 as i32 + 1, (n.3 == up) as i32]).collect()
+        })
+    }).collect()).collect()
+}
+
+/// channel(n).makeScriptedSprite(member, loc) and removeScriptedSprite().
+pub fn scripted_sprite(datum: &super::DatumRef, args: &Vec<super::DatumRef>, make: bool) -> Result<super::DatumRef, super::ScriptError> {
+    use crate::director::lingo::datum::Datum;
+    let n = reserve_player_mut(|p| p.get_datum(datum).to_sprite_ref())?;
+    let flags = reserve_player_mut(|p| vec![p.alloc_datum(Datum::Int(n as i32)), p.alloc_datum(Datum::Int(make as i32))]);
+    super::handlers::movie::MovieHandlers::puppet_sprite(&flags)?;
+    if make {
+        for (what, arg) in ["member", "loc"].into_iter().zip(args) {
+            let value = reserve_player_mut(|p| p.get_datum(arg).clone());
+            super::score::sprite_set_prop(n, super::symbols::symbol::Symbol::from_str(what), value)?;
+        }
+    }
+    Ok(datum.clone())
+}
+
+/// a × b, both stored by columns.
+pub fn times(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    std::array::from_fn(|i| (0..4).map(|k| a[k * 4 + i % 4] * b[i / 4 * 4 + k]).sum())
+}
+
+/// A list as "put" writes it.
+pub fn written(d: &crate::director::lingo::datum::Datum) -> String {
+    super::reserve_player_ref(|p| super::datum_formatting::format_concrete_datum(d, p))
+}
+/// When the pointer last moved, a button and a key were last pressed, in ticks (60 a second).
+static LAST: [std::sync::atomic::AtomicI32; 3] = [const { std::sync::atomic::AtomicI32::new(0) }; 3];
+fn now() -> i32 { super::reserve_player_ref(|p| crate::utils::get_elapsed_ticks(p.start_time)) }
+pub fn happened(what: usize) { LAST[what].store(now(), std::sync::atomic::Ordering::Relaxed); }
+/// Ticks since then.
+pub fn since(what: super::symbols::builtin::BuiltInSymbol) -> i32 {
+    use super::symbols::builtin::BuiltInSymbol as B;
+    let last = |i: usize| LAST[i].load(std::sync::atomic::Ordering::Relaxed);
+    now() - match what {
+        B::LastRoll => last(0),
+        B::LastClick => last(1),
+        B::LastKey => last(2),
+        _ => last(0).max(last(1)).max(last(2)),
+    }
+}
