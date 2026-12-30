@@ -481,7 +481,7 @@ type Corners = [Vec<[i32; 4]>; 3];
 struct Face { id: usize, member: crate::player::cast_lib::CastMemberRef, key: super::symbols::symbol::Symbol, mesh: usize, face: usize }
 thread_local! {
     static LAST_FACE: RefCell<Option<Face>> = const { RefCell::new(None) };
-    static TOUCHING: RefCell<Option<((i32, i32, super::symbols::symbol::Symbol, usize, usize), Rc<Vec<Vec<Corners>>>)>> = const { RefCell::new(None) };
+    static TOUCHING: RefCell<Vec<((i32, i32, super::symbols::symbol::Symbol, usize, usize), Rc<Vec<Vec<Corners>>>)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Remembers which face of a mesh this list of three corners is, for "face[i].neighbor".
@@ -508,10 +508,10 @@ pub fn neighbors(player: &mut super::DirPlayer, list: &super::DatumRef) -> Optio
         }
     };
     let what = (f.member.cast_lib, f.member.cast_member, f.key, meshes.iter().map(|m| m.0.len()).sum(), meshes.iter().map(|m| m.1.len()).sum());
-    let known = TOUCHING.with(|t| t.borrow().as_ref().filter(|t| t.0 == what).map(|t| t.1.clone()));
+    let known = TOUCHING.with(|t| t.borrow().iter().find(|t| t.0 == what).map(|t| t.1.clone()));
     let all = known.unwrap_or_else(|| {
         let all = Rc::new(touching(&meshes));
-        TOUCHING.with(|t| *t.borrow_mut() = Some((what, all.clone())));
+        TOUCHING.with(|t| { let mut t = t.borrow_mut(); if t.len() >= 32 { t.remove(0); } t.push((what, all.clone())); });
         all
     });
     let corners = all.get(f.mesh)?.get(f.face)?;

@@ -757,10 +757,18 @@ index 74a58c8..95416a0 100644
  }
  
 diff --git a/vm-rust/src/director/chunks/w3d/parser.rs b/vm-rust/src/director/chunks/w3d/parser.rs
-index 1aaca68..5992998 100644
+index 1aaca68..dd69d1a 100644
 --- a/vm-rust/src/director/chunks/w3d/parser.rs
 +++ b/vm-rust/src/director/chunks/w3d/parser.rs
-@@ -896,6 +896,8 @@ impl W3dFileParser {
+@@ -209,6 +209,7 @@ impl W3dFileParser {
+ 
+         self.bind_light_resources_to_nodes();
+         self.apply_root_com_to_model_nodes();
++        self.scene.stamp_textures();
+ 
+         log(&format!("Parse complete: {} materials, {} shaders, {} nodes, {} lights, {} textures, {} skeletons, {} motions, {} mesh resources",
+             self.scene.materials.len(), self.scene.shaders.len(), self.scene.nodes.len(),
+@@ -896,6 +897,8 @@ impl W3dFileParser {
              let qy = r.read_f32()?;
              let qz = r.read_f32()?;
              let bone_attrs = r.read_u32()?;
@@ -889,7 +897,7 @@ index c5080e8..6cb2c2b 100644
      let node = scene.nodes.iter().find(|n| n.name == model_name)?;
      let skeleton = scene.skeletons.iter().find(|s| {
 diff --git a/vm-rust/src/director/chunks/w3d/types.rs b/vm-rust/src/director/chunks/w3d/types.rs
-index 8c991d9..6ac5885 100644
+index 8c991d9..fe95bb8 100644
 --- a/vm-rust/src/director/chunks/w3d/types.rs
 +++ b/vm-rust/src/director/chunks/w3d/types.rs
 @@ -3,6 +3,31 @@ use crate::player::symbols::symbol::Symbol;
@@ -942,10 +950,18 @@ index 8c991d9..6ac5885 100644
      /// Per skinned model (lowercased node name): the biped COM that Director folds
      /// into the model node at import — the root bone's frame-0 pose from the model's
      /// reference motion. Recorded here so the renderer strips exactly the matrix the
-@@ -510,6 +539,17 @@ pub struct W3dScene {
+@@ -510,6 +539,25 @@ pub struct W3dScene {
  }
  
  impl W3dScene {
++    /// Pictures read from the file get their change number too.
++    pub fn stamp_textures(&mut self) {
++        let names: Vec<Symbol> = self.texture_images.keys().filter(|n| !self.texture_stamps.contains_key(n)).copied().collect();
++        for n in names {
++            if let Some(data) = self.texture_images.remove(&n) { self.put_texture(n, data); }
++        }
++    }
++
 +    pub fn put_texture(&mut self, name: Symbol, data: Vec<u8>) -> Option<Vec<u8>> {
 +        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 +        self.texture_stamps.insert(name, NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
@@ -2000,7 +2016,7 @@ index 6134695..94c7d60 100644
                          result.push(script_rc.clone());
                      }
 diff --git a/vm-rust/src/player/cast_member.rs b/vm-rust/src/player/cast_member.rs
-index 5364456..9132247 100644
+index 5364456..9157c9a 100644
 --- a/vm-rust/src/player/cast_member.rs
 +++ b/vm-rust/src/player/cast_member.rs
 @@ -42,6 +42,7 @@ pub enum Media {
@@ -2020,7 +2036,59 @@ index 5364456..9132247 100644
                          Some(n) => n.parent_name.clone(),
                          None => return false,
                      };
-@@ -1431,6 +1432,11 @@ pub struct Shockwave3dRuntimeState {
+@@ -1310,6 +1311,37 @@ impl Default for BonesPlayerState {
+     }
+ }
+ 
++/// The fog of one camera.
++#[derive(Clone, Copy, Debug)]
++pub struct CameraFog {
++    pub fog_enabled: bool,
++    pub fog_near: f32,
++    pub fog_far: f32,
++    pub fog_color: (f32, f32, f32),
++    pub fog_mode: u8, // 0=linear, 1=exp, 2=exp2
++}
++
++impl Default for CameraFog {
++    fn default() -> Self {
++        CameraFog { fog_enabled: false, fog_near: 1.0, fog_far: 1000.0, fog_color: (0.0, 0.0, 0.0), fog_mode: 1 }
++    }
++}
++
++impl Shockwave3dRuntimeState {
++    pub fn fog_mut(&mut self, camera: Symbol) -> &mut CameraFog {
++        self.fogs.entry(camera).or_default()
++    }
++
++    /// The fog of the camera being drawn. Without one the first view is drawn: its own fog, or the only one there is.
++    pub fn fog_of(&self, camera: Option<Symbol>) -> CameraFog {
++        let found = match camera {
++            Some(c) => self.fogs.get(&c),
++            None => self.fogs.get(&Symbol::from_str("DefaultView")).or_else(|| self.fogs.values().next()),
++        };
++        found.copied().unwrap_or_default()
++    }
++}
++
+ /// Mutable runtime state for a Shockwave 3D member (animation, transforms, etc.)
+ #[derive(Clone, Debug, Default)]
+ pub struct Shockwave3dRuntimeState {
+@@ -1383,11 +1415,8 @@ pub struct Shockwave3dRuntimeState {
+     pub ambient_color: Option<(f32, f32, f32)>,
+ 
+     // ─── Fog ───
+-    pub fog_enabled: bool,
+-    pub fog_near: f32,
+-    pub fog_far: f32,
+-    pub fog_color: (f32, f32, f32),
+-    pub fog_mode: u8, // 0=linear, 1=exp, 2=exp2
++    /// Each camera has its own.
++    pub fogs: std::collections::HashMap<Symbol, CameraFog>,
+ 
+     // ─── Post-processing effects ───
+     pub bloom_enabled: bool,
+@@ -1431,6 +1460,11 @@ pub struct Shockwave3dRuntimeState {
      // ─── Level of Detail (LOD) state ───
      pub lod_state: std::collections::HashMap<Symbol, LodState>,
  
@@ -2032,7 +2100,7 @@ index 5364456..9132247 100644
      // ─── Subdivision Surface (SDS) state ───
      pub sds_state: std::collections::HashMap<Symbol, SdsState>,
  
-@@ -1748,6 +1754,25 @@ pub struct ParticleSystemState {
+@@ -1748,6 +1782,25 @@ pub struct ParticleSystemState {
  }
  
  impl Shockwave3dRuntimeState {
@@ -2058,7 +2126,15 @@ index 5364456..9132247 100644
      /// Per-model bonesPlayer state (read), case-insensitive by model node name.
      pub fn bones_player(&self, model: Symbol) -> Option<&BonesPlayerState> {
          self.bones_players.get(&model)
-@@ -3978,7 +4003,7 @@ impl CastMember {
+@@ -1799,7 +1852,6 @@ impl Shockwave3dRuntimeState {
+             // NOT #linear. Movies that enable fog without setting decayMode (e.g. the
+             // estate explore) rely on this; a linear default left distant geometry
+             // unfogged because linear ignores everything closer than fog.near.
+-            fog_mode: 1, // 0=linear, 1=exp, 2=exp2
+             ..Default::default()
+         };
+         // Seed camera transform from 3DPR camera position/rotation.
+@@ -3978,7 +4030,7 @@ impl CastMember {
          // For compressed SWF (CWS/ZWS), we can't easily read the rect without decompressing
          let sig = &data[0..3];
          if sig != b"FWS" {
@@ -2067,7 +2143,7 @@ index 5364456..9132247 100644
          }
          // SWF RECT starts at byte 8
          // RECT format: Nbits (5 bits) then 4 fields of Nbits each
-@@ -4172,7 +4197,7 @@ impl CastMember {
+@@ -4172,7 +4224,7 @@ impl CastMember {
      ///   point(109, 63).
      /// `swf_data` is the SWF bytes, used only as a size fallback when the member
      /// rect is empty. Returns (0, 0) when no FlashInfo is available.
@@ -2076,7 +2152,7 @@ index 5364456..9132247 100644
          flash_info: Option<&crate::director::enums::FlashInfo>,
          swf_data: &[u8],
      ) -> (i16, i16) {
-@@ -4251,6 +4276,16 @@ impl CastMember {
+@@ -4251,6 +4303,16 @@ impl CastMember {
      }
  
      /// Create an empty W3D scene with a DefaultView camera, matching Director's behavior.
@@ -2970,9 +3046,45 @@ index f9c56e3..4eafbf2 100644
 +    d[3] = (d[3] as i32 + (255 - d[3] as i32) * a / 255) as u8;
 +}
 diff --git a/vm-rust/src/player/handlers/datum_handlers/cast_member/havok.rs b/vm-rust/src/player/handlers/datum_handlers/cast_member/havok.rs
-index 72c580c..945c8c4 100644
+index 72c580c..a0fc3a8 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/cast_member/havok.rs
 +++ b/vm-rust/src/player/handlers/datum_handlers/cast_member/havok.rs
+@@ -36,7 +36,7 @@ fn build_plane_quad(
+     let v1 = v3_sub(v3_add(center, a), b);
+     let v2 = v3_add(v3_add(center, a), b);
+     let v3 = v3_add(v3_sub(center, a), b);
+-    let mut cmesh = super::havok_physics::CollisionMesh {
++    let mut cmesh = super::havok_physics::CollisionMesh { squares: Default::default(),
+         name: Symbol::from_str(&name.to_string()),
+         vertices: vec![v0, v1, v2, v3],
+         triangles: vec![[0, 1, 2], [0, 2, 3]],
+@@ -116,7 +116,7 @@ mod reindex_tests {
+                 1.0,
+                 true,
+             ));
+-            state.collision_meshes.push(super::super::havok_physics::CollisionMesh {
++            state.collision_meshes.push(super::super::havok_physics::CollisionMesh { squares: Default::default(),
+                 name: Symbol::from_str(&format!("body{i}")),
+                 vertices: Vec::new(),
+                 triangles: Vec::new(),
+@@ -126,7 +126,7 @@ mod reindex_tests {
+             });
+         }
+         // One unowned mesh: static scenery, must always survive untouched.
+-        state.collision_meshes.push(super::super::havok_physics::CollisionMesh {
++        state.collision_meshes.push(super::super::havok_physics::CollisionMesh { squares: Default::default(),
+             name: Symbol::from_str("scenery"),
+             vertices: Vec::new(),
+             triangles: Vec::new(),
+@@ -908,7 +908,7 @@ impl HavokPhysicsMemberHandlers {
+                 // stay unowned (body_index=None) so the ground contact filter
+                 // can skip them — hover/spring scripts handle ground interaction.
+                 let mesh_body_index = if mass > 0.0 { Some(rb_index) } else { None };
+-                let mut cmesh = super::havok_physics::CollisionMesh {
++                let mut cmesh = super::havok_physics::CollisionMesh { squares: Default::default(),
+                     name: mesh.name.clone(),
+                     vertices,
+                     triangles: mesh.triangles.clone(),
 @@ -1042,6 +1042,10 @@ impl HavokPhysicsMemberHandlers {
                  let xform = model_transforms.get(&Symbol::from_str(&body_def.name.to_lowercase())).copied();
                  if let Some(t) = xform {
@@ -3022,21 +3134,177 @@ index 72c580c..945c8c4 100644
          // Default a Lingo-created movable body to the script-driven vehicle path
          // (the raycast cars are held up by hover forces and stay off the
          // box-stacking path). A body that is only ever positioned kinematically
+@@ -1652,8 +1673,7 @@ impl HavokPhysicsMemberHandlers {
+         // the node origin, which is the body position) and welded, since the
+         // narrow phase samples them per triangle per step. HKE-authored movable
+         // bodies populate the same field from their HKE mesh.
+-        let wants_primitive = shape_type.eq_ignore_ascii_case("box")
+-            || shape_type.eq_ignore_ascii_case("sphere");
++        let wants_primitive = shape_type.eq_ignore_ascii_case("sphere");
+         if !wants_primitive && !mesh_vertices.is_empty() {
+             let mut welded: Vec<[f64; 3]> = Vec::new();
+             let mut seen: std::collections::HashSet<(i64, i64, i64)> = std::collections::HashSet::new();
+@@ -1774,7 +1794,7 @@ impl HavokPhysicsMemberHandlers {
+                     }
+                 }
+                 if all_verts.is_empty() { return None; }
+-                let mut cmesh = super::havok_physics::CollisionMesh {
++                let mut cmesh = super::havok_physics::CollisionMesh { squares: Default::default(),
+                     name: model_name.clone(),
+                     vertices: all_verts,
+                     triangles: all_faces,
 diff --git a/vm-rust/src/player/handlers/datum_handlers/cast_member/havok_physics.rs b/vm-rust/src/player/handlers/datum_handlers/cast_member/havok_physics.rs
-index 2183b5e..37ca88b 100644
+index 2183b5e..7eff099 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/cast_member/havok_physics.rs
 +++ b/vm-rust/src/player/handlers/datum_handlers/cast_member/havok_physics.rs
-@@ -2209,7 +2209,8 @@ fn detect_all_collisions(state: &HavokPhysicsState) -> Vec<CollisionContact> {
+@@ -468,10 +468,71 @@ pub struct CollisionMesh {
+     /// Index of the rigid body that owns this mesh (for friction/restitution).
+     /// None = anonymous static scenery (uses default ground material).
+     pub body_index: Option<usize>,
++    pub squares: std::cell::OnceCell<Option<Box<Squares>>>,
++}
++
++/// The triangles of a mesh by the squares of the ground they are over.
++pub struct Squares {
++    x0: f64, y0: f64, size: f64,
++    nx: usize, ny: usize,
++    starts: Vec<u32>,
++    items: Vec<u32>,
++}
++
++impl Squares {
++    fn new(mesh: &CollisionMesh) -> Option<Box<Squares>> {
++        let n = mesh.triangles.len();
++        let (w, h) = (mesh.aabb_max[0] - mesh.aabb_min[0], mesh.aabb_max[1] - mesh.aabb_min[1]);
++        if n < 48 || !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) { return None; }
++        // The tests count points a little outside a triangle as in it (1% of an edge).
++        let mut boxes = Vec::with_capacity(n);
++        for t in &mesh.triangles {
++            let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
++            for &i in t {
++                let v = mesh.vertices.get(i as usize)?;
++                b = [b[0].min(v[0]), b[1].min(v[1]), b[2].max(v[0]), b[3].max(v[1])];
++            }
++            let (px, py) = ((b[2] - b[0]) * 0.03 + w * 1e-6, (b[3] - b[1]) * 0.03 + h * 1e-6);
++            boxes.push([b[0] - px, b[1] - py, b[2] + px, b[3] + py]);
++        }
++        let mut size = (w * h / n as f64).sqrt().max(w / 128.0).max(h / 128.0);
++        loop {
++            let mut s = Squares { x0: mesh.aabb_min[0], y0: mesh.aabb_min[1], size, nx: (w / size) as usize + 1, ny: (h / size) as usize + 1, starts: Vec::new(), items: Vec::new() };
++            let spans: Vec<[usize; 4]> = boxes.iter().map(|b| s.span(*b)).collect();
++            let all: usize = spans.iter().map(|p| (p[2] - p[0] + 1) * (p[3] - p[1] + 1)).sum();
++            if all > n * 8 + 1024 && s.nx * s.ny > 1 { size *= 2.0; continue; }
++            s.starts = vec![0; s.nx * s.ny + 1];
++            for p in &spans { for y in p[1]..=p[3] { for x in p[0]..=p[2] { s.starts[y * s.nx + x + 1] += 1; } } }
++            for i in 1..s.starts.len() { s.starts[i] += s.starts[i - 1]; }
++            let mut at = s.starts.clone();
++            s.items = vec![0; all];
++            for (i, p) in spans.iter().enumerate() {
++                for y in p[1]..=p[3] { for x in p[0]..=p[2] { let c = &mut at[y * s.nx + x]; s.items[*c as usize] = i as u32; *c += 1; } }
++            }
++            return Some(Box::new(s));
++        }
++    }
++
++    /// First and last square of a box, kept inside.
++    fn span(&self, b: [f64; 4]) -> [usize; 4] {
++        let c = |v: f64, from: f64, n: usize| (((v - from) / self.size).max(0.0) as usize).min(n - 1);
++        [c(b[0], self.x0, self.nx), c(b[1], self.y0, self.ny), c(b[2], self.x0, self.nx), c(b[3], self.y0, self.ny)]
++    }
+ }
+ 
+ impl CollisionMesh {
++    /// The triangles that can be over this part of the ground, in their own order.
++    fn near(&self, b: [f64; 4]) -> std::borrow::Cow<'_, [[u32; 3]]> {
++        let Some(s) = self.squares.get_or_init(|| Squares::new(self)).as_ref().filter(|_| b.iter().all(|v| v.is_finite())) else { return (&self.triangles[..]).into() };
++        let p = s.span(b);
++        let mut ids: Vec<u32> = Vec::new();
++        for y in p[1]..=p[3] { ids.extend_from_slice(&s.items[s.starts[y * s.nx + p[0]] as usize..s.starts[y * s.nx + p[2] + 1] as usize]); }
++        if p[0] != p[2] || p[1] != p[3] { ids.sort_unstable(); ids.dedup(); }
++        ids.iter().map(|&i| self.triangles[i as usize]).collect::<Vec<_>>().into()
++    }
++
+     pub fn compute_aabb(&mut self) {
++        self.squares = Default::default();
+         let (mut mn, mut mx) = ([f64::MAX;3], [f64::MIN;3]);
+         for v in &self.vertices {
+             for i in 0..3 { mn[i] = mn[i].min(v[i]); mx[i] = mx[i].max(v[i]); }
+@@ -519,7 +580,7 @@ pub fn find_ground_z(meshes: &[CollisionMesh], x: f64, y: f64, max_z: f64) -> Op
+     for mesh in meshes {
+         if x < mesh.aabb_min[0] || x > mesh.aabb_max[0] { continue; }
+         if y < mesh.aabb_min[1] || y > mesh.aabb_max[1] { continue; }
+-        for tri in &mesh.triangles {
++        for tri in mesh.near([x, y, x, y]).iter() {
+             let v0 = mesh.vertices[tri[0] as usize];
+             let v1 = mesh.vertices[tri[1] as usize];
+             let v2 = mesh.vertices[tri[2] as usize];
+@@ -580,7 +641,8 @@ pub fn detect_body_contacts(
+         if pos[0]+max_r < mesh.aabb_min[0] || pos[0]-max_r > mesh.aabb_max[0] { continue; }
+         if pos[1]+max_r < mesh.aabb_min[1] || pos[1]-max_r > mesh.aabb_max[1] { continue; }
+         if pos[2]+max_r < mesh.aabb_min[2] || pos[2]-max_r > mesh.aabb_max[2] { continue; }
+-        for tri in &mesh.triangles {
++        let r = half_extents.iter().map(|h| h.abs()).sum::<f64>() + tolerance.abs();
++        for tri in mesh.near([pos[0] - r, pos[1] - r, pos[0] + r, pos[1] + r]).iter() {
+             let v0 = mesh.vertices[tri[0] as usize];
+             let v1 = mesh.vertices[tri[1] as usize];
+             let v2 = mesh.vertices[tri[2] as usize];
+@@ -712,7 +774,7 @@ fn detect_hull_contacts(
+         if hmx[0] + tolerance < mesh.aabb_min[0] || hmn[0] - tolerance > mesh.aabb_max[0] { continue; }
+         if hmx[1] + tolerance < mesh.aabb_min[1] || hmn[1] - tolerance > mesh.aabb_max[1] { continue; }
+         if hmx[2] + tolerance < mesh.aabb_min[2] || hmn[2] - tolerance > mesh.aabb_max[2] { continue; }
+-        for tri in &mesh.triangles {
++        for tri in mesh.near([hmn[0] - tolerance, hmn[1] - tolerance, hmx[0] + tolerance, hmx[1] + tolerance]).iter() {
+             let v0 = mesh.vertices[tri[0] as usize];
+             let v1 = mesh.vertices[tri[1] as usize];
+             let v2 = mesh.vertices[tri[2] as usize];
+@@ -1604,7 +1666,9 @@ pub fn step_native(state: &mut HavokPhysicsState, time_increment: f64, num_sub_s
+         // every other body gets its applied force/torque verbatim.
+         for (i, rb) in state.rigid_bodies.iter_mut().enumerate() {
+             if i < saved_forces.len() {
+-                let (fs, tsp, tsy) = if rb.driven {
++                let (fs, tsp, tsy) = if n_subs == 1 && state.scale == 1.0 {
++                    (1.0, 1.0, 1.0)
++                } else if rb.driven {
+                     (force_scale, torque_scale_pitch_roll, torque_scale_yaw)
+                 } else {
+                     // Non-SuperSonic hover cars: scale torque the SAME as force
+@@ -1778,7 +1842,7 @@ fn step_single(state: &mut HavokPhysicsState, dt: f64) {
+         let contacts = detect_all_collisions(state);
+         let has_collisions = !contacts.is_empty();
+ 
+-        if !passive && has_collisions && remaining > MIN_BISECTION_DT && retries < MAX_BISECTION_RETRIES {
++        if !passive && contacts.iter().any(|c| !state.rigid_bodies[c.body_a].is_box) && remaining > MIN_BISECTION_DT && retries < MAX_BISECTION_RETRIES {
+             // Collision detected — rollback and bisect
+             for rb in &mut state.rigid_bodies {
+                 if !rb.pinned && rb.active {
+@@ -1870,7 +1934,7 @@ fn step_single(state: &mut HavokPhysicsState, dt: f64) {
+                         }
+                         // Resting contact only for a body resting on another
+                         // body's OWNED static mesh (SuperSonic car on terrain).
+-                        if c.body_b.is_some() && vn.abs() < 10.0 {
++                        if c.body_b.is_some() && vn.abs() < 10.0 && !rb.is_box {
+                             if let Some(m) = state.collision_meshes.iter().find(|m| m.body_index == c.body_b) {
+                                 rb.resting_normal = Some(crate::player::cast_member::RestingContact {
+                                     normal: c.normal,
+@@ -1962,6 +2026,7 @@ fn apply_ground_constraints(state: &mut HavokPhysicsState) {
+             continue;
+         }
+         let pos = state.rigid_bodies[bi].position;
++        let half_z = if state.rigid_bodies[bi].is_box { state.rigid_bodies[bi].inertia_half_extents[2] } else { half_z };
+ 
+         if !state.collision_meshes.is_empty() {
+             // A GROUND constraint must never pick a surface ABOVE the body. The
+@@ -2209,7 +2274,8 @@ fn detect_all_collisions(state: &HavokPhysicsState) -> Vec<CollisionContact> {
          // box — a car chassis is far thinner than its box, whose corners otherwise
          // ram a rising loop wall the real hull clears. Everything else keeps the
          // box-support narrow phase it was tuned against.
 -        let contacts = if rb.received_force && !rb.collision_hull_local.is_empty() {
-+        let hull = rb.received_force && !rb.collision_hull_local.is_empty();
++        let hull = (rb.received_force || rb.driven && rb.is_box) && !rb.collision_hull_local.is_empty();
 +        let contacts = if hull {
              let hull_world: Vec<V3> = rb.collision_hull_local.iter()
                  .map(|l| v3_add(rb.position, quat_rotate_v(rb.orientation, *l)))
                  .collect();
-@@ -2229,7 +2230,7 @@ fn detect_all_collisions(state: &HavokPhysicsState) -> Vec<CollisionContact> {
+@@ -2229,7 +2295,7 @@ fn detect_all_collisions(state: &HavokPhysicsState) -> Vec<CollisionContact> {
          // Keep only the deepest contact per body to avoid duplicate impulses
          // from coplanar triangles (e.g. two triangles forming a box face).
          let mut best: Option<CollisionContact> = None;
@@ -3045,7 +3313,7 @@ index 2183b5e..37ca88b 100644
              // Skip upward-facing ground contacts for unowned scenery meshes when
              // a driven body handles ground via hover forces. Box-stacking
              // objects must keep these or they fall through the floor.
-@@ -2250,7 +2251,15 @@ fn detect_all_collisions(state: &HavokPhysicsState) -> Vec<CollisionContact> {
+@@ -2250,7 +2316,15 @@ fn detect_all_collisions(state: &HavokPhysicsState) -> Vec<CollisionContact> {
              // normal.z ~ 0.995. Discarding those left the hull with no floor, so the
              // car sank through the loop instead of resting on the track.
              let frictionless = rb.friction.abs() < 1e-6;
@@ -3176,7 +3444,7 @@ index aa77b74..d9c55ec 100644
          world_name: String::new(),
          world_scale: 0.0254,
 diff --git a/vm-rust/src/player/handlers/datum_handlers/cast_member/shockwave3d.rs b/vm-rust/src/player/handlers/datum_handlers/cast_member/shockwave3d.rs
-index c731d4d..e514d6a 100644
+index c731d4d..637e702 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/cast_member/shockwave3d.rs
 +++ b/vm-rust/src/player/handlers/datum_handlers/cast_member/shockwave3d.rs
 @@ -134,6 +134,7 @@ impl Shockwave3dMemberHandlers {
@@ -3426,7 +3694,15 @@ index c731d4d..e514d6a 100644
                              model_root_com: HashMap::new(),
                          };
                          empty_scene.nodes.push(W3dNode {
-@@ -3034,7 +3098,7 @@ impl Shockwave3dMemberHandlers {
+@@ -2982,6 +3046,7 @@ impl Shockwave3dMemberHandlers {
+                         }
+                     } else {
+                         if args.len() > 2 { max_models = player.get_datum(&args[2]).int_value().unwrap_or(100); }
++                        if args.len() == 3 { detailed = matches!(player.get_datum(&args[2]), Datum::Symbol(s) if s.as_str().eq_ignore_ascii_case("detailed")); }
+                         if args.len() > 3 { detailed = player.get_datum(&args[3]).string_value().unwrap_or_default().eq_ignore_ascii_case("detailed"); }
+                         // Optional positional #modelList at args[4].
+                         if args.len() > 4 {
+@@ -3034,7 +3099,7 @@ impl Shockwave3dMemberHandlers {
                                              excluded.insert(node.name);
                                              break;
                                          }
@@ -3435,7 +3711,7 @@ index c731d4d..e514d6a 100644
                                              parent = &pn.parent_name;
                                          } else { break; }
                                      }
-@@ -3046,6 +3110,8 @@ impl Shockwave3dMemberHandlers {
+@@ -3046,6 +3111,8 @@ impl Shockwave3dMemberHandlers {
                          }
                      };
  
@@ -3444,7 +3720,7 @@ index c731d4d..e514d6a 100644
                      let mut results = Vec::new();
                      if let Some(scene) = scene {
                          use crate::director::chunks::w3d::raycast::{Ray, raycast_scene_multi};
-@@ -3174,7 +3240,7 @@ impl Shockwave3dMemberHandlers {
+@@ -3174,7 +3241,7 @@ impl Shockwave3dMemberHandlers {
          match collection.as_lower_str() {
              "model" => scene.nodes.iter().filter(|n| n.node_type == W3dNodeType::Model).count() as i32,
              "modelresource" => scene.model_resources.len() as i32,
@@ -3453,7 +3729,7 @@ index c731d4d..e514d6a 100644
              "texture" => scene.texture_images.len() as i32,
              "light" => scene.lights.len() as i32,
              "camera" => scene.nodes.iter().filter(|n| n.node_type == W3dNodeType::View).count() as i32,
-@@ -3192,7 +3258,7 @@ impl Shockwave3dMemberHandlers {
+@@ -3192,7 +3259,7 @@ impl Shockwave3dMemberHandlers {
          match collection.into_builtin() {
              Some(BuiltInSymbol::Model) => scene.nodes.iter().filter(|n| n.node_type == W3dNodeType::Model).nth(idx).map(|n| n.name),
              Some(BuiltInSymbol::ModelResource) => scene.model_resources.keys().nth(idx).copied(),
@@ -3462,7 +3738,7 @@ index c731d4d..e514d6a 100644
              Some(BuiltInSymbol::Texture) => scene.texture_images.keys().nth(idx).copied(),
              Some(BuiltInSymbol::Light) => scene.lights.get(idx).map(|l| l.name),
              Some(BuiltInSymbol::Camera) => {
-@@ -3241,68 +3307,5 @@ fn render_3d_to_rgba(
+@@ -3241,68 +3308,5 @@ fn render_3d_to_rgba(
      width: u32,
      height: u32,
  ) -> Vec<u8> {
@@ -4310,7 +4586,7 @@ index b825850..3e66d35 100644
              Some(BuiltInSymbol::SetAt) => Self::set_at(datum, args),
              Some(BuiltInSymbol::Handler) => Self::handler(datum, args),
 diff --git a/vm-rust/src/player/handlers/datum_handlers/shockwave3d_object.rs b/vm-rust/src/player/handlers/datum_handlers/shockwave3d_object.rs
-index 02ac512..4f9a64c 100644
+index 02ac512..ae8bb53 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/shockwave3d_object.rs
 +++ b/vm-rust/src/player/handlers/datum_handlers/shockwave3d_object.rs
 @@ -55,6 +55,9 @@ impl Shockwave3dObjectDatumHandlers {
@@ -4323,6 +4599,23 @@ index 02ac512..4f9a64c 100644
          match s3d_ref.object_type {
              BuiltInSymbol::Model | BuiltInSymbol::BonesPlayer | BuiltInSymbol::KeyframePlayer => Self::get_model_prop(player, scene, s3d_ref.name, prop_name, member_ref),
              BuiltInSymbol::Shader => Self::get_shader_prop(player, scene, s3d_ref.name, prop_name, member_ref),
+@@ -65,11 +68,11 @@ impl Shockwave3dObjectDatumHandlers {
+                 let rs = player.movie.cast_manager.find_member_by_ref(member_ref)
+                     .and_then(|m| m.member_type.as_shockwave3d())
+                     .map(|w3d| (
+-                        w3d.runtime_state.fog_enabled,
+-                        w3d.runtime_state.fog_near,
+-                        w3d.runtime_state.fog_far,
+-                        w3d.runtime_state.fog_color,
+-                        w3d.runtime_state.fog_mode,
++                        w3d.runtime_state.fog_of(Some(s3d_ref.name)).fog_enabled,
++                        w3d.runtime_state.fog_of(Some(s3d_ref.name)).fog_near,
++                        w3d.runtime_state.fog_of(Some(s3d_ref.name)).fog_far,
++                        w3d.runtime_state.fog_of(Some(s3d_ref.name)).fog_color,
++                        w3d.runtime_state.fog_of(Some(s3d_ref.name)).fog_mode,
+                     ))
+                     .unwrap_or((false, 1.0, 1000.0, (0.5, 0.5, 0.5), 0));
+                 match_ci!(prop_name, {
 @@ -102,6 +105,12 @@ impl Shockwave3dObjectDatumHandlers {
                          };
                          Ok(player.alloc_datum(Datum::Int(if val { 1 } else { 0 })))
@@ -4336,6 +4629,47 @@ index 02ac512..4f9a64c 100644
                      _ => Ok(player.alloc_datum(Datum::Void)),
                  })
              },
+@@ -793,27 +802,27 @@ impl Shockwave3dObjectDatumHandlers {
+                         if let Some(w3d) = member.member_type.as_shockwave3d_mut() {
+                             match lower.as_str() {
+                                 "near" => {
+-                                    w3d.runtime_state.fog_near = match value {
++                                    w3d.runtime_state.fog_mut(s3d_ref.name).fog_near = match value {
+                                         Datum::Float(f) => *f as f32,
+                                         Datum::Int(i) => *i as f32,
+                                         _ => 1.0,
+                                     };
+                                 }
+                                 "far" => {
+-                                    w3d.runtime_state.fog_far = match value {
++                                    w3d.runtime_state.fog_mut(s3d_ref.name).fog_far = match value {
+                                         Datum::Float(f) => *f as f32,
+                                         Datum::Int(i) => *i as f32,
+                                         _ => 1000.0,
+                                     };
+                                 }
+                                 "enabled" => {
+-                                    w3d.runtime_state.fog_enabled = match value {
++                                    w3d.runtime_state.fog_mut(s3d_ref.name).fog_enabled = match value {
+                                         Datum::Int(v) => *v != 0,
+                                         _ => false,
+                                     };
+                                 }
+                                 "color" => {
+-                                    w3d.runtime_state.fog_color = match value {
++                                    w3d.runtime_state.fog_mut(s3d_ref.name).fog_color = match value {
+                                         Datum::ColorRef(crate::player::sprite::ColorRef::Rgb(r, g, b)) => {
+                                             (*r as f32 / 255.0, *g as f32 / 255.0, *b as f32 / 255.0)
+                                         }
+@@ -821,7 +830,7 @@ impl Shockwave3dObjectDatumHandlers {
+                                     };
+                                 }
+                                 "decaymode" => {
+-                                    w3d.runtime_state.fog_mode = match value {
++                                    w3d.runtime_state.fog_mut(s3d_ref.name).fog_mode = match value {
+                                         Datum::Symbol(s) => match s.into_builtin() {
+                                             Some(BuiltInSymbol::Exponential) => 1,
+                                             Some(BuiltInSymbol::Exponential2) => 2,
 @@ -1252,6 +1261,7 @@ impl Shockwave3dObjectDatumHandlers {
                          Datum::Void => Symbol::empty(),
                          _ => Symbol::from_str("world"),
@@ -4344,6 +4678,33 @@ index 02ac512..4f9a64c 100644
                      if let Some(member) = player.movie.cast_manager.find_mut_member_by_ref(&member_ref) {
                          if let Some(w3d) = member.member_type.as_shockwave3d_mut() {
                              // Track detached nodes for renderer filtering (case-insensitive)
+@@ -1317,7 +1327,7 @@ impl Shockwave3dObjectDatumHandlers {
+                     let enabled = match value { Datum::Int(v) => *v != 0, _ => false };
+                     if let Some(member) = player.movie.cast_manager.find_mut_member_by_ref(&member_ref) {
+                         if let Some(w3d) = member.member_type.as_shockwave3d_mut() {
+-                            w3d.runtime_state.fog_enabled = enabled;
++                            w3d.runtime_state.fog_mut(s3d_ref.name).fog_enabled = enabled;
+                         }
+                     }
+                     Ok(())
+@@ -1326,7 +1336,7 @@ impl Shockwave3dObjectDatumHandlers {
+                     let v = match value { Datum::Float(f) => *f as f32, Datum::Int(i) => *i as f32, _ => 1.0 };
+                     if let Some(member) = player.movie.cast_manager.find_mut_member_by_ref(&member_ref) {
+                         if let Some(w3d) = member.member_type.as_shockwave3d_mut() {
+-                            w3d.runtime_state.fog_near = v;
++                            w3d.runtime_state.fog_mut(s3d_ref.name).fog_near = v;
+                         }
+                     }
+                     Ok(())
+@@ -1335,7 +1345,7 @@ impl Shockwave3dObjectDatumHandlers {
+                     let v = match value { Datum::Float(f) => *f as f32, Datum::Int(i) => *i as f32, _ => 1000.0 };
+                     if let Some(member) = player.movie.cast_manager.find_mut_member_by_ref(&member_ref) {
+                         if let Some(w3d) = member.member_type.as_shockwave3d_mut() {
+-                            w3d.runtime_state.fog_far = v;
++                            w3d.runtime_state.fog_mut(s3d_ref.name).fog_far = v;
+                         }
+                     }
+                     Ok(())
 @@ -1859,7 +1869,7 @@ impl Shockwave3dObjectDatumHandlers {
                                          tex_data.extend_from_slice(&(w as u32).to_le_bytes());
                                          tex_data.extend_from_slice(&(h as u32).to_le_bytes());
@@ -4476,7 +4837,23 @@ index 02ac512..4f9a64c 100644
                  "registerScript" | "registerForEvent" => Ok(player.alloc_datum(Datum::Void)),
                  "setCollisionCallback" => {
                      // model.collision.setCollisionCallback(#handler, scriptInstance):
-@@ -4416,7 +4451,7 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -4389,8 +4424,14 @@ impl Shockwave3dObjectDatumHandlers {
+                         // geometry). Splat's pip tower hides eaten dots by setting
+                         // their verts to vector(0,1000,0).
+                         if s3d_ref.object_type == "meshDeformMesh"
+-                            && (prop.eq_ignore_ascii_case("vertexList") || prop.eq_ignore_ascii_case("normalList"))
++                            && (prop.eq_ignore_ascii_case("vertexList") || prop.eq_ignore_ascii_case("normalList") || prop.eq_ignore_ascii_case("textureCoordinateList"))
+                         {
++                            let is_uv = prop.eq_ignore_ascii_case("textureCoordinateList");
++                            let uv = match &value_datum {
++                                Datum::List(_, uv, _) if uv.len() >= 2 => [0, 1].map(|i| player.get_datum(&uv[i]).to_float().unwrap_or(0.0) as f32 - 0.5),
++                                Datum::Point(p, _) => [p[0] as f32 - 0.5, p[1] as f32 - 0.5],
++                                _ => [-0.5, -0.5],
++                            };
+                             let is_normals = prop.eq_ignore_ascii_case("normalList");
+                             let v = match &value_datum {
+                                 Datum::Vector(vec) => [vec[0] as f32, vec[1] as f32, vec[2] as f32],
+@@ -4416,9 +4457,16 @@ impl Shockwave3dObjectDatumHandlers {
                                      });
                                      if let Some(key) = key {
                                          if let Some(scene) = w3d.scene_mut() {
@@ -4484,8 +4861,17 @@ index 02ac512..4f9a64c 100644
 +                                            if let Some(mesh) = crate::director::chunks::w3d::raycast::changed(scene).clod_meshes.get_mut(&key)
                                                  .and_then(|m| m.get_mut(mesh_idx))
                                              {
++                                                if is_uv {
++                                                    if let Some(t) = mesh.tex_coords.first_mut().and_then(|l| l.get_mut(vidx)) {
++                                                        *t = uv;
++                                                        scene.mesh_content_version = scene.mesh_content_version.wrapping_add(1);
++                                                    }
++                                                    return Ok(player.alloc_datum(Datum::Void));
++                                                }
                                                  let target = if is_normals { &mut mesh.normals } else { &mut mesh.positions };
-@@ -4432,6 +4467,34 @@ impl Shockwave3dObjectDatumHandlers {
+                                                 if vidx < target.len() {
+                                                     target[vidx] = v;
+@@ -4432,6 +4480,34 @@ impl Shockwave3dObjectDatumHandlers {
                              return Ok(player.alloc_datum(Datum::Void));
                          }
  
@@ -4520,7 +4906,7 @@ index 02ac512..4f9a64c 100644
                          // Also update the transient list
                          let list_ref = Self::get_prop(datum, &prop)?;
                          let list_datum = player.get_datum(&list_ref);
-@@ -4705,7 +4768,7 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -4705,7 +4781,7 @@ impl Shockwave3dObjectDatumHandlers {
                                              list_vec.extend(void_refs);
                                          }
                                      }
@@ -4529,7 +4915,7 @@ index 02ac512..4f9a64c 100644
                                      if let Datum::List(_, items, _) = list_datum {
                                          if idx < items.len() {
                                              Some(items[idx].clone())
-@@ -4747,7 +4810,7 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -4747,7 +4823,7 @@ impl Shockwave3dObjectDatumHandlers {
                                          }
                                      }
                                      // Return item at requested index
@@ -4538,7 +4924,7 @@ index 02ac512..4f9a64c 100644
                                      if let Datum::List(_, items, _) = list_datum {
                                          if idx < items.len() {
                                              Some(items[idx].clone())
-@@ -4788,7 +4851,7 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -4788,7 +4864,7 @@ impl Shockwave3dObjectDatumHandlers {
                                              list_vec.extend(new_refs);
                                          }
                                      }
@@ -4547,7 +4933,7 @@ index 02ac512..4f9a64c 100644
                                      if let Datum::List(_, items, _) = list_datum {
                                          if idx < items.len() {
                                              Some(items[idx].clone())
-@@ -4918,7 +4981,7 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -4918,7 +4994,7 @@ impl Shockwave3dObjectDatumHandlers {
                                          .cloned()
                                  };
                                  if let Some(list_ref) = list_ref {
@@ -4556,7 +4942,7 @@ index 02ac512..4f9a64c 100644
                                      if let Datum::List(_, items, _) = list_datum {
                                          if idx < items.len() {
                                              Some(items[idx].clone())
-@@ -4939,7 +5002,7 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -4939,7 +5015,7 @@ impl Shockwave3dObjectDatumHandlers {
                                              .cloned()
                                      };
                                      if let Some(list_ref) = list_ref {
@@ -4565,7 +4951,7 @@ index 02ac512..4f9a64c 100644
                                          if let Datum::List(_, items, _) = list_datum {
                                              if idx < items.len() {
                                                  Some(items[idx].clone())
-@@ -5028,8 +5091,8 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -5028,8 +5104,8 @@ impl Shockwave3dObjectDatumHandlers {
                                                      player.alloc_datum(Datum::Int(f[1] as i32 + 1)),
                                                      player.alloc_datum(Datum::Int(f[2] as i32 + 1)),
                                                  ]);
@@ -4576,7 +4962,7 @@ index 02ac512..4f9a64c 100644
                                              }
                                          }
                                      }
-@@ -5044,8 +5107,8 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -5044,8 +5120,8 @@ impl Shockwave3dObjectDatumHandlers {
                                                      player.alloc_datum(Datum::Int(f[1] as i32 + 1)),
                                                      player.alloc_datum(Datum::Int(f[2] as i32 + 1)),
                                                  ]);
@@ -4587,7 +4973,7 @@ index 02ac512..4f9a64c 100644
                                              }
                                              break;
                                          }
-@@ -5226,7 +5289,7 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -5226,7 +5302,7 @@ impl Shockwave3dObjectDatumHandlers {
                              }
                              // Scene-level collections
                              "model" => scene.nodes.iter().filter(|n| n.node_type == W3dNodeType::Model).count(),
@@ -4596,7 +4982,7 @@ index 02ac512..4f9a64c 100644
                              "texture" => scene.texture_images.len(),
                              "light" => scene.lights.len(),
                              "camera" => scene.nodes.iter().filter(|n| n.node_type == W3dNodeType::View).count(),
-@@ -5240,6 +5303,10 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -5240,6 +5316,10 @@ impl Shockwave3dObjectDatumHandlers {
                                      .map(|s| s.bones.len())
                                      .unwrap_or(0)
                              }
@@ -4607,7 +4993,7 @@ index 02ac512..4f9a64c 100644
                              "playlist" => {
                                  // Director's playList includes the currently playing motion
                                  // as entry [1], then the queued motions.
-@@ -5572,6 +5639,8 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -5572,6 +5652,8 @@ impl Shockwave3dObjectDatumHandlers {
                      struct FaceData {
                          vertex_indices: [u32; 3],       // 1-based → 0-based
                          texcoord_indices: [u32; 3],     // 1-based → 0-based
@@ -4616,7 +5002,7 @@ index 02ac512..4f9a64c 100644
                          shader_name: Symbol,
                      }
                      let mut faces: Vec<FaceData> = Vec::new();
-@@ -5585,6 +5654,7 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -5585,6 +5667,7 @@ impl Shockwave3dObjectDatumHandlers {
                                      let mut verts = [0u32; 3];
                                      let mut tcs = [0u32; 3];
                                      let mut shader_name = Symbol::empty();
@@ -4624,7 +5010,7 @@ index 02ac512..4f9a64c 100644
  
                                      for (k_ref, v_ref) in &props {
                                          let key = player.get_datum(k_ref).string_value().unwrap_or_default();
-@@ -5595,6 +5665,14 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -5595,6 +5678,14 @@ impl Shockwave3dObjectDatumHandlers {
                                          // face defaults to index 0 → all-identical UVs → the GPU
                                          // upload's all_same check regenerates positional UVs).
                                          match key.to_ascii_lowercase().as_str() {
@@ -4639,7 +5025,7 @@ index 02ac512..4f9a64c 100644
                                              "shader" => {
                                                  match player.get_datum(v_ref) {
                                                      Datum::Shockwave3dObjectRef(r) => shader_name = r.name,
-@@ -5626,7 +5704,7 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -5626,7 +5717,7 @@ impl Shockwave3dObjectDatumHandlers {
                                              _ => {}
                                          }
                                      }
@@ -4648,7 +5034,7 @@ index 02ac512..4f9a64c 100644
                                  }
                              }
                          }
-@@ -5654,7 +5732,8 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -5654,7 +5745,8 @@ impl Shockwave3dObjectDatumHandlers {
                      for (shader_name, face_indices) in &shader_groups {
                          group_names.push(shader_name.clone().to_string());
                          // Collect unique vertex indices used by this group
@@ -4658,7 +5044,7 @@ index 02ac512..4f9a64c 100644
                          let mut positions: Vec<[f32; 3]> = Vec::new();
                          let mut normals: Vec<[f32; 3]> = Vec::new();
                          let mut tex_coords: Vec<[f32; 2]> = Vec::new();
-@@ -5691,52 +5770,47 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -5691,52 +5783,47 @@ impl Shockwave3dObjectDatumHandlers {
                                  mesh_faces.push([base, base+1, base+2]);
                              }
                          } else {
@@ -4740,7 +5126,7 @@ index 02ac512..4f9a64c 100644
                              }
                          }
  
-@@ -5756,7 +5830,7 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -5756,7 +5843,7 @@ impl Shockwave3dObjectDatumHandlers {
                              normals,
                              tex_coords: vec![tex_coords],
                              faces: mesh_faces,
@@ -4749,7 +5135,7 @@ index 02ac512..4f9a64c 100644
                              specular_colors: vec![],
                              bone_indices: vec![],
                              bone_weights: vec![],
-@@ -5822,6 +5896,15 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -5822,6 +5909,15 @@ impl Shockwave3dObjectDatumHandlers {
  
      // ─── Model property getters ───
  
@@ -4765,7 +5151,7 @@ index 02ac512..4f9a64c 100644
      fn get_model_prop(
          player: &mut crate::player::DirPlayer,
          scene: &W3dScene,
-@@ -6307,9 +6390,12 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -6307,9 +6403,12 @@ impl Shockwave3dObjectDatumHandlers {
                  })))
              },
              "modifiers" | "modifier" => {
@@ -4779,7 +5165,7 @@ index 02ac512..4f9a64c 100644
                      false,
                  )))
              },
-@@ -6323,6 +6409,11 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -6323,6 +6422,11 @@ impl Shockwave3dObjectDatumHandlers {
                      .and_then(|m| m.member_type.as_shockwave3d())
                      .map(|w3d| {
                          let rs = &w3d.runtime_state;
@@ -4791,7 +5177,7 @@ index 02ac512..4f9a64c 100644
                          // Prefer the per-model bonesPlayer state; fall back to legacy fields.
                          let (cur, loop_, start, end, scale, time, queue) = match rs.bones_player(model_name).filter(|b| b.current_motion.is_some()) {
                              Some(bp) => (bp.current_motion, bp.animation_loop, bp.animation_start_time,
-@@ -6711,7 +6802,7 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -6711,7 +6815,7 @@ impl Shockwave3dObjectDatumHandlers {
              "textureTransform" | "wrapTransform" => {
                  // Shorthand for textureTransformList[1]
                  let list_ref = Self::get_or_create_texture_transform_list(player, scene, shader_name, &member_ref)?;
@@ -4800,7 +5186,7 @@ index 02ac512..4f9a64c 100644
                  if let Datum::List(_, items, _) = list_datum {
                      if !items.is_empty() {
                          Ok(items[0].clone())
-@@ -7072,6 +7163,29 @@ impl Shockwave3dObjectDatumHandlers {
+@@ -7072,6 +7176,29 @@ impl Shockwave3dObjectDatumHandlers {
          member_ref: &CastMemberRef,
      ) -> Result<DatumRef, ScriptError> {
          let res = scene.model_resources.get(&resource_name);
@@ -4830,7 +5216,7 @@ index 02ac512..4f9a64c 100644
  
          match_ci!(prop, {
              "name" => Ok(player.alloc_datum(Datum::String(resource_name.to_string()))),
-@@ -7557,7 +7671,7 @@ fn keyframe_motion_matrix(
+@@ -7557,7 +7684,7 @@ fn keyframe_motion_matrix(
      node_name: Symbol,
  ) -> Option<[f32; 16]> {
      let bp = w3d.runtime_state.bones_players.get(&node_name)?;
@@ -4839,7 +5225,7 @@ index 02ac512..4f9a64c 100644
          return None;
      }
      let motion_name = bp.current_motion?;
-@@ -7612,7 +7726,7 @@ fn get_node_transform(
+@@ -7612,7 +7739,7 @@ fn get_node_transform(
              if let Some(scene) = &w3d.parsed_scene {
                  if let Some(node) = scene.nodes.iter().find(|n| n.name == node_name) {
                      return match motion {
@@ -4848,7 +5234,7 @@ index 02ac512..4f9a64c 100644
                          None => node.transform,
                      };
                  }
-@@ -7631,6 +7745,12 @@ fn get_node_transform(
+@@ -7631,6 +7758,12 @@ fn get_node_transform(
  ///
  /// Mirrors the walk in `get_world_position` (live transforms, case-insensitive
  /// parent lookup, depth-capped against cycles) but keeps the full matrix.
@@ -4861,7 +5247,7 @@ index 02ac512..4f9a64c 100644
  fn node_world_matrix(
      player: &crate::player::DirPlayer,
      scene: &W3dScene,
-@@ -7645,10 +7765,10 @@ fn node_world_matrix(
+@@ -7645,10 +7778,10 @@ fn node_world_matrix(
          .map(|n| n.parent_name)
          .unwrap_or_default();
      for _ in 0..20 {
@@ -4874,7 +5260,7 @@ index 02ac512..4f9a64c 100644
              Some(pn) => {
                  let pt = get_node_transform_live(player, member_ref, pn.name);
                  result = mat4_mul_f32(&pt, &result);
-@@ -7799,7 +7919,7 @@ fn get_world_position(
+@@ -7799,7 +7932,7 @@ fn get_world_position(
      if let Some(member) = player.movie.cast_manager.find_member_by_ref(member_ref) {
          if let Some(w3d) = member.member_type.as_shockwave3d() {
              if let Some(ref scene) = w3d.parsed_scene {
@@ -4883,7 +5269,7 @@ index 02ac512..4f9a64c 100644
                      // Use the LIVE transform (persistent datum), not the once-per-frame
                      // node_transforms cache: a script may read `model.worldPosition`
                      // immediately after `model.transform.position = v` (e.g. frog01 does
-@@ -7811,8 +7931,8 @@ fn get_world_position(
+@@ -7811,8 +7944,8 @@ fn get_world_position(
                      let mut result = local;
                      let mut current_parent = node.parent_name.clone();
                      for _ in 0..20 {
@@ -4894,7 +5280,7 @@ index 02ac512..4f9a64c 100644
                              let pt = get_node_transform_live(player, member_ref, pn.name);
                              result = mat4_mul_f32(&pt, &result);
                              current_parent = pn.parent_name.clone();
-@@ -7971,7 +8091,7 @@ fn node_world_transform(
+@@ -7971,7 +8104,7 @@ fn node_world_transform(
              player.movie.cast_manager.find_member_by_ref(member_ref)
                  .and_then(|m| m.member_type.as_shockwave3d())
                  .and_then(|w| w.parsed_scene.as_ref())
@@ -4903,7 +5289,7 @@ index 02ac512..4f9a64c 100644
                  .map(|n| n.parent_name)
                  .unwrap_or_default()
          };
-@@ -8729,6 +8849,7 @@ fn get_texture_dimensions(scene: &W3dScene, texture_name: &str) -> (u32, u32) {
+@@ -8729,6 +8862,7 @@ fn get_texture_dimensions(scene: &W3dScene, texture_name: &str) -> (u32, u32) {
  }
  
  fn build_perspective_f32(fov_deg: f32, aspect: f32, near: f32, far: f32) -> [f32; 16] {
@@ -7055,7 +7441,7 @@ index d940296..0ce24c8 100644
  pub mod value;
  pub mod variable_length;
 diff --git a/vm-rust/src/player/js_lingo/value.rs b/vm-rust/src/player/js_lingo/value.rs
-index 9dbd99c..d778499 100644
+index 9dbd99c..65fb805 100644
 --- a/vm-rust/src/player/js_lingo/value.rs
 +++ b/vm-rust/src/player/js_lingo/value.rs
 @@ -55,6 +55,10 @@ pub enum DirectorRefKind {
@@ -7078,7 +7464,36 @@ index 9dbd99c..d778499 100644
  }
  
  pub struct NativeFn {
-@@ -225,6 +231,7 @@ impl JsValue {
+@@ -210,6 +216,19 @@ impl JsValue {
+     }
+ 
+     /// ECMA-262 §9.3 ToNumber. Loose, matches what SpiderMonkey 1.5 did.
++    /// A number written as text, the way the language reads it: nothing at all is 0, and 0x is base 16.
++    pub fn text_number(s: &str) -> f64 {
++        let s = s.trim();
++        if s.is_empty() { return 0.0; }
++        if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
++            if h.is_empty() || !h.bytes().all(|b| b.is_ascii_hexdigit()) { return f64::NAN; }
++            return h.bytes().fold(0.0, |n, b| n * 16.0 + (b as char).to_digit(16).unwrap_or(0) as f64);
++        }
++        match s { "Infinity" | "+Infinity" => return f64::INFINITY, "-Infinity" => return f64::NEG_INFINITY, _ => {} }
++        if s.bytes().any(|b| b.is_ascii_alphabetic() && b != b'e' && b != b'E') { return f64::NAN; }
++        s.parse::<f64>().unwrap_or(f64::NAN)
++    }
++
+     pub fn to_number(&self) -> f64 {
+         match self {
+             JsValue::Undefined => f64::NAN,
+@@ -217,7 +236,7 @@ impl JsValue {
+             JsValue::Bool(b) => if *b { 1.0 } else { 0.0 },
+             JsValue::Int(i) => *i as f64,
+             JsValue::Number(n) => *n,
+-            JsValue::String(s) => s.trim().parse::<f64>().unwrap_or(f64::NAN),
++            JsValue::String(s) => Self::text_number(s),
+             JsValue::Object(_) | JsValue::Array(_) | JsValue::Function(_) | JsValue::Native(_) => f64::NAN,
+             JsValue::Iterator(_) => f64::NAN,
+             // Sprite / member refs as scalar: Director's Lingo converts to
+@@ -225,6 +244,7 @@ impl JsValue {
              // `sprite(3) + 1 == 4` matches Lingo intuition.
              JsValue::DirectorRef(DirectorRefKind::Sprite(n)) => *n as f64,
              JsValue::DirectorRef(DirectorRefKind::Member { cast_member, .. }) => *cast_member as f64,
@@ -7086,7 +7501,7 @@ index 9dbd99c..d778499 100644
          }
      }
  
-@@ -266,6 +273,8 @@ impl JsValue {
+@@ -266,6 +286,8 @@ impl JsValue {
              JsValue::Native(f) => format!("function {}() {{ [native code] }}", f.name),
              JsValue::Iterator(_) => "[for-in iterator]".into(),
              JsValue::DirectorRef(DirectorRefKind::Sprite(n)) => format!("(sprite {})", n),
@@ -9414,11 +9829,42 @@ index 0a7e9d6..75ae924 100644
 +        bitmap.fill_rect(x0 + 1, y + t1 - 1, x1, y + t1, black, &palettes, 1.0);
 +    }
 +}
+diff --git a/vm-rust/src/rendering_gpu/webgl2/scene3d.rs b/vm-rust/src/rendering_gpu/webgl2/scene3d.rs
+index 34b6191..5283fc8 100644
+--- a/vm-rust/src/rendering_gpu/webgl2/scene3d.rs
++++ b/vm-rust/src/rendering_gpu/webgl2/scene3d.rs
+@@ -1933,12 +1933,12 @@ void main() {
+ 
+         // Apply fog from runtime state or default off
+         if let Some(rs) = runtime_state {
+-            if rs.fog_enabled {
++            if rs.fog_of(self.active_camera).fog_enabled {
+                 gl.uniform1i(shader.u_fog_enabled.as_ref(), 1);
+-                gl.uniform1f(shader.u_fog_near.as_ref(), rs.fog_near);
+-                gl.uniform1f(shader.u_fog_far.as_ref(), rs.fog_far);
+-                gl.uniform3f(shader.u_fog_color.as_ref(), rs.fog_color.0, rs.fog_color.1, rs.fog_color.2);
+-                gl.uniform1i(shader.u_fog_mode.as_ref(), rs.fog_mode as i32);
++                gl.uniform1f(shader.u_fog_near.as_ref(), rs.fog_of(self.active_camera).fog_near);
++                gl.uniform1f(shader.u_fog_far.as_ref(), rs.fog_of(self.active_camera).fog_far);
++                gl.uniform3f(shader.u_fog_color.as_ref(), rs.fog_of(self.active_camera).fog_color.0, rs.fog_of(self.active_camera).fog_color.1, rs.fog_of(self.active_camera).fog_color.2);
++                gl.uniform1i(shader.u_fog_mode.as_ref(), rs.fog_of(self.active_camera).fog_mode as i32);
+             } else {
+                 gl.uniform1i(shader.u_fog_enabled.as_ref(), 0);
+             }
+@@ -2003,7 +2003,7 @@ void main() {
+                     gl.uniform_matrix4fv_with_f32_array(shader.u_projection.as_ref(), false, &projection_matrix);
+                     // Re-enable fog for the models (the backdrop disabled it; near/far/
+                     // color/mode were set before the backdrop and are untouched).
+-                    gl.uniform1i(shader.u_fog_enabled.as_ref(), if rs.fog_enabled { 1 } else { 0 });
++                    gl.uniform1i(shader.u_fog_enabled.as_ref(), if rs.fog_of(self.active_camera).fog_enabled { 1 } else { 0 });
+                     gl.enable(WebGl2RenderingContext::DEPTH_TEST);
+                     gl.depth_mask(true);
+                     gl.enable(WebGl2RenderingContext::CULL_FACE);
 diff --git a/vm-rust/src/rendering_gpu/webgl2/scene3d.rs b/vm-rust/src/soft3d/scene3d.rs
 similarity index 98%
 copy from vm-rust/src/rendering_gpu/webgl2/scene3d.rs
 copy to vm-rust/src/soft3d/scene3d.rs
-index 34b6191..cc93fff 100644
+index 34b6191..5fbafac 100644
 --- a/vm-rust/src/rendering_gpu/webgl2/scene3d.rs
 +++ b/vm-rust/src/soft3d/scene3d.rs
 @@ -10,7 +10,7 @@
@@ -9516,7 +9962,7 @@ index 34b6191..cc93fff 100644
                  if let Some(old) = old_gpu.as_mut() {
                      if old.mesh_signatures.get(name) == Some(&sig) {
                          if let Some(group) = old.mesh_groups.remove(name) {
-@@ -1460,7 +1469,7 @@ void main() {
+@@ -1460,10 +1469,10 @@ void main() {
              // equal (Heatwave Daytona's selected car rendered black off a stale
              // texture). So require the scene's own texture_content_version to be
              // unchanged as well.
@@ -9524,7 +9970,11 @@ index 34b6191..cc93fff 100644
 +            let data_len = scene.texture_signature(tex_name);
              let tex_content_same = old_gpu
                  .as_ref()
-                 .map_or(false, |o| o.texture_content_version == scene.texture_content_version);
+-                .map_or(false, |o| o.texture_content_version == scene.texture_content_version);
++                .map_or(false, |o| o.texture_content_version == scene.texture_content_version || data_len.1 != 0);
+             if let Some(old) = old_gpu.as_mut().filter(|_| tex_content_same) {
+                 if old.texture_versions.get(tex_name) == Some(&data_len) {
+                     if let Some(tex) = old.textures.remove(tex_name) {
 @@ -1527,8 +1536,8 @@ void main() {
          let cube_maps = self.detect_and_create_cubemaps(context, scene);
  
@@ -9545,6 +9995,33 @@ index 34b6191..cc93fff 100644
              let needs_upload = match gpu_data.texture_versions.get(tex_name) {
                  None => true,
                  Some(&old_len) => old_len != data_len,
+@@ -1933,12 +1942,12 @@ void main() {
+ 
+         // Apply fog from runtime state or default off
+         if let Some(rs) = runtime_state {
+-            if rs.fog_enabled {
++            if rs.fog_of(self.active_camera).fog_enabled {
+                 gl.uniform1i(shader.u_fog_enabled.as_ref(), 1);
+-                gl.uniform1f(shader.u_fog_near.as_ref(), rs.fog_near);
+-                gl.uniform1f(shader.u_fog_far.as_ref(), rs.fog_far);
+-                gl.uniform3f(shader.u_fog_color.as_ref(), rs.fog_color.0, rs.fog_color.1, rs.fog_color.2);
+-                gl.uniform1i(shader.u_fog_mode.as_ref(), rs.fog_mode as i32);
++                gl.uniform1f(shader.u_fog_near.as_ref(), rs.fog_of(self.active_camera).fog_near);
++                gl.uniform1f(shader.u_fog_far.as_ref(), rs.fog_of(self.active_camera).fog_far);
++                gl.uniform3f(shader.u_fog_color.as_ref(), rs.fog_of(self.active_camera).fog_color.0, rs.fog_of(self.active_camera).fog_color.1, rs.fog_of(self.active_camera).fog_color.2);
++                gl.uniform1i(shader.u_fog_mode.as_ref(), rs.fog_of(self.active_camera).fog_mode as i32);
+             } else {
+                 gl.uniform1i(shader.u_fog_enabled.as_ref(), 0);
+             }
+@@ -2003,7 +2012,7 @@ void main() {
+                     gl.uniform_matrix4fv_with_f32_array(shader.u_projection.as_ref(), false, &projection_matrix);
+                     // Re-enable fog for the models (the backdrop disabled it; near/far/
+                     // color/mode were set before the backdrop and are untouched).
+-                    gl.uniform1i(shader.u_fog_enabled.as_ref(), if rs.fog_enabled { 1 } else { 0 });
++                    gl.uniform1i(shader.u_fog_enabled.as_ref(), if rs.fog_of(self.active_camera).fog_enabled { 1 } else { 0 });
+                     gl.enable(WebGl2RenderingContext::DEPTH_TEST);
+                     gl.depth_mask(true);
+                     gl.enable(WebGl2RenderingContext::CULL_FACE);
 @@ -2112,7 +2121,7 @@ void main() {
                  // a multi-track skeletal motion applies each track to its named bone.
                  if let Some(rs) = runtime_state {
@@ -9635,6 +10112,15 @@ index 34b6191..cc93fff 100644
              gl.buffer_data_with_array_buffer_view(
                  WebGl2RenderingContext::ARRAY_BUFFER,
                  &array,
+@@ -4556,7 +4572,7 @@ void main() {
+                     tex_bound = Self::bind_texture_layers(gl, shader, &layers);
+                 }
+                 let is_prim = res_info.and_then(|r| r.primitive_type.as_ref()).is_some();
+-                if !tex_bound && is_prim {
++                if !tex_bound && is_prim && w3d_shader.texture_layers.first().is_none_or(|l| !l.name.is_empty()) {
+                     // Fall back to Director's default checkerboard for primitives only
+                     if let Some(tex) = &self.default_checker_texture {
+                         gl.active_texture(WebGl2RenderingContext::TEXTURE0);
 @@ -5071,7 +5087,7 @@ void main() {
          if node_name == root_name { return true; }
          let mut current = node_name;
@@ -9653,7 +10139,17 @@ index 34b6191..cc93fff 100644
                  if node.parent_name.is_empty() || node.parent_name == BuiltInSymbol::World { return false; }
                  if detached.contains(&node.parent_name) { return true; }
                  return self.has_detached_ancestor(scene, node.parent_name, detached);
-@@ -5757,15 +5773,11 @@ fn get_runtime_transform(rs: &crate::player::cast_member::Shockwave3dRuntimeStat
+@@ -5188,7 +5204,8 @@ void main() {
+                 }
+                 // Margin for object radius / geometry beyond node origin, floored so tiny
+                 // scenes keep a sane far, capped so depth precision stays usable.
+-                f = (scene_far * 1.5).clamp(10000.0, 4_000_000.0);
++                let flat = runtime_state.and_then(|rs| rs.camera_projection_mode.get(&cam_name)).is_some_and(|&m| m == 1);
++                f = (scene_far * 1.5).clamp(10000.0, if flat { 1e30 } else { 4_000_000.0 });
+             }
+             let mut n = node.near_plane;
+             if n <= 0.0 { n = 1.0; }
+@@ -5757,15 +5774,11 @@ fn get_runtime_transform(rs: &crate::player::cast_member::Shockwave3dRuntimeStat
      if let Some(m) = rs.node_transforms.get(&name) {
          return Some(*m);
      }
