@@ -133,6 +133,12 @@ pub async fn load(l: &Launch) -> Result<(), String> {
         for (k, v) in more { p.external_params.entry(k).or_insert(v); }
         // The address of a movie may carry parameters too.
         for (k, v) in url.query_pairs() { p.external_params.entry(k.to_string()).or_insert(v.to_string()); }
+        // A movie whose web page gave it settings runs as the browser plug-in did: some
+        // read those settings only then (w3dpatch samples). Without them it runs as a
+        // projector, because site-locked games refuse to start as a plug-in with no
+        // page settings (Candystand's Life Savers). A launch line can say otherwise
+        // with --setTheRunMode.
+        if p.env_overrides.run_mode.is_none() && !p.external_params.is_empty() { p.env_overrides.run_mode = Some("Plugin".to_string()); }
         (p.startup_do, p.startup_do_before, p.startup_go) = (text(&l.code), text(&l.before), l.go);
         p.is_playing = true;
         p.is_script_paused = false;
@@ -396,6 +402,10 @@ pub fn draw_stage(b: &mut Option<crate::player::bitmap::bitmap::Bitmap>) {
     use crate::player::bitmap::bitmap::{get_system_default_palette, Bitmap, PaletteRef};
     crate::player::reserve_player_mut(|p| {
         let (w, h) = (p.movie.rect.width() as u16, p.movie.rect.height() as u16);
+        // The stage window is the movie's own size here (a web page gave the
+        // player its size; left at its start value, "stretch to fit" movies
+        // shrank into a corner -- Harry Potter Catch the Pixies).
+        if w > 1 && h > 1 { p.stage_size = (w as u32, h as u32); }
         if b.as_ref().is_none_or(|b| (b.width, b.height) != (w, h)) {
             *b = Some(Bitmap::new(w, h, 32, 32, 0, PaletteRef::BuiltIn(get_system_default_palette())));
         }

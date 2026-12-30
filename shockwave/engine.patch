@@ -2260,10 +2260,10 @@ index 220d93f..a85c420 100644
          },
          
 diff --git a/vm-rust/src/player/datum_operations.rs b/vm-rust/src/player/datum_operations.rs
-index a885645..71a4d5b 100644
+index a885645..ebfb7dd 100644
 --- a/vm-rust/src/player/datum_operations.rs
 +++ b/vm-rust/src/player/datum_operations.rs
-@@ -131,11 +131,14 @@ fn list_to_rect_vals(player: &DirPlayer, list: &VecDeque<DatumRef>) -> Result<([
+@@ -131,11 +131,17 @@ fn list_to_rect_vals(player: &DirPlayer, list: &VecDeque<DatumRef>) -> Result<([
  fn symbol_as_arithmetic_operand(datum: &Datum) -> Option<Datum> {
      match datum {
          Datum::Symbol(name) => Some(Datum::String(name.clone().to_string())),
@@ -2275,10 +2275,13 @@ index a885645..71a4d5b 100644
  pub fn add_datums(left: Datum, right: Datum, player: &mut DirPlayer) -> Result<Datum, ScriptError> {
 +    let whole = |d: Datum| match d { Datum::StringChunk(_, _, s) => Datum::String(s), d => d };
 +    let (left, right) = (whole(left), whole(right));
++    let as_rect = |d: Datum, other: &Datum, player: &DirPlayer| match (&d, other) { (Datum::BitmapRef(r), Datum::Rect(..)) => player.bitmap_manager.get_bitmap(*r).map(|b| Datum::Rect([0.0, 0.0, b.width as f64, b.height as f64], 0)).unwrap_or(d), _ => d };
++    let left = as_rect(left, &right, player);
++    let right = as_rect(right, &left, player);
      if let Some(left) = symbol_as_arithmetic_operand(&left) {
          return add_datums(left, right, player);
      }
-@@ -223,7 +226,7 @@ pub fn add_datums(left: Datum, right: Datum, player: &mut DirPlayer) -> Result<D
+@@ -223,7 +229,7 @@ pub fn add_datums(left: Datum, right: Datum, player: &mut DirPlayer) -> Result<D
              }
              Ok(Datum::Vector(result))
          }
@@ -2287,7 +2290,7 @@ index a885645..71a4d5b 100644
              let mut result = VecDeque::with_capacity(3);
              for i in 0..3 {
                  let val = match player.get_datum(&list[i]) {
-@@ -252,7 +255,7 @@ pub fn add_datums(left: Datum, right: Datum, player: &mut DirPlayer) -> Result<D
+@@ -252,7 +258,7 @@ pub fn add_datums(left: Datum, right: Datum, player: &mut DirPlayer) -> Result<D
          // mixed add aborted the handler; the script's own
          // `if gtv = 0 then gtv = [0,0,0]` shows a scalar result is expected when
          // every cell is missing.
@@ -2296,7 +2299,7 @@ index a885645..71a4d5b 100644
              let item_refs: Vec<DatumRef> = list.iter().cloned().collect();
              let scalar = right.clone();
              let mut ref_list = VecDeque::with_capacity(item_refs.len());
-@@ -295,6 +298,14 @@ pub fn add_datums(left: Datum, right: Datum, player: &mut DirPlayer) -> Result<D
+@@ -295,6 +301,14 @@ pub fn add_datums(left: Datum, right: Datum, player: &mut DirPlayer) -> Result<D
          // Merlin's Revenge 2 sums two speed tables when a character morphs:
          //   p.w.movSpeeds = p.w.movSpeeds + pmt.info.speeds
          // where each is [#norm: .., #easy: .., #hard: .., #web: .., #nav: ..].
@@ -2311,7 +2314,7 @@ index a885645..71a4d5b 100644
          (Datum::PropList(pairs_a, _), Datum::PropList(pairs_b, _)) => {
              let count = min(pairs_a.len(), pairs_b.len());
              let mut result = VecDeque::with_capacity(count);
-@@ -357,12 +368,17 @@ pub fn add_datums(left: Datum, right: Datum, player: &mut DirPlayer) -> Result<D
+@@ -357,12 +371,17 @@ pub fn add_datums(left: Datum, right: Datum, player: &mut DirPlayer) -> Result<D
              let (vals, flags) = inline_scalar_2(*b, *bf, *a, true, |x, y| x + y);
              Ok(Datum::Point(vals, flags))
          }
@@ -2331,7 +2334,7 @@ index a885645..71a4d5b 100644
              )),
              _ => Err(ScriptError::new(format!(
                  "Invalid operands for add_datums: {:?}, {:?}",
-@@ -399,6 +415,8 @@ pub fn add_datums(left: Datum, right: Datum, player: &mut DirPlayer) -> Result<D
+@@ -399,6 +418,8 @@ pub fn add_datums(left: Datum, right: Datum, player: &mut DirPlayer) -> Result<D
              let right_str = datum_to_string_for_concat(&right, player);
              Ok(Datum::String(format!("{}{}", left, right_str)))
          }
@@ -2340,7 +2343,7 @@ index a885645..71a4d5b 100644
          _ => Err(ScriptError::new(format!(
              "Invalid operands for add_datums: {}, {}",
              left.type_str(),
-@@ -419,6 +437,8 @@ pub fn subtract_datums(
+@@ -419,6 +440,8 @@ pub fn subtract_datums(
      if let Some(right) = symbol_as_arithmetic_operand(&right) {
          return subtract_datums(left, right, player);
      }
@@ -2349,7 +2352,7 @@ index a885645..71a4d5b 100644
      match (&left, &right) {
          (Datum::Void, Datum::Void) => Ok(Datum::Int(0)),
          (Datum::Void, Datum::Int(r)) => Ok(Datum::Int(-r)),
-@@ -488,7 +508,7 @@ pub fn subtract_datums(
+@@ -488,7 +511,7 @@ pub fn subtract_datums(
              }
              Ok(Datum::Vector(result))
          }
@@ -2358,7 +2361,7 @@ index a885645..71a4d5b 100644
              let mut result = VecDeque::with_capacity(3);
              for i in 0..3 {
                  let val = match player.get_datum(&list[i]) {
-@@ -520,7 +540,7 @@ pub fn subtract_datums(
+@@ -520,7 +543,7 @@ pub fn subtract_datums(
          // dkbarrel's `Terrain Builder.Barrelchkcol` does
          //     coldata = terrdata - playerY
          // with terrdata a 9-element height list and playerY a number.
@@ -2367,7 +2370,7 @@ index a885645..71a4d5b 100644
              let item_refs: Vec<DatumRef> = list.iter().cloned().collect();
              let scalar = right.clone();
              let mut ref_list = VecDeque::with_capacity(item_refs.len());
-@@ -552,6 +572,14 @@ pub fn subtract_datums(
+@@ -552,6 +575,14 @@ pub fn subtract_datums(
          // operands come from one template and their key order agrees.
          //
          // Included so subtraction stays symmetric with addition.
@@ -2382,7 +2385,7 @@ index a885645..71a4d5b 100644
          (Datum::PropList(pairs_a, _), Datum::PropList(pairs_b, _)) => {
              let count = min(pairs_a.len(), pairs_b.len());
              let mut result = VecDeque::with_capacity(count);
-@@ -604,6 +632,15 @@ pub fn subtract_datums(
+@@ -604,6 +635,15 @@ pub fn subtract_datums(
              let (vals, flags) = inline_scalar_2(*a, *af, *b, true, |x, y| x - y);
              Ok(Datum::Point(vals, flags))
          }
@@ -2398,7 +2401,7 @@ index a885645..71a4d5b 100644
          (Datum::ColorRef(a), Datum::ColorRef(b)) => match (a, b) {
              (ColorRef::PaletteIndex(a), ColorRef::PaletteIndex(b)) => {
                  Ok(Datum::ColorRef(ColorRef::PaletteIndex(a.wrapping_sub(*b))))
-@@ -681,6 +718,8 @@ pub fn multiply_datums(
+@@ -681,6 +721,8 @@ pub fn multiply_datums(
      let left = symbol_as_arithmetic_operand(&left).unwrap_or(left);
      let right = symbol_as_arithmetic_operand(&right).unwrap_or(right);
  
@@ -2407,7 +2410,7 @@ index a885645..71a4d5b 100644
      let result = match (&left, &right) {
          (Datum::Void, Datum::Void) => Datum::Int(0),
          (Datum::Void, Datum::Int(_))
-@@ -900,7 +939,7 @@ pub fn multiply_datums(
+@@ -900,7 +942,7 @@ pub fn multiply_datums(
          // with pCurrentGroupSize = [#theCount: 5, #tim: [0, 5], #inc: -1,
          // #fin: 0, #looped: 0]. The nested `#tim` list is why the recursion
          // matters — a flat numeric-only pass would reject it.
@@ -2416,7 +2419,7 @@ index a885645..71a4d5b 100644
              let pair_refs: Vec<(DatumRef, DatumRef)> = pairs.iter().cloned().collect();
              let mut result_pairs = VecDeque::new();
              for (key_ref, value_ref) in &pair_refs {
-@@ -967,10 +1006,13 @@ pub fn divide_datums(
+@@ -967,10 +1009,13 @@ pub fn divide_datums(
  ) -> Result<Datum, ScriptError> {
      let left = player.get_datum(&left).clone();
      let right = player.get_datum(&right).clone();
@@ -2495,10 +2498,18 @@ index 9d1fa62..486fc99 100644
  
  // Helper functions for testing config parsing without requiring player instance
 diff --git a/vm-rust/src/player/events.rs b/vm-rust/src/player/events.rs
-index 5acf223..f8abc30 100644
+index 5acf223..f96bde2 100644
 --- a/vm-rust/src/player/events.rs
 +++ b/vm-rust/src/player/events.rs
-@@ -1603,6 +1603,13 @@ pub async fn player_dispatch_event_beginsprite(
+@@ -610,6 +610,7 @@ pub async fn player_dispatch_movie_callback(
+ /// are stored by registerForEvent but not fired here — their producers
+ /// aren't wired up yet.
+ pub async fn dispatch_w3d_timer_events() {
++    reserve_player_mut(|player| crate::player::handlers::datum_handlers::cast_member::shockwave3d::finish_pending_worlds(player));
+     use crate::player::cast_member::CastMemberType;
+ 
+     let now_ms = crate::player::testing_shared::now_ms();
+@@ -1603,6 +1604,13 @@ pub async fn player_dispatch_event_beginsprite(
      if sprite_instances.is_empty() && frame_instances.is_empty() {
          return Ok(Vec::new());
      }
@@ -2513,7 +2524,7 @@ index 5acf223..f8abc30 100644
      if frame_instances.len() > 0 {
          let _ = player_invoke_frame_and_movie_scripts(
 diff --git a/vm-rust/src/player/handlers/datum_handlers/bitmap.rs b/vm-rust/src/player/handlers/datum_handlers/bitmap.rs
-index 5b2a85d..c5276b8 100644
+index 5b2a85d..2c196c7 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/bitmap.rs
 +++ b/vm-rust/src/player/handlers/datum_handlers/bitmap.rs
 @@ -35,6 +35,7 @@ impl BitmapDatumHandlers {
@@ -2635,7 +2646,21 @@ index 5b2a85d..c5276b8 100644
                      } else {
                          last_arg.to_map_tuple()?
                      }
-@@ -937,19 +932,19 @@ impl BitmapDatumHandlers {
+@@ -885,8 +880,11 @@ impl BitmapDatumHandlers {
+             } else {
+                 src_bitmap_ref.to_bitmap_ref()?
+             };
+-            let dest_rect_or_quad = player.get_datum(&args[1]);
+-            let (src_rect_vals, _flags) = player.get_datum(&args[2]).to_rect_inline()?;
++            let image_rect = |d: &Datum| -> Option<Datum> { if let Datum::BitmapRef(r) = d { player.bitmap_manager.get_bitmap(*r).map(|b| Datum::Rect([0.0, 0.0, b.width as f64, b.height as f64], 0)) } else { None } };
++            let dest_owned = image_rect(player.get_datum(&args[1]));
++            let src_owned = image_rect(player.get_datum(&args[2]));
++            let dest_rect_or_quad = match &dest_owned { Some(d) => d, None => player.get_datum(&args[1]) };
++            let (src_rect_vals, _flags) = match &src_owned { Some(d) => d, None => player.get_datum(&args[2]) }.to_rect_inline()?;
+             let sx1 = src_rect_vals[0] as i32;
+             let sy1 = src_rect_vals[1] as i32;
+             let sx2 = src_rect_vals[2] as i32;
+@@ -937,19 +935,19 @@ impl BitmapDatumHandlers {
                  }
                  Datum::List(_, list_val, _) => {
                      let p1 = {
@@ -3445,10 +3470,46 @@ index aa77b74..d9c55ec 100644
          world_name: String::new(),
          world_scale: 0.0254,
 diff --git a/vm-rust/src/player/handlers/datum_handlers/cast_member/shockwave3d.rs b/vm-rust/src/player/handlers/datum_handlers/cast_member/shockwave3d.rs
-index c731d4d..c5b54a0 100644
+index c731d4d..ef9b591 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/cast_member/shockwave3d.rs
 +++ b/vm-rust/src/player/handlers/datum_handlers/cast_member/shockwave3d.rs
-@@ -91,8 +91,14 @@ impl Shockwave3dMemberHandlers {
+@@ -36,6 +36,35 @@ fn log(msg: &str) {
+ 
+ pub struct Shockwave3dMemberHandlers {}
+ 
++thread_local! {
++    /// 3D members waiting for the world file their fileName names, with the download.
++    static PENDING_WORLD: std::cell::RefCell<Vec<(CastMemberRef, u32)>> = std::cell::RefCell::new(Vec::new());
++}
++
++/// Puts in every asked-for world file that has arrived.
++pub fn finish_pending_worlds(player: &mut crate::player::DirPlayer) {
++    let todo = PENDING_WORLD.with(|p| std::mem::take(&mut *p.borrow_mut()));
++    let mut left = Vec::new();
++    for (member_ref, id) in todo {
++        if !player.net_manager.is_task_done(Some(id)) { left.push((member_ref, id)); continue; }
++        let Some(Ok(bytes)) = player.net_manager.get_task_result(Some(id)) else { warn!("3D fileName: the file did not arrive"); continue };
++        static LOADED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(7_000_000);
++        let mut scene = match crate::director::chunks::w3d::parse_w3d(&bytes) {
++            Ok(s) => s,
++            Err(e) => { warn!("3D fileName: not a 3D world: {e}"); continue }
++        };
++        let n = LOADED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        scene.mesh_content_version = n;
++        scene.texture_content_version = n;
++        let Some(w3d) = player.movie.cast_manager.find_mut_member_by_ref(&member_ref).and_then(|m| m.member_type.as_shockwave3d_mut()) else { continue };
++        let rc = std::rc::Rc::new(scene);
++        w3d.runtime_state = crate::player::cast_member::Shockwave3dRuntimeState::from_info(&w3d.info, Some(&rc));
++        w3d.source_scene = Some(rc.clone());
++        w3d.parsed_scene = Some(rc);
++    }
++    PENDING_WORLD.with(|p| p.borrow_mut().extend(left));
++}
++
+ impl Shockwave3dMemberHandlers {
+     /// `member(x).loadFile(fileName {, overwrite, generateUniqueNames})`
+     ///
+@@ -91,8 +120,14 @@ impl Shockwave3dMemberHandlers {
              }
          };
  
@@ -3464,7 +3525,7 @@ index c731d4d..c5b54a0 100644
              Err(e) => {
                  warn!(
                      "loadFile: failed to parse '{}' ({} bytes): {}",
-@@ -134,6 +140,7 @@ impl Shockwave3dMemberHandlers {
+@@ -134,6 +169,7 @@ impl Shockwave3dMemberHandlers {
                  w3d.parsed_scene = Some(rc_scene);
              } else if let Some(existing) = w3d.scene_mut() {
                  existing.merge_from(scene, generate_unique_names);
@@ -3472,7 +3533,7 @@ index c731d4d..c5b54a0 100644
              }
              Ok(player.alloc_datum(Datum::Void))
          })
-@@ -178,20 +185,7 @@ impl Shockwave3dMemberHandlers {
+@@ -178,20 +214,7 @@ impl Shockwave3dMemberHandlers {
      fn xmed_cell_height_to_point_size(cell_height: i32, font_face: &str) -> i32 {
          if cell_height <= 0 { return cell_height; }
          let ref_size = 100.0_f64;
@@ -3494,7 +3555,7 @@ index c731d4d..c5b54a0 100644
          let font_str = format!("{}px {}", ref_size as i32, font_face);
          ctx.set_font(&font_str);
          let metrics = match ctx.measure_text("M") {
-@@ -470,7 +464,7 @@ impl Shockwave3dMemberHandlers {
+@@ -470,7 +493,7 @@ impl Shockwave3dMemberHandlers {
          let new_depth = new_depth.max(1.0);
          let scale = new_depth / old_depth;
  
@@ -3503,7 +3564,7 @@ index c731d4d..c5b54a0 100644
              for mesh in meshes.iter_mut() {
                  for pos in mesh.positions.iter_mut() {
                      pos[2] *= scale;
-@@ -678,7 +672,7 @@ impl Shockwave3dMemberHandlers {
+@@ -678,7 +701,7 @@ impl Shockwave3dMemberHandlers {
                              tex_data.extend_from_slice(&tex_w.to_le_bytes());
                              tex_data.extend_from_slice(&tex_h.to_le_bytes());
                              tex_data.extend_from_slice(tex_rgba);
@@ -3512,7 +3573,7 @@ index c731d4d..c5b54a0 100644
                              if !scene.texture_infos.iter().any(|t| t.name == Symbol::from_str("TextBitmap")) {
                                  scene.texture_infos.push(W3dTextureInfo {
                                      name: Symbol::from_str("TextBitmap"),
-@@ -787,7 +781,7 @@ impl Shockwave3dMemberHandlers {
+@@ -787,7 +810,7 @@ impl Shockwave3dMemberHandlers {
                      match collection {
                          Some(BuiltInSymbol::Model) => scene.nodes.iter().filter(|n| n.node_type == W3dNodeType::Model).map(|n| n.name).collect(),
                          Some(BuiltInSymbol::ModelResource) => scene.model_resources.keys().copied().collect(),
@@ -3521,7 +3582,7 @@ index c731d4d..c5b54a0 100644
                          Some(BuiltInSymbol::Texture) => scene.texture_images.keys().copied().collect(),
                          Some(BuiltInSymbol::Light) => scene.lights.iter().map(|l| l.name).collect(),
                          Some(BuiltInSymbol::Camera) => {
-@@ -827,7 +821,7 @@ impl Shockwave3dMemberHandlers {
+@@ -827,7 +850,7 @@ impl Shockwave3dMemberHandlers {
                          name: *name,
                      }))
                  }).collect();
@@ -3530,7 +3591,7 @@ index c731d4d..c5b54a0 100644
              }
  
              // ─── State ───
-@@ -957,6 +951,10 @@ impl Shockwave3dMemberHandlers {
+@@ -957,6 +980,10 @@ impl Shockwave3dMemberHandlers {
                      .unwrap_or_default();
                  Ok(Datum::String(s))
              }
@@ -3541,7 +3602,7 @@ index c731d4d..c5b54a0 100644
              _ => {
                  Err(ScriptError::new(format!(
                      "Cannot get Shockwave3D property '{}'", prop
-@@ -1133,6 +1131,54 @@ impl Shockwave3dMemberHandlers {
+@@ -1133,6 +1160,63 @@ impl Shockwave3dMemberHandlers {
                  }
                  Ok(())
              }
@@ -3578,6 +3639,15 @@ index c731d4d..c5b54a0 100644
 +                log::warn!("3D member: {prop} is passed over");
 +                Ok(())
 +            }
++            _ if prop.eq_ignore_ascii_case("fileName") => {
++                let name = value.string_value()?;
++                if !name.is_empty() {
++                    let id = player.net_manager.preload_net_thing(name);
++                    PENDING_WORLD.with(|p| p.borrow_mut().push((cast_member_ref.clone(), id)));
++                    finish_pending_worlds(player);
++                }
++                Ok(())
++            }
 +            _ if prop.eq_ignore_ascii_case("media") => {
 +                // A world of its own: new numbers, so that nothing kept of the old one is shown.
 +                static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(3_000_000);
@@ -3596,7 +3666,7 @@ index c731d4d..c5b54a0 100644
              _ => {
                  Err(ScriptError::new(format!(
                      "Cannot set Shockwave3D property '{}'", prop
-@@ -1286,7 +1332,7 @@ impl Shockwave3dMemberHandlers {
+@@ -1286,7 +1370,7 @@ impl Shockwave3dMemberHandlers {
                          let now_ms = crate::player::testing_shared::now_ms();
                          let event = crate::player::cast_member::RegisteredW3dEvent {
                              event_name,
@@ -3605,7 +3675,7 @@ index c731d4d..c5b54a0 100644
                              script_instance,
                              begin_ms,
                              period_ms,
-@@ -1479,6 +1525,19 @@ impl Shockwave3dMemberHandlers {
+@@ -1479,6 +1563,19 @@ impl Shockwave3dMemberHandlers {
                              (Symbol::empty(), identity, Symbol::empty(), Symbol::empty(), vec![], vec![])
                          };
  
@@ -3625,7 +3695,7 @@ index c731d4d..c5b54a0 100644
                          // Track shader name remapping for -clone suffix creation
                          let mut shader_name_map: std::collections::HashMap<Symbol, Symbol> = std::collections::HashMap::new();
                          // Track texture name remapping for -clone suffix creation. Director
-@@ -1801,7 +1860,7 @@ impl Shockwave3dMemberHandlers {
+@@ -1801,7 +1898,7 @@ impl Shockwave3dMemberHandlers {
                                              let target = texture_name_map.get(tex_name).cloned()
                                                  .unwrap_or_else(|| Symbol::from_str(&tex_name.clone().to_string()));
                                              if !scene.texture_images.contains_key(&Symbol::from_str(&target.as_str())) {
@@ -3634,7 +3704,7 @@ index c731d4d..c5b54a0 100644
                                                  scene.texture_content_version += 1;
                                              }
                                          }
-@@ -1972,6 +2031,11 @@ impl Shockwave3dMemberHandlers {
+@@ -1972,6 +2069,11 @@ impl Shockwave3dMemberHandlers {
                                              // Names are now unique per clone — push unconditionally
                                              scene.nodes.push(cloned);
                                          }
@@ -3646,7 +3716,7 @@ index c731d4d..c5b54a0 100644
                                      } else if obj_type == BuiltInSymbol::Motion {
                                          scene.motions.push(W3dMotion {
                                              name: Symbol::from_str(&obj_name),
-@@ -2011,6 +2075,14 @@ impl Shockwave3dMemberHandlers {
+@@ -2011,6 +2113,14 @@ impl Shockwave3dMemberHandlers {
                          };
  
                          if handler_name_str.starts_with("delete") {
@@ -3661,7 +3731,7 @@ index c731d4d..c5b54a0 100644
                              if let Some(member) = player.movie.cast_manager.find_mut_member_by_ref(&member_ref) {
                                  if let Some(w3d) = member.member_type.as_shockwave3d_mut() {
                                      if let Some(scene) = w3d.scene_mut() {
-@@ -2062,6 +2134,19 @@ impl Shockwave3dMemberHandlers {
+@@ -2062,6 +2172,19 @@ impl Shockwave3dMemberHandlers {
                                                      scene.shaders.retain(|s| s.name != obj_sym);
                                                  }
                                              }
@@ -3681,7 +3751,7 @@ index c731d4d..c5b54a0 100644
                                              BuiltInSymbol::Motion => {
                                                  scene.motions.retain(|m| m.name != obj_sym);
                                              }
-@@ -2404,6 +2489,7 @@ impl Shockwave3dMemberHandlers {
+@@ -2404,6 +2527,7 @@ impl Shockwave3dMemberHandlers {
                                                  ..Default::default()
                                              });
                                              scene.shaders.push(W3dShader {
@@ -3689,7 +3759,7 @@ index c731d4d..c5b54a0 100644
                                                  name: shader_name,
                                                  material_name,
                                                  ..Default::default()
-@@ -2571,7 +2657,7 @@ impl Shockwave3dMemberHandlers {
+@@ -2571,7 +2695,7 @@ impl Shockwave3dMemberHandlers {
                                                      tex_data.extend_from_slice(&(w as u32).to_le_bytes());
                                                      tex_data.extend_from_slice(&(h as u32).to_le_bytes());
                                                      tex_data.extend_from_slice(&rgba);
@@ -3698,7 +3768,7 @@ index c731d4d..c5b54a0 100644
                                                      scene.texture_content_version += 1;
                                                      log(&format!(
                                                          "[W3D] newTexture(\"{}\", #fromCastMember): stored {}x{} RGBA",
-@@ -2594,8 +2680,9 @@ impl Shockwave3dMemberHandlers {
+@@ -2594,8 +2718,9 @@ impl Shockwave3dMemberHandlers {
                                                  + src_ref.cast_member.max(0);
                                              -(raw.min(30000)) as i16
                                          };
@@ -3710,7 +3780,7 @@ index c731d4d..c5b54a0 100644
                                          // Transparent 1×1 placeholder so the plane isn't the default
                                          // checker (primitive fallback) until the first Flash frame lands.
                                          if let Some(member) = player.movie.cast_manager.find_mut_member_by_ref(&member_ref) {
-@@ -2606,7 +2693,7 @@ impl Shockwave3dMemberHandlers {
+@@ -2606,7 +2731,7 @@ impl Shockwave3dMemberHandlers {
                                                          ph.extend_from_slice(&1u32.to_le_bytes());
                                                          ph.extend_from_slice(&1u32.to_le_bytes());
                                                          ph.extend_from_slice(&[0u8, 0, 0, 0]);
@@ -3719,7 +3789,7 @@ index c731d4d..c5b54a0 100644
                                                          scene.texture_content_version += 1;
                                                      }
                                                  }
-@@ -2675,7 +2762,7 @@ impl Shockwave3dMemberHandlers {
+@@ -2675,7 +2800,7 @@ impl Shockwave3dMemberHandlers {
                                                      tex_data.extend_from_slice(&(w as u32).to_le_bytes());
                                                      tex_data.extend_from_slice(&(h as u32).to_le_bytes());
                                                      tex_data.extend_from_slice(&rgba);
@@ -3728,7 +3798,7 @@ index c731d4d..c5b54a0 100644
                                                      scene.texture_content_version += 1;
                                                      // Log pixel stats
                                                      let total = rgba.len() / 4;
-@@ -2796,7 +2883,7 @@ impl Shockwave3dMemberHandlers {
+@@ -2796,7 +2921,7 @@ impl Shockwave3dMemberHandlers {
                              skeletons: Vec::new(), motions: Vec::new(), model_resources: HashMap::new(),
                              clod_meshes: HashMap::new(), clod_decoders: HashMap::new(), raw_meshes: Vec::new(),
                              mesh_content_version: 0,
@@ -3737,7 +3807,7 @@ index c731d4d..c5b54a0 100644
                              model_root_com: HashMap::new(),
                          };
                          empty_scene.nodes.push(W3dNode {
-@@ -2982,6 +3069,7 @@ impl Shockwave3dMemberHandlers {
+@@ -2982,6 +3107,7 @@ impl Shockwave3dMemberHandlers {
                          }
                      } else {
                          if args.len() > 2 { max_models = player.get_datum(&args[2]).int_value().unwrap_or(100); }
@@ -3745,7 +3815,7 @@ index c731d4d..c5b54a0 100644
                          if args.len() > 3 { detailed = player.get_datum(&args[3]).string_value().unwrap_or_default().eq_ignore_ascii_case("detailed"); }
                          // Optional positional #modelList at args[4].
                          if args.len() > 4 {
-@@ -3034,7 +3122,7 @@ impl Shockwave3dMemberHandlers {
+@@ -3034,7 +3160,7 @@ impl Shockwave3dMemberHandlers {
                                              excluded.insert(node.name);
                                              break;
                                          }
@@ -3754,7 +3824,7 @@ index c731d4d..c5b54a0 100644
                                              parent = &pn.parent_name;
                                          } else { break; }
                                      }
-@@ -3046,6 +3134,8 @@ impl Shockwave3dMemberHandlers {
+@@ -3046,6 +3172,8 @@ impl Shockwave3dMemberHandlers {
                          }
                      };
  
@@ -3763,7 +3833,7 @@ index c731d4d..c5b54a0 100644
                      let mut results = Vec::new();
                      if let Some(scene) = scene {
                          use crate::director::chunks::w3d::raycast::{Ray, raycast_scene_multi};
-@@ -3174,7 +3264,7 @@ impl Shockwave3dMemberHandlers {
+@@ -3174,7 +3302,7 @@ impl Shockwave3dMemberHandlers {
          match collection.as_lower_str() {
              "model" => scene.nodes.iter().filter(|n| n.node_type == W3dNodeType::Model).count() as i32,
              "modelresource" => scene.model_resources.len() as i32,
@@ -3772,7 +3842,7 @@ index c731d4d..c5b54a0 100644
              "texture" => scene.texture_images.len() as i32,
              "light" => scene.lights.len() as i32,
              "camera" => scene.nodes.iter().filter(|n| n.node_type == W3dNodeType::View).count() as i32,
-@@ -3192,7 +3282,7 @@ impl Shockwave3dMemberHandlers {
+@@ -3192,7 +3320,7 @@ impl Shockwave3dMemberHandlers {
          match collection.into_builtin() {
              Some(BuiltInSymbol::Model) => scene.nodes.iter().filter(|n| n.node_type == W3dNodeType::Model).nth(idx).map(|n| n.name),
              Some(BuiltInSymbol::ModelResource) => scene.model_resources.keys().nth(idx).copied(),
@@ -3781,7 +3851,7 @@ index c731d4d..c5b54a0 100644
              Some(BuiltInSymbol::Texture) => scene.texture_images.keys().nth(idx).copied(),
              Some(BuiltInSymbol::Light) => scene.lights.get(idx).map(|l| l.name),
              Some(BuiltInSymbol::Camera) => {
-@@ -3241,68 +3331,5 @@ fn render_3d_to_rgba(
+@@ -3241,68 +3369,5 @@ fn render_3d_to_rgba(
      width: u32,
      height: u32,
  ) -> Vec<u8> {
@@ -4242,6 +4312,19 @@ index ce5283b..5b4ca84 100644
 -    Ok(player.alloc_datum(Datum::Void))
 +    Ok(crate::player::nflash::lingo(&result.0, cast_lib, cast_member))
  }
+diff --git a/vm-rust/src/player/handlers/datum_handlers/float.rs b/vm-rust/src/player/handlers/datum_handlers/float.rs
+index dab07bb..729fc08 100644
+--- a/vm-rust/src/player/handlers/datum_handlers/float.rs
++++ b/vm-rust/src/player/handlers/datum_handlers/float.rs
+@@ -15,7 +15,7 @@ impl FloatDatumHandlers {
+         match prop.as_lower_str() {
+             "abs" => Ok(player.alloc_datum(Datum::Float(float_value.abs()))),
+             "ilk" => Ok(player.alloc_datum(Datum::Symbol(Symbol::from_str("float")))),
+-            "integer" => Ok(player.alloc_datum(Datum::Int(float_value.round() as i32))),
++            "integer" => Ok(player.alloc_datum(Datum::Int((float_value + 0.5).floor() as i32))),
+             "float" => Ok(datum_ref.clone()),
+             "char" => {
+                 let int_value = float_value.round() as i32;
 diff --git a/vm-rust/src/player/handlers/datum_handlers/havok_object.rs b/vm-rust/src/player/handlers/datum_handlers/havok_object.rs
 index 7b0d39c..1e497c4 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/havok_object.rs
@@ -4484,10 +4567,22 @@ index 1f16279..7d70394 100644
              let px_ref = match player.get_datum(obj_ref) {
                  Datum::PhysXObjectRef(r) => r.clone(),
 diff --git a/vm-rust/src/player/handlers/datum_handlers/player.rs b/vm-rust/src/player/handlers/datum_handlers/player.rs
-index e78d207..78ee883 100644
+index e78d207..26c6934 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/player.rs
 +++ b/vm-rust/src/player/handlers/datum_handlers/player.rs
-@@ -71,6 +71,7 @@ impl PlayerDatumHandlers {
+@@ -67,10 +67,19 @@ impl PlayerDatumHandlers {
+                         DatumRef::Void
+                     });
+                 }
++                if subject.eq_ignore_ascii_case("xtra") {
++                    let names = crate::player::xtra::manager::get_registered_xtra_names();
++                    let index = args.get(1).map(|a| player.get_datum(a).int_value()).transpose()?.unwrap_or(1);
++                    let Some(name) = names.get((index - 1).max(0) as usize).filter(|_| index >= 1) else { return Ok(DatumRef::Void) };
++                    let name_key = player.alloc_datum(Datum::Symbol(Symbol::builtin(BuiltInSymbol::Name)));
++                    let name_val = player.alloc_datum(Datum::String(name.to_string()));
++                    return Ok(player.alloc_datum(Datum::PropList(std::collections::VecDeque::from(vec![(name_key, name_val)]), false)));
++                }
+                 Err(ScriptError::new(format!(
                      "Invalid call _player.{handler_name}({subject})"
                  )))
              }),
@@ -4495,6 +4590,14 @@ index e78d207..78ee883 100644
              _ => reserve_player_ref(|player| {
                  Err(ScriptError::new_code(
                      ScriptErrorCode::HandlerNotFound,
+@@ -100,6 +109,7 @@ impl PlayerDatumHandlers {
+                 // movies read it as empty. Indexing still yields the Stage (see
+                 // the getProp arm above) so `windowList[1].movie` keeps working.
+                 "windowList" => Ok(player.alloc_datum(Datum::Int(0))),
++                "xtra" => Ok(player.alloc_datum(Datum::Int(crate::player::xtra::manager::get_registered_xtra_names().len() as i32))),
+                 _ => Err(ScriptError::new(
+                     format!("Invalid call _player.count({subject})").to_string(),
+                 ))
 diff --git a/vm-rust/src/player/handlers/datum_handlers/point.rs b/vm-rust/src/player/handlers/datum_handlers/point.rs
 index ec84f01..8335d19 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/point.rs
@@ -6871,9 +6974,18 @@ index f5f820c..eaf7bfd 100644
                      (channel, args[0].clone())
                  } else {
 diff --git a/vm-rust/src/player/handlers/net.rs b/vm-rust/src/player/handlers/net.rs
-index 971a85f..bb81e57 100644
+index 971a85f..3f1aa27 100644
 --- a/vm-rust/src/player/handlers/net.rs
 +++ b/vm-rust/src/player/handlers/net.rs
+@@ -47,7 +47,7 @@ impl NetHandlers {
+         reserve_player_mut(|player| {
+             let task_id = if let Some(task_id_ref) = &args.get(0) {
+                 let task_id_datum = player.get_datum(task_id_ref);
+-                Some(task_id_datum.int_value()? as u32)
++                if matches!(task_id_datum, Datum::Void) { None } else { Some(task_id_datum.int_value()? as u32) }
+             } else {
+                 None
+             };
 @@ -93,12 +93,7 @@ impl NetHandlers {
              // never throws on a bad URL).
              let mut req_url: Option<String> = None;
@@ -7019,7 +7131,7 @@ index eb8b16f..55fbd45 100644
              // Build a single-byte string directly from raw bytes (Latin-1 1:1)
              let result_string = byte_val.to_string();
 diff --git a/vm-rust/src/player/handlers/types.rs b/vm-rust/src/player/handlers/types.rs
-index ad5a8a0..f137e85 100644
+index ad5a8a0..a4a0a6c 100644
 --- a/vm-rust/src/player/handlers/types.rs
 +++ b/vm-rust/src/player/handlers/types.rs
 @@ -134,6 +134,9 @@ impl TypeUtils {
@@ -7040,9 +7152,12 @@ index ad5a8a0..f137e85 100644
              _ => {
                  let formatted_key = format_datum(prop_key_ref, player);
                  web_sys::console::log_1(
-@@ -723,6 +727,7 @@ impl TypeHandlers {
+@@ -721,8 +725,9 @@ impl TypeHandlers {
+             let value = player.get_datum(&args[0]);
+             let result = match value {
                  Datum::Int(i) => Datum::Int(*i),
-                 Datum::Float(f) => Datum::Int(f.round() as i32),
+-                Datum::Float(f) => Datum::Int(f.round() as i32),
++                Datum::Float(f) => Datum::Int((f + 0.5).floor() as i32),
                  Datum::SpriteRef(sprite_num) => Datum::Int(*sprite_num as i32),
 +                Datum::CastMember(m) => Datum::Int(if m.cast_member < 0 { m.cast_member } else { crate::player::handlers::datum_handlers::cast_member_ref::CastMemberRefHandlers::get_cast_slot_number(m.cast_lib as u32, m.cast_member as u32) as i32 }),
                  Datum::String(s) => {
@@ -7071,7 +7186,16 @@ index ad5a8a0..f137e85 100644
                  let rect = Datum::build_rect(&l, &t, &r, &b)?;
                  return Ok(player.alloc_datum(rect));
              }
-@@ -1696,6 +1698,11 @@ impl TypeHandlers {
+@@ -943,6 +945,8 @@ impl TypeHandlers {
+                     player.cursor_is_hidden = false;
+                     player.wants_pointer_lock = false;
+                     Ok(DatumRef::Void)
++                } else if matches!(arg, Datum::Void) {
++                    Ok(DatumRef::Void)
+                 } else {
+                     Err(ScriptError::new("Invalid argument for cursor".to_string()))
+                 }
+@@ -1696,6 +1700,11 @@ impl TypeHandlers {
              DatumType::List => {
                  ListDatumHandlers::get_at(datum_ref, &vec![args.get(1).unwrap().clone()])
              }
@@ -7083,7 +7207,7 @@ index ad5a8a0..f137e85 100644
              _ => Err(ScriptError::new(format!(
                  "Cannot getaProp prop of type: {} (value: {})",
                  datum_type.type_str(),
-@@ -2345,6 +2352,9 @@ impl TypeHandlers {
+@@ -2345,6 +2354,9 @@ impl TypeHandlers {
              if args.is_empty() {
                  return Err(ScriptError::new("soundBusy requires a channel number".to_string()));
              }
@@ -8727,7 +8851,7 @@ index e684a93..24b88a1 100644
          std::future::pending::<()>(),
      )
 diff --git a/vm-rust/src/player/score.rs b/vm-rust/src/player/score.rs
-index 25330f7..a769d22 100644
+index 25330f7..8a75efc 100644
 --- a/vm-rust/src/player/score.rs
 +++ b/vm-rust/src/player/score.rs
 @@ -41,32 +41,11 @@ use super::{
@@ -8880,7 +9004,18 @@ index 25330f7..a769d22 100644
                  sprite.has_size_changed = true;
                  sprite.stretch = 1;
                  Ok(())
-@@ -5118,6 +5134,7 @@ pub fn sprite_set_prop(sprite_id: i16, prop_name: Symbol, value: Datum) -> Resul
+@@ -4955,7 +4971,9 @@ pub fn sprite_set_prop(sprite_id: i16, prop_name: Symbol, value: Datum) -> Resul
+         Some(BuiltInSymbol::Cursor) => borrow_sprite_mut(
+             sprite_id,
+             |player| {
+-                if value.is_int() {
++                if matches!(value, Datum::Void) {
++                    Ok(CursorRef::System(0))
++                } else if value.is_int() {
+                     Ok(CursorRef::System(value.int_value()?))
+                 } else if value.is_list() {
+                     let mut cursor_ids = vec![];
+@@ -5118,6 +5136,7 @@ pub fn sprite_set_prop(sprite_id: i16, prop_name: Symbol, value: Datum) -> Resul
              s.height = new_height;
              s.has_size_changed = true;
              s.stretch = 1;
@@ -8888,7 +9023,7 @@ index 25330f7..a769d22 100644
              Ok(())
          }),
          Some(BuiltInSymbol::ScriptInstanceList) => {
-@@ -5197,12 +5214,14 @@ pub fn sprite_set_prop(sprite_id: i16, prop_name: Symbol, value: Datum) -> Resul
+@@ -5197,12 +5216,14 @@ pub fn sprite_set_prop(sprite_id: i16, prop_name: Symbol, value: Datum) -> Resul
                      Err(ScriptError::new("quad must be a list".to_string()))
                  }
              },
@@ -8909,7 +9044,7 @@ index 25330f7..a769d22 100644
          // `the type of sprite` setter. Director games activate a
          // script-created sprite in an otherwise-empty channel by assigning
          // e.g. `sprite(ch).type = #bitmap`. bogey_nights' Eustice `#sneeze`
-@@ -5318,6 +5337,8 @@ pub fn sprite_set_prop(sprite_id: i16, prop_name: Symbol, value: Datum) -> Resul
+@@ -5318,6 +5339,8 @@ pub fn sprite_set_prop(sprite_id: i16, prop_name: Symbol, value: Datum) -> Resul
                                      false,
                                  )
                              })
@@ -8918,7 +9053,7 @@ index 25330f7..a769d22 100644
                          } else {
                              eprintln!(
                                  "Warning: Cannot set prop {} of sprite (no behaviors)",
-@@ -6886,7 +6907,7 @@ fn calc_shockwave3d_rect(
+@@ -6886,7 +6909,7 @@ fn calc_shockwave3d_rect(
      let overlap1 = rect_intersection_area(&rect1, &movie_rect);
      let overlap2 = rect_intersection_area(&rect2, &movie_rect);
  
