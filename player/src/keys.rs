@@ -143,6 +143,64 @@ pub fn descriptor(key: u8, shift: bool) -> KeyDescriptor {
     KeyDescriptor { physical_key: key.physical, logical_key, key_location }
 }
 
+/// A key as a web browser tells a page about it: its name and its old number.
+pub fn for_browser(key: &KeyDescriptor) -> Option<(String, u16)> {
+    let name = KEYS.iter().find(|k| k.physical == key.physical_key)?.name;
+    let code = match (name, name.as_bytes()) {
+        (_, [c @ (b'A'..=b'Z' | b'0'..=b'9')]) => u16::from(*c),
+        (_, [b'P', b'a', b'd', b' ', c @ b'0'..=b'9']) => u16::from(*c) + 48,
+        (_, [b'F', n @ ..]) if !n.is_empty() => 111 + std::str::from_utf8(n).ok()?.parse::<u16>().ok()?,
+        ("Space", _) => 32,
+        ("Enter" | "Pad Enter", _) => 13,
+        ("Ctrl" | "Right Ctrl", _) => 17,
+        ("Shift" | "Right Shift", _) => 16,
+        ("Alt", _) => 18,
+        ("Caps Lock", _) => 20,
+        ("Left", _) => 37,
+        ("Up", _) => 38,
+        ("Right", _) => 39,
+        ("Down", _) => 40,
+        ("Esc", _) => 27,
+        ("Tab", _) => 9,
+        ("Backspace", _) => 8,
+        ("Delete", _) => 46,
+        ("Insert", _) => 45,
+        ("Home", _) => 36,
+        ("End", _) => 35,
+        ("Page Up", _) => 33,
+        ("Page Down", _) => 34,
+        ("Comma", _) => 188,
+        ("Period", _) => 190,
+        ("Slash", _) => 191,
+        ("Semicolon", _) => 186,
+        ("Quote", _) => 222,
+        ("Left Bracket", _) => 219,
+        ("Right Bracket", _) => 221,
+        ("Backslash", _) => 220,
+        ("Minus", _) => 189,
+        ("Equals", _) => 187,
+        ("Tilde", _) => 192,
+        ("Pad Plus", _) => 107,
+        ("Pad Minus", _) => 109,
+        ("Pad Times", _) => 106,
+        ("Pad Slash", _) => 111,
+        ("Pad Period", _) => 110,
+        _ => return None,
+    };
+    let text = match key.logical_key {
+        L::Character(c) => c.to_string(),
+        _ => match name {
+            "Left" | "Right" | "Up" | "Down" => format!("Arrow{name}"),
+            "Ctrl" | "Right Ctrl" => "Control".into(),
+            "Right Shift" => "Shift".into(),
+            "Pad Enter" => "Enter".into(),
+            "Esc" => "Escape".into(),
+            other => other.replace(' ', ""),
+        },
+    };
+    Some((text, code))
+}
+
 /// The character a key types into a text field.
 pub fn typed(key: u8, shift: bool) -> Option<char> {
     match KEYS[usize::from(key)].kind {

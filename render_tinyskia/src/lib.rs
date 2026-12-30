@@ -217,6 +217,12 @@ impl TinySkiaRenderBackend {
         backend
     }
 
+    /// Another size for the frame. The viewport has to be set after it.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        (self.out_width, self.out_height) = (width.max(1), height.max(1));
+        self.layers = vec![self.new_layer()];
+    }
+
     /// The last submitted frame: premultiplied RGBA, `out_width` x `out_height`.
     pub fn frame(&self) -> &sk::Pixmap {
         &self.layers[0]

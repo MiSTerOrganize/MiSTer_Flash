@@ -4,3 +4,4 @@
 *.swf binary
 _Other/*.rbf binary
 games/Flash/Flash binary
+*.ttf binary

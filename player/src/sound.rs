@@ -8,8 +8,6 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ruffle_core::backend::audio::AudioMixerProxy;
-
 use crate::link::Link;
 
 /// Silence before the first sound, and after running dry: a thirtieth of a
@@ -109,8 +107,11 @@ fn stretch(samples: &[[i16; 2]], by: i32, to: &mut VecDeque<[i16; 2]>) {
     }
 }
 
+/// Adds one step of a movie's sound, left and right in turn, 1.0 the loudest.
+pub type Mixer = Box<dyn FnMut(&mut [f32]) + Send>;
+
 enum Job {
-    Start(AudioMixerProxy),
+    Start(Mixer),
     Mix(usize),
 }
 
@@ -148,7 +149,7 @@ impl SoundThread {
                     // the movie cannot go on until its sounds are mixed.
                     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -15) };
                 }
-                let mut mixer: Option<AudioMixerProxy> = None;
+                let mut mixer: Option<Mixer> = None;
                 // Mixed as f32: added up as i16, loud sounds together would
                 // wrap from the highest value to the lowest, a loud crack.
                 let mut mixed: Vec<f32> = Vec::new();
@@ -161,8 +162,8 @@ impl SoundThread {
                         Ok(Job::Mix(n)) => {
                             mixed.clear();
                             mixed.resize(n * 2, 0.0);
-                            if let Some(m) = &mixer {
-                                m.mix(&mut mixed);
+                            if let Some(m) = &mut mixer {
+                                m(&mut mixed);
                             }
                             let _ = finished.send(());
                             let volume = level.load(Ordering::Relaxed);
@@ -188,7 +189,7 @@ impl SoundThread {
         SoundThread { jobs, done, waiting: false, volume, waited: 0 }
     }
 
-    pub fn play(&mut self, mixer: AudioMixerProxy) {
+    pub fn play(&mut self, mixer: Mixer) {
         let _ = self.jobs.send(Job::Start(mixer));
     }
 

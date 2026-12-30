@@ -21,6 +21,7 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 libc = "0.2"
 flate2 = "1"
+vm-rust = { path = "/opt/shockwave/vm-rust" }
 url = "2"
 percent-encoding = "2"
 indexmap = "2"

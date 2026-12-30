@@ -25,6 +25,7 @@ mod movie;
 mod osd;
 #[path = "../../tools/swf2png/src/profile.rs"]
 mod profile;
+mod shock;
 mod sound;
 mod take;
 mod wanted;
@@ -147,7 +148,7 @@ fn picked() -> (Option<SystemTime>, Option<PathBuf>) {
 
 //------------------------------------------------------------------- session
 
-struct Session {
+struct Flash {
     player: Arc<Mutex<Player>>,
     executor: NullExecutor,
     translator: Translator,
@@ -159,7 +160,7 @@ struct Session {
     step: u64,
 }
 
-impl Session {
+impl Flash {
     fn new(movie: &Movie, data: SwfMovieData, s: &State, saves: Saves, start: u64, zone: i32, rate: u32, sound: &mut SoundThread)
         -> Result<Self, String> {
         let (mixer, proxy) = Sound::new(rate);
@@ -192,8 +193,8 @@ impl Session {
                 .build())
         })?;
         sound.wait();
-        sound.play(proxy);
-        Ok(Session { player, executor, translator: Translator::new(), pad: games::Pad::default(),
+        sound.play(Box::new(move |to| proxy.mix(to)));
+        Ok(Flash { player, executor, translator: Translator::new(), pad: games::Pad::default(),
             buttons, pointer, start, rate, step: 0 })
     }
 
@@ -243,6 +244,83 @@ impl Session {
 
     fn shows_pointer(&self) -> bool {
         self.translator.pointer_used && self.pointer.visible.get()
+    }
+}
+
+/// The movie that is playing. There is only ever one.
+#[expect(clippy::large_enum_variant)]
+enum Session {
+    Flash(Flash),
+    Shockwave(shock::Shock),
+}
+
+impl Session {
+    #[expect(clippy::too_many_arguments)]
+    fn new(movie: &Movie, data: Option<SwfMovieData>, s: &State, saves: Saves, start: u64, zone: i32, rate: u32, sound: &mut SoundThread)
+        -> Result<Self, String> {
+        match (data, &movie.shockwave) {
+            (Some(data), _) => Flash::new(movie, data, s, saves, start, zone, rate, sound).map(Self::Flash),
+            (None, Some(line)) => Ok(Self::Shockwave(shock::Shock::new(movie, line, saves, start, zone, rate, sound))),
+            (None, None) => Err("there is no movie in it".into()),
+        }
+    }
+
+    /// Why it cannot go on, if it can't.
+    fn step(&mut self, raw: &Raw, controls: &Controls, sound: &mut SoundThread) -> Option<String> {
+        match self {
+            Self::Flash(f) => {
+                f.step(raw, controls, sound);
+                None
+            }
+            Self::Shockwave(s) => {
+                s.step(raw, controls, sound);
+                s.error.take()
+            }
+        }
+    }
+
+    fn draw(&mut self, to: &mut [u8]) -> bool {
+        match self {
+            Self::Flash(f) => f.draw(to),
+            Self::Shockwave(s) => s.draw(to),
+        }
+    }
+
+    fn steps(&self) -> u64 {
+        match self {
+            Self::Flash(f) => f.step,
+            Self::Shockwave(s) => s.step,
+        }
+    }
+
+    fn pointer(&self) -> (f64, f64) {
+        match self {
+            Self::Flash(f) => f.translator.pointer,
+            Self::Shockwave(s) => s.translator.pointer,
+        }
+    }
+
+    /// The pointer is over something to click.
+    fn hand(&self) -> bool {
+        match self {
+            Self::Flash(f) => f.pointer.hand.get(),
+            Self::Shockwave(s) => s.hand(),
+        }
+    }
+
+    fn shows_pointer(&self) -> bool {
+        match self {
+            Self::Flash(f) => f.shows_pointer(),
+            Self::Shockwave(s) => s.shows_pointer(),
+        }
+    }
+
+    /// The frame around what the pad has picked.
+    fn frame(&self) -> Option<[f64; 4]> {
+        match self {
+            Self::Flash(f) => f.frame(),
+            Self::Shockwave(_) => None,
+        }
     }
 }
 
@@ -399,8 +477,8 @@ impl App {
             c.frame(frame, STAGE);
         }
         if pointer {
-            let (x, y) = session.translator.pointer;
-            c.pointer(x, y, STAGE, session.pointer.hand.get());
+            let (x, y) = session.pointer();
+            c.pointer(x, y, STAGE, session.hand());
         }
         if let Some((text, _)) = &self.notice {
             c.notice(text);
@@ -413,11 +491,14 @@ impl App {
 
     fn run(&mut self, movie: &Movie) -> ! {
         let dir = root("saves/Flash").join(&movie.name);
-        let data = match movie.unpack() {
-            Ok(data) => data,
-            Err(e) => self.idle(Some(e)),
+        let data = match &movie.shockwave {
+            Some(_) => None,
+            None => match movie.unpack() {
+                Ok(data) => Some(data),
+                Err(e) => self.idle(Some(e)),
+            },
         };
-        self.load_controls(movie, &data, &dir.join("controls.txt"));
+        self.load_controls(movie, data.as_ref(), &dir.join("controls.txt"));
 
         let mut start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
         if let Some(s) = std::env::var("FLASH_START").ok().and_then(|s| s.parse::<u64>().ok()) {
@@ -480,7 +561,7 @@ impl App {
         if self.wants_mouse && !self.cartoon && self.state.controls.speed != 0 && self.state.mode == Mode::Idle && self.notice.is_none() {
             self.say("Mouse: right stick moves, RB clicks", 5);
         }
-        self.player = Some(session.player.clone());
+        if let Session::Flash(f) = &session { self.player = Some(f.player.clone()); }
         // Loading took a while; start in step with the picture.
         self.last_vblank = self.link.vblank();
         let replay = std::mem::take(&mut take.saves);
@@ -509,7 +590,7 @@ impl App {
             let pause = menu::pause_pressed(&raw, &self.old);
             // Never on the first step: a button still held from the menu, or a
             // worn stick, must not end every replay before it starts.
-            let took_over = self.state.mode == Mode::Playing && session.step > 0 && raw.pressed_since(&self.old);
+            let took_over = self.state.mode == Mode::Playing && session.steps() > 0 && raw.pressed_since(&self.old);
             let again = input::pressed_again(requests.taps, &self.old);
             self.old = raw.clone();
             if took_over {
@@ -567,8 +648,10 @@ impl App {
                 if self.state.mode == Mode::Recording && !take.push(&now) {
                     self.stop_recording(&take, &path);
                 }
-                session.step(&now, &self.state.controls, &mut self.sound);
-                if session.step == 1 {
+                if let Some(error) = session.step(&now, &self.state.controls, &mut self.sound) {
+                    self.idle(Some(error));
+                }
+                if session.steps() == 1 {
                     // It read the whole movie in. Go on from here instead of
                     // skipping the pictures that took.
                     self.last_vblank = self.link.vblank();
@@ -585,7 +668,7 @@ impl App {
             let logic = now_ns();
             let new = session.draw(&mut self.picture);
             if let Some(fake) = &self.link.fake {
-                fake.trace(session.step, &self.picture);
+                fake.trace(session.steps(), &self.picture);
             }
             let changed = self.notice_over();
             if now_ns() - fps_from >= 500_000_000 {
@@ -594,8 +677,8 @@ impl App {
             }
             // A pointer or frame that has not moved needs no new picture.
             let pointer = session.shows_pointer().then(|| {
-                let (x, y) = session.translator.pointer;
-                (x.to_bits(), y.to_bits(), session.pointer.hand.get())
+                let (x, y) = session.pointer();
+                (x.to_bits(), y.to_bits(), session.hand())
             });
             let frame = session.frame();
             if new || changed || pointer != pointed || frame != framed {
@@ -633,10 +716,10 @@ impl App {
 
     /// The movie's controls: the usual ones, then what layouts.txt has for it or
     /// else what its own scripts ask for, then the player's own file. `old` is where that was before.
-    fn load_controls(&mut self, movie: &Movie, data: &SwfMovieData, old: &Path) {
+    fn load_controls(&mut self, movie: &Movie, data: Option<&SwfMovieData>, old: &Path) {
         let layouts = read_text(&root("config/Flash/layouts.txt"));
         let known = games::for_movie(layouts.as_deref().unwrap_or(games::LAYOUTS), &movie.name);
-        let usual = if known.is_empty() {
+        let usual = if let Some(data) = data.filter(|_| known.is_empty()) {
             let from = std::time::Instant::now();
             let wanted = wanted::Wanted::in_movie(movie, data);
             let found = wanted.layout();
@@ -646,7 +729,7 @@ impl App {
         } else {
             let usual = Controls::default().changed(&known);
             self.wants_mouse = usual.layout.presses.is_empty() && usual.layout.rows.is_empty()
-                && wanted::Wanted::in_movie(movie, data).wants_mouse();
+                && data.is_none_or(|data| wanted::Wanted::in_movie(movie, data).wants_mouse());
             usual
         };
         self.state.controls = usual.clone().changed(&read_text(&own_controls(movie)).unwrap_or_default());
@@ -761,7 +844,7 @@ impl App {
         };
         if self.state.quality != quality {
             let q = [StageQuality::Low, StageQuality::High][usize::from(self.state.quality)];
-            session.player.lock().unwrap().set_quality(q);
+            if let Session::Flash(f) = session { f.player.lock().unwrap().set_quality(q); }
         }
         // The menu is still on the screen: put the movie back.
         self.compose(session, 0);
@@ -848,7 +931,7 @@ fn main() {
         let mut bad = 0;
         for file in args {
             match movie::Movie::open(file.as_ref()) {
-                Ok(m) if what == "--keys" => {
+                Ok(m) if what == "--keys" && m.shockwave.is_none() => {
                     let Ok(data) = m.unpack() else {
                         bad += 1;
                         continue;
@@ -859,7 +942,7 @@ fn main() {
                     println!("{}\t{}\t{}\t{}\t{took} ms", m.name, wanted.list(), wanted.layout().trim().replace('\n', "; "),
                         if wanted.wants_mouse() { "mouse" } else { "" });
                 }
-                Ok(m) => println!("{}\t{}", m.name, m.url),
+                Ok(m) => println!("{}\t{}", m.name, m.shockwave.as_deref().unwrap_or(m.url.as_str())),
                 Err(e) => {
                     bad += 1;
                     println!("{}\tFAILED: {e}", file.to_string_lossy());

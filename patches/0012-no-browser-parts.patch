@@ -1,0 +1,11 @@
+--- a/core/Cargo.toml
++++ b/core/Cargo.toml
+@@ -74,8 +74,6 @@
+ [target.'cfg(not(target_family = "wasm"))'.dependencies.futures]
+ workspace = true
+ 
+-[target.'cfg(target_family = "wasm")'.dependencies.wasm-bindgen-futures]
+-version = "0.4.70"
+ 
+ [features]
+ default = []

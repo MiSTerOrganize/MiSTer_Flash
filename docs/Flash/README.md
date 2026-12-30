@@ -102,6 +102,7 @@ The core's own menu has **Replay Slot** and **Play Replay** as well.
 
 - Heavy movies run slower than on a PC. If one does, set **Quality** to Low.
 - Ruffle does not support everything Flash could do, so some movies do not work yet.
+- Shockwave games (`.dcr`) are new and still being worked on. 3D ones can be very slow.
 - Movies that needed a web server to answer them only work as far as the files in their ZIP allow.
 
 ## Building
@@ -114,6 +115,8 @@ The core's own menu has **Replay Slot** and **Play Replay** as well.
 ## Credits
 
 - **Ruffle** by the Ruffle contributors (MIT / Apache-2.0)
+- **dirplayer** by Igor Lira and contributors (GPL-3.0), the Shockwave player, changed here to run without a web browser
+- **Liberation** and **DejaVu** fonts, for Shockwave games that use the fonts of a PC
 - **OpenH264** by Cisco Systems (BSD-2-Clause), for H.264 video. It is built from its source here, which Cisco's H.264 patent licence does not cover
 - **SNES core for MiSTer** by srg320 and contributors, for the video and sound timing
 - **Flashpoint Archive**, for saving the movies

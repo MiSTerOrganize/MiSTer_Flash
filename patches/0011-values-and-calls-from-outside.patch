@@ -1,0 +1,278 @@
+diff --git a/core/src/avm1.rs b/core/src/avm1.rs
+index 1b4cfec..d49028c 100644
+--- a/core/src/avm1.rs
++++ b/core/src/avm1.rs
+@@ -32,6 +32,8 @@ pub use activation::{Activation, ActivationIdentifier};
+ pub use error::Error;
+ pub use flv::FlvValueAvm1Ext;
+ pub use function::ExecutionReason;
++pub(crate) use function::FunctionObject;
++pub(crate) use object::stage_object::DisplayProperty;
+ pub use globals::array::ArrayBuilder;
+ pub use globals::context_menu::make_context_menu_state;
+ pub use globals::sound::start as start_sound;
+diff --git a/core/src/host.rs b/core/src/host.rs
+new file mode 100644
+index 0000000..b787f7f
+--- /dev/null
++++ b/core/src/host.rs
+@@ -0,0 +1,246 @@
++//! For a program that shows a movie as a part of something of its own (a Flash clip in a
++//! Shockwave movie): reads and writes variables, calls functions and moves the playhead.
++
++use std::cell::{Cell, RefCell};
++
++use crate::avm1::{ArrayBuilder, DisplayProperty};
++use crate::avm1::{Activation, ActivationIdentifier, Attribute, Error, ExecutionReason, FunctionObject, NativeObject, Object, Value};
++use crate::context::UpdateContext;
++use crate::display_object::{
++    DisplayObject, GotoInfo, InteractiveObject, MovieClip, StopOrPlay, TDisplayObject, TInteractiveObject,
++};
++use crate::player::{Player, run_mouse_pick_at};
++use crate::string::{AvmString, WString};
++use swf::Point;
++
++/// A value of the movie, for the outside.
++#[derive(Clone, Debug, PartialEq)]
++pub enum HostValue {
++    Void,
++    Null,
++    Bool(bool),
++    Number(f64),
++    String(String),
++    List(Vec<HostValue>),
++    /// Where the object can be found again.
++    Object(String),
++    /// Milliseconds since 1970.
++    Date(f64),
++}
++
++/// How many objects without a place of their own are kept for the outside.
++const KEPT: u32 = 4096;
++
++thread_local! {
++    static CALLED: RefCell<Vec<(u16, Vec<HostValue>)>> = const { RefCell::new(Vec::new()) };
++    static NEXT: Cell<u32> = const { Cell::new(0) };
++}
++
++fn give<'gc>(act: &mut Activation<'_, 'gc>, value: Value<'gc>, place: Option<&str>, lists: u32) -> HostValue {
++    let object = match value {
++        Value::Undefined => return HostValue::Void,
++        Value::Null => return HostValue::Null,
++        Value::Bool(b) => return HostValue::Bool(b),
++        Value::Number(n) => return HostValue::Number(n),
++        Value::String(s) => return HostValue::String(s.to_utf8_lossy().into_owned()),
++        Value::MovieClip(_) => {
++            return value.coerce_to_string(act).map_or(HostValue::Void, |s| HostValue::Object(s.to_utf8_lossy().into_owned()));
++        }
++        Value::Object(o) => o,
++    };
++    match object.native() {
++        NativeObject::String(s) => return HostValue::String(s.to_utf8_lossy().into_owned()),
++        NativeObject::Number(n) => return HostValue::Number(n.value()),
++        NativeObject::Bool(b) => return HostValue::Bool(b),
++        NativeObject::Date(d) => return HostValue::Date(d.get().time()),
++        NativeObject::Array(()) if lists > 0 => {
++            let n = object.length(act).unwrap_or(0).clamp(0, 10_000);
++            return HostValue::List((0..n).map(|i| {
++                let v = object.get_element(act, i);
++                give(act, v, None, lists - 1)
++            }).collect());
++        }
++        _ => {}
++    }
++    if let Some(shown) = object.as_display_object_no_super() {
++        return HostValue::Object(shown.path().to_utf8_lossy().into_owned());
++    }
++    if let Some(place) = place {
++        return HostValue::Object(place.to_owned());
++    }
++    // Kept in the root, so that it can be named.
++    let Some(root) = act.context.stage.root_clip().and_then(|r| r.object1()) else { return HostValue::Void };
++    let n = NEXT.get();
++    NEXT.set((n + 1) % KEPT);
++    let name = format!("__host_ref_{n}");
++    let mc = act.gc();
++    root.define_value(mc, AvmString::new_utf8(mc, &name), object.into(), Attribute::DONT_ENUM);
++    HostValue::Object(format!("_level0.{name}"))
++}
++
++fn find<'gc>(act: &mut Activation<'_, 'gc>, path: &str) -> Result<Value<'gc>, Error<'gc>> {
++    if path.is_empty() {
++        return Ok(act.context.stage.root_clip().and_then(|r| r.object1()).map_or(Value::Undefined, Value::Object));
++    }
++    let path = AvmString::new_utf8(act.gc(), path);
++    Ok(act.get_variable(path)?.into())
++}
++
++fn take<'gc>(act: &mut Activation<'_, 'gc>, value: &HostValue) -> Result<Value<'gc>, Error<'gc>> {
++    Ok(match value {
++        HostValue::Void => Value::Undefined,
++        HostValue::Null => Value::Null,
++        HostValue::Bool(b) => Value::Bool(*b),
++        HostValue::Number(n) | HostValue::Date(n) => Value::Number(*n),
++        HostValue::String(s) => AvmString::new_utf8(act.gc(), s).into(),
++        HostValue::Object(path) => find(act, path)?,
++        HostValue::List(all) => {
++            let all = all.iter().map(|v| take(act, v)).collect::<Result<Vec<_>, _>>()?;
++            ArrayBuilder::new(act).with(all).into()
++        }
++    })
++}
++
++/// What stands in for a function of the host.
++fn called<'gc>(act: &mut Activation<'_, 'gc>, _: Object<'gc>, args: &[Value<'gc>], index: u16) -> Result<Value<'gc>, Error<'gc>> {
++    let args = args.iter().map(|v| give(act, *v, None, 8)).collect();
++    CALLED.with_borrow_mut(|c| c.push((index, args)));
++    Ok(Value::Undefined)
++}
++
++/// The calls that movies made since the last time, with the numbers from `host_callback`.
++pub fn host_calls() -> Vec<(u16, Vec<HostValue>)> {
++    CALLED.take()
++}
++
++fn root<'gc>(context: &UpdateContext<'gc>) -> Option<MovieClip<'gc>> {
++    context.stage.root_clip()?.as_movie_clip()
++}
++
++impl Player {
++    /// Only movies with ActionScript 1 or 2 can be asked.
++    fn host<R>(&mut self, run: impl for<'gc> FnOnce(&mut Activation<'_, 'gc>) -> Result<R, Error<'gc>>) -> Option<R> {
++        self.update(|context| {
++            if context.stage.root_clip()?.movie().is_action_script_3() {
++                return None;
++            }
++            let mut act = Activation::try_from_stub(context, ActivationIdentifier::root("[Host]"))?;
++            run(&mut act).inspect_err(|e| tracing::warn!("host: {e}")).ok()
++        })
++    }
++
++    pub fn host_get(&mut self, path: &str) -> HostValue {
++        self.host(|act| {
++            let value = find(act, path)?;
++            Ok(give(act, value, Some(path), 0))
++        }).unwrap_or(HostValue::Void)
++    }
++
++    pub fn host_set(&mut self, path: &str, value: &HostValue) {
++        self.host(|act| {
++            let value = take(act, value)?;
++            let path = AvmString::new_utf8(act.gc(), path);
++            act.set_variable(path, value)
++        });
++    }
++
++    pub fn host_call(&mut self, path: &str, args: &[HostValue]) -> HostValue {
++        let (of, name) = path.rsplit_once(['.', ':']).unwrap_or(("", path));
++        self.host(|act| {
++            let args = args.iter().map(|v| take(act, v)).collect::<Result<Vec<_>, _>>()?;
++            let of = find(act, of)?;
++            if matches!(of, Value::Undefined | Value::Null) {
++                return Ok(HostValue::Void);
++            }
++            let of = of.coerce_to_object_or_bare(act)?;
++            let name = AvmString::new_utf8(act.gc(), name);
++            let value = of.call_method(name, &args, act, ExecutionReason::FunctionCall)?;
++            Ok(give(act, value, None, 0))
++        }).unwrap_or(HostValue::Void)
++    }
++
++    /// `name` of the object at `path` becomes a function; `host_calls` tells of its calls.
++    pub fn host_callback(&mut self, path: &str, name: &str, index: u16) -> bool {
++        self.host(|act| {
++            let Value::Object(of) = find(act, path)? else { return Ok(false) };
++            let proto = act.resolve_prototype([ruffle_macros::istr!(act, "Function")]);
++            let function = FunctionObject::table_native(called, index).build(&act.context.strings, proto, None);
++            let name = AvmString::new_utf8(act.gc(), name);
++            of.set(name, Value::from(function), act)?;
++            Ok(true)
++        }).unwrap_or(false)
++    }
++
++    /// Properties by number, as in `getProperty`.
++    pub fn host_property(&mut self, target: &str, number: usize) -> HostValue {
++        self.host(|act| {
++            let Some((clip, property)) = property(act, target, number)? else { return Ok(HostValue::Void) };
++            let value = property.get(act, clip);
++            Ok(give(act, value, None, 0))
++        }).unwrap_or(HostValue::Void)
++    }
++
++    pub fn host_set_property(&mut self, target: &str, number: usize, value: &HostValue) {
++        self.host(|act| {
++            let value = take(act, value)?;
++            if let Some((clip, property)) = property(act, target, number)? {
++                property.set(act, clip, value)?;
++            }
++            Ok(())
++        });
++    }
++
++    /// Goes to a frame (its number, or else its label).
++    pub fn host_goto(&mut self, to: &str, play: bool) {
++        self.update(|context| {
++            let clip = root(context)?;
++            let frame = match to.trim().parse::<f64>() {
++                Ok(n) => (n as i64).clamp(1, clip.header_frames().max(1).into()) as u16,
++                Err(_) => clip.frame_label_to_number(&WString::from_utf8(to), context)?,
++            };
++            let stop_or_play = if play { StopOrPlay::Play } else { StopOrPlay::Stop };
++            clip.goto_frame(context, GotoInfo { frame, stop_or_play });
++            Some(())
++        });
++    }
++
++    pub fn host_play(&mut self, play: bool) {
++        self.update(|context| {
++            if let Some(clip) = root(context) {
++                if play { clip.play() } else { clip.stop(context) }
++            }
++        });
++    }
++
++    /// The root's frame, its number of frames, and whether it is playing.
++    pub fn host_frame(&mut self) -> (u16, u16, bool) {
++        self.mutate_with_update_context(|context| {
++            root(context).map_or((0, 0, false), |c| (c.current_frame(), c.header_frames(), c.playing()))
++        })
++    }
++
++    /// What is at a place of the window: 0 nothing, 1 something, 2 a button, 3 text to edit.
++    pub fn host_hit(&mut self, x: f64, y: f64) -> i32 {
++        self.mutate_with_update_context(|context| {
++            let at = context.stage.inverse_view_matrix() * Point::from_pixels(x, y);
++            if let Some(o) = run_mouse_pick_at(context, at, true)
++                && !o.as_displayobject().is_root()
++            {
++                return if matches!(o, InteractiveObject::EditText(t) if t.is_editable()) { 3 } else { 2 };
++            }
++            match run_mouse_pick_at(context, at, false) {
++                Some(InteractiveObject::EditText(t)) if t.is_editable() => 3,
++                Some(_) => 1,
++                None => 0,
++            }
++        })
++    }
++}
++
++fn property<'gc>(act: &mut Activation<'_, 'gc>, target: &str, number: usize) -> Result<Option<(DisplayObject<'gc>, DisplayProperty)>, Error<'gc>> {
++    let Some(base) = act.context.stage.root_clip() else { return Ok(None) };
++    let target = AvmString::new_utf8(act.gc(), target).into();
++    let clip = act.resolve_target_display_object(base, target, true)?;
++    let property = act.context.avm1.display_properties().get_by_index(number);
++    Ok(clip.zip(property))
++}
+diff --git a/core/src/lib.rs b/core/src/lib.rs
+index 1cc042f..2ff4a2a 100644
+--- a/core/src/lib.rs
++++ b/core/src/lib.rs
+@@ -21,6 +21,8 @@ pub mod bitmap;
+ mod character;
+ mod clickable;
+ pub use clickable::Clickable;
++mod host;
++pub use host::{HostValue, host_calls};
+ pub mod context;
+ pub mod context_menu;
+ mod drawing;

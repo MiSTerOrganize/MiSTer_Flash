@@ -16,6 +16,9 @@ use std::sync::{Arc, Mutex};
 use percent_encoding::percent_decode_str;
 use url::Url;
 
+/// A movie: its address, the file, where the others are, and for Shockwave the
+/// line it is started with.
+type Found = (Url, Vec<u8>, Site, Option<String>);
 type Archive = zip::ZipArchive<BufReader<File>>;
 
 pub enum Site {
@@ -46,6 +49,9 @@ pub struct Movie {
     /// The address the movie believes it is at.
     pub url: Url,
     pub swf: Vec<u8>,
+    /// A Shockwave movie, and how it is started: its address, then what the old
+    /// player was told, `--setExternalParam a b` and so on.
+    pub shockwave: Option<String>,
     /// Tells one game from another: a checksum of the movie and the file size.
     pub id: String,
     pub site: Arc<Site>,
@@ -59,6 +65,23 @@ fn key(url: &Url) -> String {
 
 fn is_swf(data: &[u8]) -> bool {
     matches!(data.get(..3), Some(b"FWS" | b"CWS" | b"ZWS"))
+}
+
+fn is_director(data: &[u8]) -> bool {
+    matches!(data.get(..4), Some(b"RIFX" | b"XFIR"))
+}
+
+/// What Shockwave movies are called.
+pub const DIRECTOR: [&str; 3] = [".dcr", ".dir", ".dxr"];
+
+fn named_director(name: &str) -> bool {
+    let name = name.split(['?', '#']).next().unwrap_or("").to_lowercase();
+    DIRECTOR.iter().any(|e| name.ends_with(e))
+}
+
+/// The address in the line a Shockwave movie is started with.
+fn address(line: &str) -> Option<Url> {
+    Url::parse(&vm_rust::player::native::launch(line).address).ok().filter(|u| u.has_host())
 }
 
 impl Site {
@@ -82,6 +105,35 @@ impl Site {
                 Some(data)
             }
         }
+    }
+
+    /// A file as the Shockwave engine asks for it: `www.site.com/folder/name`.
+    pub fn file(&self, name: &str) -> Option<Vec<u8>> {
+        match self {
+            Site::Folder(dir) => {
+                // Only the movie's own folder, whatever the name says.
+                let name = name.strip_prefix("localhost/").filter(|n| !n.is_empty() && !n.contains(['/', '\\']) && *n != "..")?;
+                std::fs::read(dir.join(name)).ok().or_else(|| {
+                    let same = |e: &std::fs::DirEntry| e.file_name().to_string_lossy().eq_ignore_ascii_case(name);
+                    std::fs::read(std::fs::read_dir(dir).ok()?.flatten().find(same)?.path()).ok()
+                })
+            }
+            Site::Zip { archive, names, .. } => {
+                let mut data = Vec::new();
+                let index = *names.get(&format!("content/{}", name.to_lowercase()))?;
+                archive.lock().unwrap().by_index(index).ok()?.read_to_end(&mut data).ok()?;
+                Some(data)
+            }
+        }
+    }
+
+    /// The files of a ZIP that end in one of these, in that same form.
+    pub fn names(&self, ends: &[&str]) -> Vec<String> {
+        let Site::Zip { names, .. } = self else { return Vec::new() };
+        let mut found: Vec<String> = names.keys().filter(|n| ends.iter().any(|e| n.ends_with(e)))
+            .filter_map(|n| n.strip_prefix("content/")).map(String::from).collect();
+        found.sort();
+        found
     }
 
     /// Which file of the ZIP an address means; `Some(None)` is the movie in front.
@@ -167,14 +219,15 @@ fn inside(path: &Path) -> Option<(&Path, String)> {
     Some((zip, path.strip_prefix(zip).ok()?.to_string_lossy().replace('\\', "/")))
 }
 
-fn open_zip(path: &Path, wanted: Option<&str>) -> Result<(Url, Vec<u8>, Site), String> {
+fn open_zip(path: &Path, wanted: Option<&str>) -> Result<Found, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut archive = Archive::new(BufReader::new(file)).map_err(|_| "it is not a ZIP, or it is damaged")?;
 
     // The address to start is not in Flashpoint's own ZIP; our downloader adds
     // it as the first line of the ZIP's comment.
     let comment = String::from_utf8_lossy(archive.comment()).into_owned();
-    let start = comment.lines().next().unwrap_or("").trim();
+    let line = comment.lines().next().unwrap_or("").trim();
+    let start = line;
     let front = comment.lines().nth(1).and_then(|l| l.strip_prefix("movie ")?.split_once(' '))
         .and_then(|(size, name)| Some(Front { file: path.into(), size: size.parse().ok()?, name: name.trim().into() }));
     let mut names = HashMap::new();
@@ -205,27 +258,60 @@ fn open_zip(path: &Path, wanted: Option<&str>) -> Result<(Url, Vec<u8>, Site), S
         let url = Url::parse(&format!("http://{}", name.replace('%', "%25").replace('#', "%23").replace('?', "%3F")));
         let url = url.map_err(|e| e.to_string())?;
         // The one the ZIP starts with may come with more in its address.
+        if named_director(url.path()) {
+            let own = address(line).is_some_and(|a| site.find(&a).is_some_and(|i| Some(i) == site.find(&url)));
+            let line = if own { line.into() } else { url.to_string() };
+            return director(url, site, line);
+        }
         let url = start.filter(|s| key(s) == key(&url)).unwrap_or(url);
         let swf = site.read(&url).ok_or("this file in the ZIP cannot be read")?;
-        return Ok((url, swf, site));
+        return Ok((url, swf, site, None));
     }
+    // A Shockwave movie's line says more than its address.
+    let told = address(line);
+    if let Some(url) = &told
+        && named_director(url.path())
+    {
+        return director(url.clone(), site, line.into());
+    }
+    let page = told.as_ref().is_some_and(|u| site.read(u).is_some());
     if let Some(url) = &start
         && let Some(data) = site.read(url)
     {
         if is_swf(&data) {
-            return Ok((url.clone(), data, site));
+            return Ok((url.clone(), data, site, None));
         }
         if let Some((url, swf)) = movie_on_page(&String::from_utf8_lossy(&data), url, &site, 2) {
-            return Ok((url, swf, site));
+            return Ok((url, swf, site, None));
         }
     }
-    let url = guess.ok_or("there is no Flash movie in this ZIP")?;
+    let movies = site.names(&DIRECTOR);
+    if let Some(first) = movies.iter().min_by_key(|n| n.matches('/').count())
+        && (page || guess.is_none())
+    {
+        // The page it starts from is for the engine to read.
+        if page && let Some(url) = told {
+            return director(url, site, line.into());
+        }
+        let first = first.replace('%', "%25").replace('#', "%23").replace('?', "%3F");
+        let url = Url::parse(&format!("http://{first}")).map_err(|e| e.to_string())?;
+        let line = url.to_string();
+        return director(url, site, line);
+    }
+    let url = guess.ok_or("there is no Flash or Shockwave movie in this ZIP")?;
     let swf = site.read(&url).ok_or("the movie in this ZIP cannot be read")?;
-    Ok((url, swf, site))
+    Ok((url, swf, site, None))
+}
+
+/// `url` may be a page, or not be there: then the engine finds the movie.
+fn director(url: Url, site: Site, line: String) -> Result<Found, String> {
+    let movie = site.read(&url).or_else(|| site.file(site.names(&DIRECTOR).first()?));
+    let movie = movie.ok_or("the Shockwave movie in this ZIP cannot be read")?;
+    Ok((url, movie, site, Some(line)))
 }
 
 /// A SWF with the rest of its web site behind it.
-fn carries_more(path: &Path) -> Option<Result<(Url, Vec<u8>, Site), String>> {
+fn carries_more(path: &Path) -> Option<Result<Found, String>> {
     let archive = Archive::new(BufReader::new(File::open(path).ok()?)).ok()?;
     let ours = String::from_utf8_lossy(archive.comment()).lines().nth(1).is_some_and(|l| l.starts_with("movie "));
     ours.then(|| open_zip(path, None))
@@ -235,6 +321,9 @@ impl Movie {
     /// Writes it as one SWF that carries the other files of its ZIP.
     pub fn write_swf(&self, to: &Path) -> Result<(), String> {
         let bad = |e: &dyn std::fmt::Display| e.to_string();
+        if self.shockwave.is_some() {
+            return Err("this is a Shockwave movie, which stays a ZIP".into());
+        }
         let Site::Zip { archive, names, .. } = &*self.site else { return Err("not from a ZIP".into()) };
         let Some(Some(main)) = self.site.find(&self.url) else { return Err("no movie".into()) };
         let name = names.iter().find(|(_, i)| **i == main).map(|(n, _)| n).ok_or("no name")?;
@@ -314,18 +403,18 @@ impl Movie {
         let stem = |p: &Path| p.file_stem().map(|n| n.to_string_lossy().into_owned()).ok_or("no file name");
         if let Some((zip, wanted)) = inside(path) {
             let usual = Self::open(zip);
-            let (url, swf, site) = open_zip(zip, Some(&wanted))?;
+            let (url, swf, site, line) = open_zip(zip, Some(&wanted))?;
             // Another version than the ZIP's own keeps its own saves.
             let name = match usual {
                 Ok(m) if m.swf == swf => m.name,
                 _ => format!("{} - {}", stem(zip)?, stem(path)?),
             };
-            return Self::of(name, url, swf, std::fs::metadata(zip).map_err(|e| e.to_string())?.len(), site);
+            return Self::of(name, url, swf, std::fs::metadata(zip).map_err(|e| e.to_string())?.len(), site, line);
         }
         let name = stem(path)?;
         let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
         let zip = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-        let (url, swf, site) = if zip {
+        let (url, swf, site, line) = if zip {
             open_zip(path, None)?
         } else if let Some(found) = carries_more(path) {
             found?
@@ -333,19 +422,22 @@ impl Movie {
             let path = path.canonicalize().map_err(|e| e.to_string())?;
             let url = Url::from_file_path(&path).map_err(|()| "bad path")?;
             let swf = std::fs::read(&path).map_err(|e| e.to_string())?;
-            (url, swf, Site::Folder(path.parent().unwrap_or(Path::new("/")).into()))
+            let site = Site::Folder(path.parent().unwrap_or(Path::new("/")).into());
+            // On a made-up site, like a plain ZIP: the engine gets no files of the MiSTer's own.
+            let line = is_director(&swf).then(|| format!("http://localhost/{}", url.path().rsplit('/').next().unwrap_or("")));
+            (url, swf, site, line)
         };
-        Self::of(name, url, swf, size, site)
+        Self::of(name, url, swf, size, site, line)
     }
 
-    fn of(name: String, url: Url, swf: Vec<u8>, size: u64, site: Site) -> Result<Self, String> {
-        if !is_swf(&swf) {
-            return Err("this is not a Flash movie".into());
+    fn of(name: String, url: Url, swf: Vec<u8>, size: u64, site: Site, shockwave: Option<String>) -> Result<Self, String> {
+        if shockwave.is_none() && !is_swf(&swf) {
+            return Err("this is not a Flash or Shockwave movie".into());
         }
         let mut crc = flate2::CrcWriter::new(std::io::sink());
         let _ = crc.write_all(&swf);
         let id = format!("{:08x}-{size:x}", crc.crc().sum());
-        Ok(Movie { name, url, swf, id, site: Arc::new(site) })
+        Ok(Movie { name, url, swf, id, shockwave, site: Arc::new(site) })
     }
 }
 
@@ -418,6 +510,46 @@ mod tests {
         assert_eq!(read("b.xml?x").unwrap(), b"b");
         for bad in ["../secret", "..%2fsecret", "/etc/passwd", "http://x.com/b.xml"] {
             assert!(read(bad).is_none(), "{bad}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn knows_a_shockwave_movie() {
+        let starts = |files: &[(&str, &[u8])], comment: &str, inside: &str| {
+            let p = zip(files, comment, &format!("sw{}", comment.len() + inside.len() * 1000));
+            let m = Movie::open(&if inside.is_empty() { p.clone() } else { p.join(inside) });
+            std::fs::remove_file(p).unwrap();
+            m.map(|m| (m.shockwave.unwrap_or_default(), m.swf))
+        };
+        let own = |s: &str, d: &[u8]| Ok((s.to_string(), d.to_vec()));
+        let files: [(&str, &[u8]); 4] = [("content/a.com/x/Game.DCR", b"XFIR1"), ("content/a.com/b.dcr", b"RIFX2"),
+            ("content/a.com/i.html", b"<embed src=x/Game.DCR>"), ("content/a.com/ad.swf", b"FWS3")];
+        let line = "\"http://www.a.com/x/Game.DCR\" --setExternalParam \"a b\" c";
+        assert_eq!(starts(&files, &format!("{line}\nTORRENTZIPPED-1"), ""), own(line, b"XFIR1"));
+        // Its projector may be named first.
+        let long = "-t 650 ..\\SPR.exe \"http://a.com/x/game.dcr\"";
+        assert_eq!(starts(&files, long, ""), own(long, b"XFIR1"));
+        // From a page, which the engine reads itself.
+        assert_eq!(starts(&files, "http://a.com/i.html", ""), own("http://a.com/i.html", files[2].1));
+        // One that is picked; the ZIP's own keeps its line.
+        assert_eq!(starts(&files, line, "content/a.com/x/Game.DCR"), own(line, b"XFIR1"));
+        assert_eq!(starts(&files, line, "content/a.com/b.dcr"), own("http://a.com/b.dcr", b"RIFX2"));
+        // A Flash movie stays one, whatever lies beside it.
+        assert_eq!(starts(&files, "http://a.com/ad.swf", ""), own("", b"FWS3"));
+        // Nobody says how: the nearest to the top.
+        assert_eq!(starts(&[("sub/a.dcr", b"RIFX4"), ("my game#1.dcr", b"RIFX5")], "", ""), own("http://localhost/my%20game%231.dcr", b"RIFX5"));
+
+        let dir = std::env::temp_dir().join(format!("flash_{}_swdir", std::process::id()));
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        for (name, data) in [("secret", "s"), ("in/My Game.dcr", "RIFX"), ("in/Part.cct", "part")] {
+            std::fs::write(dir.join(name), data).unwrap();
+        }
+        let m = Movie::open(&dir.join("in/My Game.dcr")).unwrap();
+        assert_eq!(m.shockwave.as_deref(), Some("http://localhost/My%20Game.dcr"));
+        assert_eq!((m.site.file("localhost/My Game.dcr").unwrap(), m.site.file("localhost/part.CCT").unwrap()), (b"RIFX".to_vec(), b"part".to_vec()));
+        for bad in ["localhost/../secret", "localhost/..", "localhost//etc/passwd", "x.com/Part.cct", "localhost/"] {
+            assert!(m.site.file(bad).is_none(), "{bad}");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

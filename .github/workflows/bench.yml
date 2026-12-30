@@ -25,6 +25,7 @@ jobs:
           mkdir -p bench_out
           docker run --rm -v "$PWD":/src -e CARGO_TARGET_DIR=/target -w /src flash_arm bash -ec '
             sh tools/ruffle.sh
+            sh tools/shockwave.sh
             cargo build --profile ship --locked -p swf2png
             cp /target/armv7-unknown-linux-gnueabihf/ship/swf2png bench_out/swf2png_bench'
           file bench_out/*

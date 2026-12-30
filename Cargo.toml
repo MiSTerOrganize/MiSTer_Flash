@@ -36,3 +36,11 @@ inherits = "release"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+# What the Shockwave engine needs that expects a web browser, changed to do
+# without one; tools/shockwave.sh puts it there.
+[patch.crates-io]
+binary_rw = { path = "/opt/shockwave/crates/binary_rw-4.1.0" }
+js-sys = { path = "/opt/shockwave/crates/js-sys-0.3.85" }
+wasm-bindgen = { path = "/opt/shockwave/crates/wasm-bindgen-0.2.108" }
+wasm-bindgen-macro-support = { path = "/opt/shockwave/crates/wasm-bindgen-macro-support-0.2.108" }

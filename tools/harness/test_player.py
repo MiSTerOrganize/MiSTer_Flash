@@ -206,7 +206,7 @@ log = b.run(["1 + A", "70 end"])
 check("a button already held does not", "Took over" not in log, log[-400:])
 
 print("wrong and broken recordings")
-other = work / "other.swf"
+other = work / f"other{movie.suffix}"
 swf = bytearray(movie.read_bytes())
 other.write_bytes(swf + b"\0")
 c = Card("c")
