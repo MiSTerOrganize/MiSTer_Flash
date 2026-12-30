@@ -559,9 +559,33 @@ index 18dccb8..7d437e5 100644
                          } else {
                              0.0
 diff --git a/vm-rust/src/director/chunks/score.rs b/vm-rust/src/director/chunks/score.rs
-index 6d1186d..5b152b1 100644
+index 6d1186d..452f76a 100644
 --- a/vm-rust/src/director/chunks/score.rs
 +++ b/vm-rust/src/director/chunks/score.rs
+@@ -1513,7 +1513,7 @@ impl ScoreChunk {
+                     debug!("Behavior cast={}/{} initializer_idx={}", cast_lib, cast_member, initializer_idx);
+                     if initializer_idx > 0 && (initializer_idx as usize) < entries.len() {
+                         debug!("  Found initializer entry at index {}, size: {} bytes", initializer_idx, entries[initializer_idx as usize].len());
+-                        if let Ok(proplist_string) = String::from_utf8(entries[initializer_idx as usize].clone()) {
++                        if let Some(proplist_string) = Some(crate::io::encoding::score_param_text(&entries[initializer_idx as usize])) {
+                             let clean = proplist_string.trim_end_matches('\0');
+                             debug!("  Initializer string: {:?}", clean);
+                             if clean.starts_with('[') {
+@@ -1528,12 +1528,12 @@ impl ScoreChunk {
+                                     Err(e) => {
+                                         warn!(
+                                             "[SCORE-DETAIL] Behavior {}/{}: parse FAILED: {} str={:?}",
+-                                            cast_lib, cast_member, e.message, &clean[..clean.len().min(120)]
++                                            cast_lib, cast_member, e.message, clean.chars().take(120).collect::<String>()
+                                         );
+                                     }
+                                 }
+                             } else {
+-                                debug!("  ⚠️ Initializer string doesn't start with '[': {:?}", &clean[..clean.len().min(50)]);
++                                debug!("  ⚠️ Initializer string doesn't start with '[': {:?}", clean.chars().take(50).collect::<String>());
+                             }
+                         } else {
+                             debug!("  ⚠️ Initializer entry is not valid UTF-8");
 @@ -1885,7 +1885,8 @@ impl ScoreChunk {
              // — which reliably rejects the behavior/initializer chunks (their
              // first u32s are cast ids or ASCII, far outside these ranges).
@@ -572,6 +596,32 @@ index 6d1186d..5b152b1 100644
                  || (n >= 52 && n % 4 == 0 && {
                      let b = entry_bytes;
                      let sf = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+@@ -1988,10 +1989,10 @@ impl ScoreChunk {
+                                                         && (secondary.initializer_index as usize) < entries.len()
+                                                     {
+                                                         let proplist_idx = secondary.initializer_index as usize;
+-                                                        if let Ok(proplist_string) =
+-                                                            String::from_utf8(
+-                                                                entries[proplist_idx].clone(),
+-                                                            )
++                                                        if let Some(proplist_string) =
++                                                            Some(crate::io::encoding::score_param_text(
++                                                                &entries[proplist_idx],
++                                                            ))
+                                                         {
+                                                             let clean = proplist_string
+                                                                 .trim_end_matches('\0');
+@@ -2008,8 +2009,8 @@ impl ScoreChunk {
+                                                                     }
+                                                                     Err(e) => {
+                                                                         warn!(
+-                                                                            "[SCORE-PARAM] Behavior {}/{}: eval_lingo_expr_static FAILED: {}",
+-                                                                            cast_lib, cast_member, e.message
++                                                                            "[SCORE-PARAM] Behavior {}/{}: eval_lingo_expr_static FAILED: {} in {:?}",
++                                                                            cast_lib, cast_member, e.message, clean.chars().take(160).collect::<String>()
+                                                                         );
+                                                                     }
+                                                                 }
 diff --git a/vm-rust/src/director/chunks/script.rs b/vm-rust/src/director/chunks/script.rs
 index b82748d..4f1e0a9 100644
 --- a/vm-rust/src/director/chunks/script.rs
@@ -1261,7 +1311,7 @@ index a29ce52..07999c5 100644
          }
      }
 diff --git a/vm-rust/src/io/encoding.rs b/vm-rust/src/io/encoding.rs
-index 2a861aa..a95d1fe 100644
+index 2a861aa..1f5e34d 100644
 --- a/vm-rust/src/io/encoding.rs
 +++ b/vm-rust/src/io/encoding.rs
 @@ -123,7 +123,7 @@ pub fn decode_text_auto(bytes: &[u8]) -> String {
@@ -1273,7 +1323,7 @@ index 2a861aa..a95d1fe 100644
      }
  }
  
-@@ -193,6 +193,20 @@ pub fn decode_text_auto_macroman(bytes: &[u8]) -> String {
+@@ -193,6 +193,40 @@ pub fn decode_text_auto_macroman(bytes: &[u8]) -> String {
      };
      match std::str::from_utf8(bytes) {
          Ok(s) => s.to_owned(),
@@ -1281,6 +1331,26 @@ index 2a861aa..a95d1fe 100644
 +        Err(_) => japanese(bytes).unwrap_or_else(|| decode_macroman(bytes)),
      }
  }
++
++/// The text of a behaviour's score settings: decoded like script text, cut at
++/// the first zero byte and after the bracket that closes the settings list.
++pub fn score_param_text(bytes: &[u8]) -> String {
++    let bytes = bytes.split(|b| *b == 0).next().unwrap_or(&[]);
++    let text = decode_text_auto_macroman(bytes);
++    let (mut depth, mut quoted) = (0i32, false);
++    for (i, c) in text.char_indices() {
++        match c {
++            '"' => quoted = !quoted,
++            '[' if !quoted => depth += 1,
++            ']' if !quoted => {
++                depth -= 1;
++                if depth == 0 { return text[..i + 1].to_string(); }
++            }
++            _ => {}
++        }
++    }
++    text
++}
 +
 +/// Set for a game from a .jp address, or by the first text that is surely Japanese.
 +pub static JAPANESE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1898,7 +1968,7 @@ index 5e6848d..34b9cb5 100644
 +    }
 +}
 diff --git a/vm-rust/src/player/cast_manager.rs b/vm-rust/src/player/cast_manager.rs
-index 6134695..94c7d60 100644
+index 6134695..7736f2a 100644
 --- a/vm-rust/src/player/cast_manager.rs
 +++ b/vm-rust/src/player/cast_manager.rs
 @@ -69,6 +69,40 @@ pub struct CastManager {
@@ -1986,7 +2056,19 @@ index 6134695..94c7d60 100644
      /// Like `find_member_by_ref`, but when `cast_lib=0` (shorthand for
      /// "any cast"), search from the highest cast lib downward so external
      /// casts (loaded last) win over internal casts. Used by filmloop inner
-@@ -778,7 +835,7 @@ impl CastManager {
+@@ -471,6 +528,11 @@ impl CastManager {
+         cast_name_or_num: Option<&Datum>,
+         datums: &DatumAllocator,
+     ) -> Result<Option<CastMemberRef>, ScriptError> {
++        let text_name;
++        let member_name_or_num = match member_name_or_num {
++            Datum::StringChunk(..) => { text_name = Datum::String(member_name_or_num.string_value().unwrap_or_default()); &text_name }
++            _ => member_name_or_num,
++        };
+         // --- Determine cast library ---
+         let cast_lib = if cast_name_or_num.is_none()
+             || cast_name_or_num.is_some_and(|x| matches!(x, Datum::Void))
+@@ -778,7 +840,7 @@ impl CastManager {
              // order); first writer wins so the lowest-numbered script holding a
              // duplicate name takes precedence.
              for cast in &self.casts {
@@ -1995,7 +2077,7 @@ index 6134695..94c7d60 100644
                      if let ScriptType::Movie = script.script_type {
                          for handler_name in script.handlers.keys() {
                              map.entry(*handler_name)
-@@ -799,8 +856,8 @@ impl CastManager {
+@@ -799,8 +861,8 @@ impl CastManager {
      pub fn any_script_defines_handler(&self, name: crate::player::symbols::symbol::Symbol) -> bool {
          if self.all_handler_names.borrow().is_none() {
              let mut set: FxHashSet<crate::player::symbols::symbol::Symbol> = FxHashSet::default();
@@ -2006,7 +2088,7 @@ index 6134695..94c7d60 100644
                      for handler_name in script.handlers.keys() {
                          set.insert(*handler_name);
                      }
-@@ -833,7 +890,7 @@ impl CastManager {
+@@ -833,7 +895,7 @@ impl CastManager {
          if self.movie_script_cache.borrow().is_none() {
              let mut result = Vec::new();
              for cast in &self.casts {
@@ -2498,7 +2580,7 @@ index 9d1fa62..486fc99 100644
  
  // Helper functions for testing config parsing without requiring player instance
 diff --git a/vm-rust/src/player/events.rs b/vm-rust/src/player/events.rs
-index 5acf223..f96bde2 100644
+index 5acf223..da9c6ec 100644
 --- a/vm-rust/src/player/events.rs
 +++ b/vm-rust/src/player/events.rs
 @@ -610,6 +610,7 @@ pub async fn player_dispatch_movie_callback(
@@ -2523,6 +2605,15 @@ index 5acf223..f96bde2 100644
  
      if frame_instances.len() > 0 {
          let _ = player_invoke_frame_and_movie_scripts(
+@@ -1857,7 +1865,7 @@ pub async fn dispatch_event_to_all_behaviors(
+         }
+ 
+         // Collect filmloop sprites
+-        let active_filmloops = player.get_active_filmloop_scores();
++        let active_filmloops = if player.movie.dir_version >= 1100 { player.get_active_filmloop_scores() } else { Vec::new() };
+         for (member_ref, filmloop_current_frame) in active_filmloops {
+             let Some(filmloop_score) = player
+                 .movie
 diff --git a/vm-rust/src/player/handlers/datum_handlers/bitmap.rs b/vm-rust/src/player/handlers/datum_handlers/bitmap.rs
 index 5b2a85d..2c196c7 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/bitmap.rs
@@ -2714,9 +2805,18 @@ index 24a6a61..7eff946 100644
      }
  }
 diff --git a/vm-rust/src/player/handlers/datum_handlers/cast_member/field.rs b/vm-rust/src/player/handlers/datum_handlers/cast_member/field.rs
-index d708ac6..a61e4ab 100644
+index d708ac6..4f2dbae 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/cast_member/field.rs
 +++ b/vm-rust/src/player/handlers/datum_handlers/cast_member/field.rs
+@@ -315,7 +315,7 @@ impl FieldMemberHandlers {
+                 if field.text.is_empty() {
+                     Ok(Datum::Int(0))
+                 } else {
+-                    Ok(Datum::Int(field.text.lines().count().max(1) as i32))
++                    Ok(Datum::Int(crate::player::handlers::datum_handlers::string::string_get_lines(&field.text).len().max(1) as i32))
+                 }
+             }
+             "line" => {
 @@ -390,7 +390,7 @@ impl FieldMemberHandlers {
                      .unwrap_or(field_height.max(rect_h));
                  Ok(Datum::Int((raw - chrome).max(1)))
@@ -3989,7 +4089,7 @@ index 6690f30..0424a37 100644
                  "Cannot set VectorShape prop {}", prop
              ))),
 diff --git a/vm-rust/src/player/handlers/datum_handlers/cast_member_ref.rs b/vm-rust/src/player/handlers/datum_handlers/cast_member_ref.rs
-index 5e11dde..c4c561b 100644
+index 5e11dde..bc47604 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/cast_member_ref.rs
 +++ b/vm-rust/src/player/handlers/datum_handlers/cast_member_ref.rs
 @@ -235,6 +235,7 @@ impl CastMemberRefHandlers {
@@ -4038,7 +4138,7 @@ index 5e11dde..c4c561b 100644
              // took the else branch and used the invalid (-1,-1) ref instead of
              // creating the member (g349 cave-door `drawframes`).
              Some(BuiltInSymbol::Type) => Ok(Datum::Symbol(Symbol::builtin(BuiltInSymbol::Empty))),
-+            Some(BuiltInSymbol::Ilk) => Ok(Datum::Symbol(Symbol::from_str("member"))),
++            Some(BuiltInSymbol::Ilk) => Ok(Datum::Symbol(Symbol::builtin(BuiltInSymbol::Void))),
              Some(BuiltInSymbol::CastLibNum) => Ok(Datum::Int(-1)),
 -            Some(BuiltInSymbol::MemberNum) => Ok(Datum::Int(-1)),
 +            Some(BuiltInSymbol::MemberNum) => Ok(Datum::Int(if member_ref.cast_lib > 0 && member_ref.cast_member > 0 { member_ref.cast_member } else { -1 })),
@@ -7131,7 +7231,7 @@ index eb8b16f..55fbd45 100644
              // Build a single-byte string directly from raw bytes (Latin-1 1:1)
              let result_string = byte_val.to_string();
 diff --git a/vm-rust/src/player/handlers/types.rs b/vm-rust/src/player/handlers/types.rs
-index ad5a8a0..a4a0a6c 100644
+index ad5a8a0..0c5c204 100644
 --- a/vm-rust/src/player/handlers/types.rs
 +++ b/vm-rust/src/player/handlers/types.rs
 @@ -134,6 +134,9 @@ impl TypeUtils {
@@ -7195,7 +7295,49 @@ index ad5a8a0..a4a0a6c 100644
                  } else {
                      Err(ScriptError::new("Invalid argument for cursor".to_string()))
                  }
-@@ -1696,6 +1700,11 @@ impl TypeHandlers {
+@@ -1051,15 +1055,8 @@ impl TypeHandlers {
+             } else {
+                 let first_arg = player.get_datum(&args[0]);
+                 if first_arg.is_string() {
+-                    let hex_str = first_arg.string_value()?.replace("#", "");
+-                    let r_str = if hex_str.len() >= 2 { &hex_str[0..2] } else { "00" };
+-                    let g_str = if hex_str.len() >= 4 { &hex_str[2..4] } else { "00" };
+-                    let b_str = if hex_str.len() >= 6 { &hex_str[4..6] } else { "00" };
+-                    
+-                    let r = u8::from_str_radix(r_str, 16).unwrap_or(0);
+-                    let g = u8::from_str_radix(g_str, 16).unwrap_or(0);
+-                    let b = u8::from_str_radix(b_str, 16).unwrap_or(0);
+-                    Ok(player.alloc_datum(Datum::ColorRef(ColorRef::Rgb(r, g, b))))
++                    let hex_str = first_arg.string_value()?;
++                    Ok(player.alloc_datum(Datum::ColorRef(ColorRef::from_hex(&hex_str))))
+                 } else {
+                     Err(ScriptError::new(
+                         "Invalid number of arguments for rgb".to_string(),
+@@ -1281,7 +1278,7 @@ impl TypeHandlers {
+                     DatumType::Symbol => {
+                         palette_ref = match arg3 {
+                             Datum::Symbol(s) => {
+-                                PaletteRef::BuiltIn(BuiltInPalette::from_symbol(*s).unwrap())
++                                PaletteRef::BuiltIn(BuiltInPalette::from_symbol(*s).unwrap_or(get_system_default_palette()))
+                             }
+                             _ => {
+                                 return Err(ScriptError::new(format!(
+@@ -1324,6 +1321,14 @@ impl TypeHandlers {
+                 }
+             }
+ 
++            if args.len() >= 5 {
++                match player.get_datum(&args[4]) {
++                    Datum::Symbol(s) => if let Some(p) = BuiltInPalette::from_symbol(*s) { palette_ref = PaletteRef::BuiltIn(p); },
++                    Datum::PaletteRef(p) => palette_ref = p.clone(),
++                    Datum::CastMember(m) => palette_ref = PaletteRef::Member(m.clone()),
++                    _ => {}
++                }
++            }
+             // Director's 24-bit images are stored internally as 32-bit RGBA (alpha=0xFF).
+             // Both bit_depth and original_bit_depth are set to 32 so all rendering
+             // paths (matte, ink, colorize) treat this as a standard 32-bit bitmap.
+@@ -1696,6 +1701,11 @@ impl TypeHandlers {
              DatumType::List => {
                  ListDatumHandlers::get_at(datum_ref, &vec![args.get(1).unwrap().clone()])
              }
@@ -7207,7 +7349,7 @@ index ad5a8a0..a4a0a6c 100644
              _ => Err(ScriptError::new(format!(
                  "Cannot getaProp prop of type: {} (value: {})",
                  datum_type.type_str(),
-@@ -2345,6 +2354,9 @@ impl TypeHandlers {
+@@ -2345,6 +2355,9 @@ impl TypeHandlers {
              if args.is_empty() {
                  return Err(ScriptError::new("soundBusy requires a channel number".to_string()));
              }
@@ -9197,6 +9339,19 @@ index 43082dc..3f745eb 100644
      #[inline]
      pub fn id(&self) -> ScriptInstanceId {
          self.0
+diff --git a/vm-rust/src/player/sprite.rs b/vm-rust/src/player/sprite.rs
+index 47ce8af..375c73f 100644
+--- a/vm-rust/src/player/sprite.rs
++++ b/vm-rust/src/player/sprite.rs
+@@ -20,6 +20,8 @@ impl ColorRef {
+         // rendered red instead of black. Also guards the slicing against
+         // short/odd strings (no panic, no red fallback).
+         let hex = hex.trim().trim_start_matches('#').trim();
++        let padded;
++        let hex = if (1..6).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()) { padded = format!("{hex:0>6}"); padded.as_str() } else { hex };
+         let byte = |start: usize| -> u8 {
+             hex.get(start..start + 2)
+                 .and_then(|s| u8::from_str_radix(s, 16).ok())
 diff --git a/vm-rust/src/player/stage.rs b/vm-rust/src/player/stage.rs
 index 0ef6ac1..84dc2bb 100644
 --- a/vm-rust/src/player/stage.rs

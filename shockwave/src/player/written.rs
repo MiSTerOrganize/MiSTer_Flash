@@ -135,7 +135,7 @@ pub fn set_script(member: &CastMemberRef, text: &str) {
         l.get(..9).filter(|k| k.eq_ignore_ascii_case("property ")).map(|_| &l[9..])
     }).flat_map(|l| l.split(','));
     let properties: FxHashMap<Symbol, DatumRef> = names.map(|n| (Symbol::from_str(n.trim()), DatumRef::Void)).collect();
-    if text.to_ascii_lowercase().lines().any(|l| l.trim().starts_with("on ")) {
+    if text.to_ascii_lowercase().split(['\r', '\n']).any(|l| l.trim().starts_with("on ")) {
         log::warn!("scriptText: only the properties are read");
     }
     reserve_player_mut(|p| {
