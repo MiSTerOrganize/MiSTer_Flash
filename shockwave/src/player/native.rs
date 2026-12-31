@@ -53,9 +53,22 @@ pub fn fetch(url: &Url) -> super::net_task::NetResult {
         let f = f.as_ref()?;
         let hosts = [host.to_string(), bare.to_string(), format!("www.{bare}")];
         let all = |path: &str| hosts.iter().find_map(|h| f(&format!("{h}{path}")));
-        all(&path).or_else(|| all(path.strip_suffix(".dcr")?))
+        all(&path).or_else(|| all(path.strip_suffix(".dcr")?)).or_else(|| {
+            let dot = path.rfind('.')?;
+            let ext = path[dot + 1..].to_ascii_lowercase();
+            if !matches!(ext.as_str(), "cct" | "cxt" | "cst") { return None; }
+            ["cct", "cxt", "cst"].iter().filter(|e| **e != ext)
+                .find_map(|e| all(&format!("{}.{e}", &path[..dot])))
+        })
     });
     if got.is_none() { log::warn!("not in the game's files: {url}"); }
+    let script = {
+        let p = path.to_ascii_lowercase();
+        p.contains("/cgi-bin/")
+            || [".pl", ".php", ".php3", ".php4", ".phtml", ".cgi", ".asp", ".aspx", ".jsp", ".cfm", ".dll"]
+                .iter().any(|e| p.ends_with(e))
+    };
+    if got.is_none() && script { return Ok(Vec::new()); }
     got.ok_or(4)
 }
 

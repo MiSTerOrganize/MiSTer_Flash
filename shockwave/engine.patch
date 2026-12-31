@@ -3012,7 +3012,7 @@ index 9d1fa62..486fc99 100644
  
  // Helper functions for testing config parsing without requiring player instance
 diff --git a/vm-rust/src/player/events.rs b/vm-rust/src/player/events.rs
-index 5acf223..da9c6ec 100644
+index 5acf223..61c0e11 100644
 --- a/vm-rust/src/player/events.rs
 +++ b/vm-rust/src/player/events.rs
 @@ -610,6 +610,7 @@ pub async fn player_dispatch_movie_callback(
@@ -3037,6 +3037,15 @@ index 5acf223..da9c6ec 100644
  
      if frame_instances.len() > 0 {
          let _ = player_invoke_frame_and_movie_scripts(
+@@ -1621,7 +1629,7 @@ pub async fn player_dispatch_event_beginsprite(
+         });
+ 
+         let receivers = vec![behavior.clone()];
+-        if let Err(err) = player_invoke_targeted_event(handler_name, args, Some(receivers).as_ref()).await {
++        if let Err(err) = player_invoke_event_to_instances(handler_name, args, &receivers).await.map(|_| ()) {
+             if err.code == ScriptErrorCode::Abort {
+                 reserve_player_mut(|player| {
+                     player.current_score_context = ScoreRef::Stage;
 @@ -1857,7 +1865,7 @@ pub async fn dispatch_event_to_all_behaviors(
          }
  
@@ -7291,7 +7300,7 @@ index 2135311..d30c957 100644
                  let a = Self::datum_to_vec(player, player.get_datum(datum))?;
                  let b = Self::datum_to_vec(player, player.get_datum(&args[0]))?;
 diff --git a/vm-rust/src/player/handlers/manager.rs b/vm-rust/src/player/handlers/manager.rs
-index 8bcc917..9966f72 100644
+index 8bcc917..189ae06 100644
 --- a/vm-rust/src/player/handlers/manager.rs
 +++ b/vm-rust/src/player/handlers/manager.rs
 @@ -34,58 +34,20 @@ use crate::{
@@ -7534,18 +7543,24 @@ index 8bcc917..9966f72 100644
                      let (text, fixed_line_space, top_spacing, char_spacing, member_width, font_name, font_size, alignment, tab_stops, word_wrap) = match &member.member_type {
                          crate::player::cast_member::CastMemberType::Text(t) => {
                              (t.text.clone(), t.fixed_line_space, t.top_spacing, t.char_spacing as i16, t.width as i16, t.font.clone(), t.font_size, t.alignment.clone(), t.tab_stops.clone(), t.word_wrap)
-@@ -2525,6 +2537,10 @@ impl BuiltInHandlerManager {
+@@ -2525,6 +2537,16 @@ impl BuiltInHandlerManager {
                  {
                      return res;
                  }
 +                if let Some(r) = crate::player::native::missing(name, args) { return r; }
++                if !args.is_empty()
++                    && reserve_player_ref(|p| matches!(p.get_datum(&args[0]), Datum::TimeoutRef(..) | Datum::TimeoutInstance(..)))
++                    && name.eq_builtin(crate::player::symbols::builtin::BuiltInSymbol::Forget)
++                {
++                    return crate::player::handlers::datum_handlers::timeout::TimeoutDatumHandlers::call(&args[0], name, &args[1..].to_vec());
++                }
 +                if !args.is_empty() && reserve_player_ref(|p| matches!(p.get_datum(&args[0]), Datum::SoundChannel(..))) {
 +                    return reserve_player_mut(|p| crate::player::handlers::datum_handlers::sound_channel::SoundChannelDatumHandlers::call(p, &args[0], name.into(), &args[1..].to_vec()));
 +                }
                  let formatted_args = reserve_player_ref(|player| {
                      let mut s = String::new();
                      for arg in args {
-@@ -2544,6 +2560,7 @@ impl BuiltInHandlerManager {
+@@ -2544,6 +2566,7 @@ impl BuiltInHandlerManager {
          reserve_player_mut(|player| {
              let message = player.get_datum(&args[0]).string_value()?;
              trace_output(player, &format!("Alert: {}", message));
@@ -7553,7 +7568,7 @@ index 8bcc917..9966f72 100644
              Ok(DatumRef::Void)
          })
      }
-@@ -3017,6 +3034,7 @@ impl BuiltInHandlerManager {
+@@ -3017,6 +3040,7 @@ impl BuiltInHandlerManager {
                          marker.map_or(0, |label| label.frame_num as i32),
                      )))
                  }
