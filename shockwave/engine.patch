@@ -558,6 +558,168 @@ index 18dccb8..7d437e5 100644
                              val
                          } else {
                              0.0
+diff --git a/vm-rust/src/director/chunks/media.rs b/vm-rust/src/director/chunks/media.rs
+index 6c5fccb..974ee50 100644
+--- a/vm-rust/src/director/chunks/media.rs
++++ b/vm-rust/src/director/chunks/media.rs
+@@ -3,6 +3,110 @@ use std::convert::TryInto;
+ 
+ use log::{debug};
+ 
++/// Read an 80-bit IEEE extended float (AIFF's sample rate) as an integer.
++fn aiff_rate(b: &[u8]) -> u32 {
++    let exp = (((b[0] & 0x7F) as i32) << 8) | b[1] as i32;
++    let mant = u64::from_be_bytes([b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]]);
++    if mant == 0 || exp == 0 {
++        return 0;
++    }
++    let v = mant as f64 * 2f64.powi(exp - 16383 - 63);
++    v.round() as u32
++}
++
++/// Decode an AIFF or AIFF-C file to 16-bit big-endian mono PCM.
++fn decode_aiff(d: &[u8]) -> Result<(u32, Vec<u8>), String> {
++    let mut pos = 12;
++    let (mut channels, mut frames, mut bits, mut rate) = (0usize, 0usize, 0usize, 0u32);
++    let mut comp = *b"NONE";
++    let mut ssnd: Option<&[u8]> = None;
++    while pos + 8 <= d.len() {
++        let id = &d[pos..pos + 4];
++        let size = u32::from_be_bytes([d[pos + 4], d[pos + 5], d[pos + 6], d[pos + 7]]) as usize;
++        let body = &d[pos + 8..(pos + 8 + size).min(d.len())];
++        if id == b"COMM" && body.len() >= 18 {
++            channels = u16::from_be_bytes([body[0], body[1]]) as usize;
++            frames = u32::from_be_bytes([body[2], body[3], body[4], body[5]]) as usize;
++            bits = u16::from_be_bytes([body[6], body[7]]) as usize;
++            rate = aiff_rate(&body[8..18]);
++            if body.len() >= 22 {
++                comp.copy_from_slice(&body[18..22]);
++            }
++        } else if id == b"SSND" && body.len() >= 8 {
++            let offset = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
++            ssnd = Some(&body[(8 + offset).min(body.len())..]);
++        }
++        pos += 8 + size + (size & 1);
++    }
++    let data = ssnd.ok_or("no SSND chunk")?;
++    if channels == 0 || !(3000..=768_000).contains(&rate) {
++        return Err(format!("{} channels at {} Hz", channels, rate));
++    }
++    // Interleaved 16-bit samples first, then mixed down to mono.
++    let mut s: Vec<i32> = Vec::new();
++    match &comp {
++        b"ima4" => {
++            // Apple IMA4: per channel, 34-byte packets of 64 samples, the packets
++            // of all channels interleaved. Each packet starts with the predictor
++            // (top 9 bits) and the step index (low 7 bits).
++            const STEPS: [i32; 89] = [7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
++                50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
++                337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552,
++                1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484,
++                7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385,
++                24623, 27086, 29794, 32767];
++            const IDX: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
++            let packets = data.len() / (34 * channels);
++            s.resize(packets * 64 * channels, 0);
++            for p in 0..packets {
++                for c in 0..channels {
++                    let b = &data[(p * channels + c) * 34..(p * channels + c) * 34 + 34];
++                    let head = u16::from_be_bytes([b[0], b[1]]);
++                    let mut pred = (head & 0xFF80) as i16 as i32;
++                    let mut idx = (head & 0x7F) as i32;
++                    if idx > 88 { idx = 88; }
++                    for n in 0..64 {
++                        let byte = b[2 + n / 2];
++                        let nib = if n & 1 == 0 { byte & 0x0F } else { byte >> 4 } as i32;
++                        let step = STEPS[idx as usize];
++                        let mut diff = step >> 3;
++                        if nib & 4 != 0 { diff += step; }
++                        if nib & 2 != 0 { diff += step >> 1; }
++                        if nib & 1 != 0 { diff += step >> 2; }
++                        pred = if nib & 8 != 0 { pred - diff } else { pred + diff }.clamp(-32768, 32767);
++                        idx = (idx + IDX[nib as usize]).clamp(0, 88);
++                        s[(p * 64 + n) * channels + c] = pred;
++                    }
++                }
++            }
++        }
++        b"NONE" | b"twos" | b"sowt" | b"raw " => {
++            let little = &comp == b"sowt";
++            let unsigned = &comp == b"raw ";
++            if bits <= 8 {
++                for &v in data.iter().take(frames * channels) {
++                    let x = if unsigned { v as i32 - 128 } else { v as i8 as i32 };
++                    s.push(x << 8);
++                }
++            } else if bits <= 16 {
++                for w in data.chunks_exact(2).take(frames * channels) {
++                    let v = if little { i16::from_le_bytes([w[0], w[1]]) } else { i16::from_be_bytes([w[0], w[1]]) };
++                    s.push(v as i32);
++                }
++            } else {
++                return Err(format!("{}-bit samples", bits));
++            }
++        }
++        other => return Err(format!("compression {:?}", String::from_utf8_lossy(other))),
++    }
++    let mut out = Vec::with_capacity(s.len() / channels * 2);
++    for f in s.chunks_exact(channels) {
++        let m = (f.iter().sum::<i32>() / channels as i32).clamp(-32768, 32767) as i16;
++        out.extend_from_slice(&m.to_be_bytes());
++    }
++    Ok((rate, out))
++}
++
+ #[derive(Debug, Clone)]
+ pub struct MediaChunk {
+     pub sample_rate: u32,
+@@ -35,6 +139,29 @@ impl MediaChunk {
+ 
+         reader.pos = r_begin;
+ 
++        if data_test.len() >= 12 && &data_test[0..4] == b"FORM"
++            && (&data_test[8..12] == b"AIFF" || &data_test[8..12] == b"AIFC")
++        {
++            match decode_aiff(&data_test) {
++                Ok((rate, mut pcm)) => {
++                    // A first sample of -32..-1 would look like an MP3 frame sync.
++                    if pcm.len() >= 2 && pcm[0] == 0xFF && (pcm[1] & 0xE0) == 0xE0 {
++                        pcm[0] = 0;
++                        pcm[1] = 0;
++                    }
++                    debug!("MediaChunk: AIFF file, {} Hz, {} bytes of PCM", rate, pcm.len());
++                    return Ok(MediaChunk {
++                        sample_rate: rate,
++                        data_size_field: pcm.len() as u32,
++                        guid: None,
++                        audio_data: pcm,
++                        is_compressed: false,
++                    });
++                }
++                Err(e) => log::warn!("MediaChunk: AIFF file not decoded: {}", e),
++            }
++        }
++
+         // Detect JPEG data before parsing sound header.
+         // MediaChunk is used for both sound data (with a sound header) and JPEG bitmap
+         // data (no header). If we parse the sound header on JPEG data, the JPEG magic
+diff --git a/vm-rust/src/director/chunks/pfr1/glyph.rs b/vm-rust/src/director/chunks/pfr1/glyph.rs
+index 4513200..643e4c4 100644
+--- a/vm-rust/src/director/chunks/pfr1/glyph.rs
++++ b/vm-rust/src/director/chunks/pfr1/glyph.rs
+@@ -1124,9 +1124,10 @@ impl<'a> Pfr1HeaderParser<'a> {
+                 // 3-byte encoding mode - full 16-bit values
+                 let result;
+                 if nibble_aligned {
+-                    let b0_low = if self.pos > 0 { (self.data[self.pos - 1] & 0x0F) as i32 } else { 0 };
+-                    let b1 = self.data[self.pos] as i32;
++                    let b0_low = (self.data[self.pos] & 0x0F) as i32;
+                     self.pos += 1;
++                    let b1 = if self.pos < self.data.len() { self.data[self.pos] as i32 } else { 0 };
++                    if self.pos < self.data.len() { self.pos += 1; }
+                     let b2_high = if self.pos < self.data.len() { (self.data[self.pos] >> 4) as i32 } else { 0 };
+                     result = ((b0_low << 12) | (b1 << 4) | b2_high) as i16;
+                 } else {
 diff --git a/vm-rust/src/director/chunks/score.rs b/vm-rust/src/director/chunks/score.rs
 index 6d1186d..452f76a 100644
 --- a/vm-rust/src/director/chunks/score.rs
@@ -710,11 +872,14 @@ index 4486645..df535cb 100644
  
          return Ok(ScriptNamesChunk { names });
 diff --git a/vm-rust/src/director/chunks/text.rs b/vm-rust/src/director/chunks/text.rs
-index cd299ae..6d5b6e5 100644
+index cd299ae..d435712 100644
 --- a/vm-rust/src/director/chunks/text.rs
 +++ b/vm-rust/src/director/chunks/text.rs
-@@ -28,20 +28,20 @@ impl TextChunk {
+@@ -26,22 +26,27 @@ pub struct StxtFormattingRun {
+ 
+ impl TextChunk {
      pub fn read(reader: &mut BinaryReader) -> Result<TextChunk, String> {
++        let mac = matches!(reader.endian, binary_reader::Endian::Big);
          reader.set_endian(binary_reader::Endian::Big);
  
 -        let offset = reader.read_u32().unwrap() as usize;
@@ -734,7 +899,11 @@ index cd299ae..6d5b6e5 100644
              data_length,
 -            text: reader.read_string(text_length).unwrap(),
 -            data: reader.read_bytes(data_length).unwrap().to_vec(),
-+            text: reader.read_string(text_length).map_err(|e| e.to_string())?,
++            text: if mac {
++                reader.read_string_macroman(text_length).map_err(|e| e.to_string())?
++            } else {
++                reader.read_string(text_length).map_err(|e| e.to_string())?
++            },
 +            data: reader.read_bytes(data_length).map_err(|e| e.to_string())?.to_vec(),
          })
      }
@@ -947,7 +1116,7 @@ index c5080e8..6cb2c2b 100644
      let node = scene.nodes.iter().find(|n| n.name == model_name)?;
      let skeleton = scene.skeletons.iter().find(|s| {
 diff --git a/vm-rust/src/director/chunks/w3d/types.rs b/vm-rust/src/director/chunks/w3d/types.rs
-index 8c991d9..fe95bb8 100644
+index 8c991d9..a2c0507 100644
 --- a/vm-rust/src/director/chunks/w3d/types.rs
 +++ b/vm-rust/src/director/chunks/w3d/types.rs
 @@ -3,6 +3,31 @@ use crate::player::symbols::symbol::Symbol;
@@ -991,7 +1160,37 @@ index 8c991d9..fe95bb8 100644
      pub name: Symbol,
      pub material_name: Symbol,
      pub attrs: u32,
-@@ -501,6 +528,8 @@ pub struct W3dScene {
+@@ -463,6 +490,29 @@ pub struct ClodDecodedMesh {
+     pub bone_weights: Vec<Vec<f32>>,
+ }
+ 
++/// Split a #box primitive built as one mesh of six quads (vertices 0-3 +Z,
++/// 4-7 -Z, 8-11 +Y, 12-15 -Y, 16-19 +X, 20-23 -X) into Director's six meshes,
++/// in Director's order: front -Z, right +X, back +Z, left -X, up +Y, down -Y.
++pub fn split_box_faces(m: ClodDecodedMesh) -> Vec<ClodDecodedMesh> {
++    if m.positions.len() != 24 {
++        return vec![m];
++    }
++    [1usize, 4, 0, 5, 2, 3].iter().map(|&q| {
++        let at = q * 4;
++        ClodDecodedMesh {
++            name: m.name.clone(),
++            positions: m.positions[at..at + 4].to_vec(),
++            normals: m.normals.get(at..at + 4).map(|s| s.to_vec()).unwrap_or_default(),
++            tex_coords: m.tex_coords.iter().map(|l| l.get(at..at + 4).map(|s| s.to_vec()).unwrap_or_default()).collect(),
++            faces: vec![[0, 1, 2], [0, 2, 3]],
++            diffuse_colors: vec![],
++            specular_colors: vec![],
++            bone_indices: vec![],
++            bone_weights: vec![],
++        }
++    }).collect()
++}
++
+ #[derive(Clone, Debug)]
+ pub struct W3dRawMesh {
+     pub name: Symbol,
+@@ -501,6 +551,8 @@ pub struct W3dScene {
      pub mesh_content_version: u64,
      /// Monotonically increasing counter; bumped whenever texture_images is mutated
      pub texture_content_version: u64,
@@ -1000,7 +1199,7 @@ index 8c991d9..fe95bb8 100644
      /// Per skinned model (lowercased node name): the biped COM that Director folds
      /// into the model node at import — the root bone's frame-0 pose from the model's
      /// reference motion. Recorded here so the renderer strips exactly the matrix the
-@@ -510,6 +539,25 @@ pub struct W3dScene {
+@@ -510,6 +562,25 @@ pub struct W3dScene {
  }
  
  impl W3dScene {
@@ -1026,6 +1225,77 @@ index 8c991d9..fe95bb8 100644
      /// Export the scene to OBJ format with default mtl name.
      pub fn export_obj(&self) -> String {
          self.export_obj_with_mtl("scene.mtl")
+diff --git a/vm-rust/src/director/chunks/xmedia.rs b/vm-rust/src/director/chunks/xmedia.rs
+index a962e54..68e0893 100644
+--- a/vm-rust/src/director/chunks/xmedia.rs
++++ b/vm-rust/src/director/chunks/xmedia.rs
+@@ -10,6 +10,8 @@ pub use super::xmedia_styled_text::XmedStyledText;
+ 
+ pub struct XMediaChunk {
+     pub raw_data: Vec<u8>,
++    /// The movie was made on a Mac (big-endian RIFX file).
++    pub mac: bool,
+ }
+ 
+ pub struct PfrFont {
+@@ -21,6 +23,7 @@ pub struct PfrFont {
+ impl XMediaChunk {
+     pub fn from_reader(reader: &mut BinaryReader) -> Result<XMediaChunk, String> {
+         let original_endian = reader.endian;
++        let mac = matches!(original_endian, Endian::Big);
+         reader.endian = Endian::Big;
+ 
+         let mut raw_data = Vec::new();
+@@ -32,7 +35,7 @@ impl XMediaChunk {
+ 
+         debug!("XMED raw_data ({} bytes)", raw_data.len());
+ 
+-        Ok(XMediaChunk { raw_data })
++        Ok(XMediaChunk { raw_data, mac })
+     }
+ 
+     pub fn is_pfr_font(&self) -> bool {
+@@ -79,7 +82,10 @@ impl XMediaChunk {
+ 
+         debug!("Parsing XMED styled text format...");
+ 
+-        match super::xmedia_styled_text::parse_xmed(&self.raw_data) {
++        super::xmedia_styled_text::MAC_TEXT.with(|m| m.set(self.mac));
++        let parsed = super::xmedia_styled_text::parse_xmed(&self.raw_data);
++        super::xmedia_styled_text::MAC_TEXT.with(|m| m.set(false));
++        match parsed {
+             Ok(styled_text) => {
+                 debug!("  Text: {} chars", styled_text.text.len());
+                 debug!("  Spans: {}", styled_text.styled_spans.len());
+diff --git a/vm-rust/src/director/chunks/xmedia_styled_text.rs b/vm-rust/src/director/chunks/xmedia_styled_text.rs
+index c317853..6cda67c 100644
+--- a/vm-rust/src/director/chunks/xmedia_styled_text.rs
++++ b/vm-rust/src/director/chunks/xmedia_styled_text.rs
+@@ -872,6 +872,11 @@ fn parse_hyperlinks(data: &[u8], doc_version: i32) -> Vec<(i32, i32)> {
+ 
+ /// Parse Section 3 - Text Content
+ /// Format: 00 [length], [text] 03
++thread_local! {
++    /// Set while parsing a text member of a movie made on a Mac.
++    pub static MAC_TEXT: std::cell::Cell<bool> = std::cell::Cell::new(false);
++}
++
+ fn parse_section_3(data: &[u8]) -> Result<Section3Data, String> {
+     if data.len() < 4 {
+         return Err("Section 3 data too short".to_string());
+@@ -914,7 +919,11 @@ fn parse_section_3(data: &[u8]) -> Result<Section3Data, String> {
+     // byte constraints, so older movies keep decoding correctly.
+     let raw = &data[text_start..text_end];
+     let body_end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+-    let text = crate::io::encoding::decode_text_auto(&raw[..body_end]);
++    let text = if MAC_TEXT.with(|m| m.get()) {
++        crate::io::encoding::decode_text_auto_macroman(&raw[..body_end])
++    } else {
++        crate::io::encoding::decode_text_auto(&raw[..body_end])
++    };
+ 
+     debug!("    Section 3: {} chars", text.len());
+ 
 diff --git a/vm-rust/src/director/file.rs b/vm-rust/src/director/file.rs
 index c71aa4f..36c6580 100644
 --- a/vm-rust/src/director/file.rs
@@ -1534,7 +1804,7 @@ index f1191b9..9487d12 100644
              let idx = *color_index;
              match palette_ref {
 diff --git a/vm-rust/src/player/bitmap/drawing.rs b/vm-rust/src/player/bitmap/drawing.rs
-index 280387c..efb3338 100644
+index 280387c..0c7b674 100644
 --- a/vm-rust/src/player/bitmap/drawing.rs
 +++ b/vm-rust/src/player/bitmap/drawing.rs
 @@ -18,6 +18,7 @@ use super::{
@@ -1690,16 +1960,54 @@ index 280387c..efb3338 100644
  
          let ink = params.ink;
          let alpha = params.blend as f32 / 100.0;
-@@ -2300,6 +2320,8 @@ impl Bitmap {
+@@ -2300,15 +2320,25 @@ impl Bitmap {
              // on the colour (nearest-index) path instead.
              let mut src_has_alpha = false;
              let mut src_is_gray = true;
+-            'scan: for dy in min_dst_y..max_dst_y {
++            let mut first_seen: Option<(u8, u8, u8)> = None;
++            let mut src_many_colours = false;
 +            let (min_dst_x, max_dst_x) = (min_dst_x.max(0), max_dst_x.min(self.width as i32));
 +            let (min_dst_y, max_dst_y) = (min_dst_y.max(0), max_dst_y.min(self.height as i32));
-             'scan: for dy in min_dst_y..max_dst_y {
++            for dy in min_dst_y..max_dst_y {
                  if dy < 0 || dy >= self.height as i32 { continue; }
                  for dx in min_dst_x..max_dst_x {
-@@ -2611,6 +2633,8 @@ impl Bitmap {
+                     if dx < 0 || dx >= self.width as i32 { continue; }
+                     if let Some(si) = src_index(dx, dy) {
+                         if si + 3 < src.data.len() {
++                            if src.data[si + 3] > 0 {
++                                let c = (src.data[si], src.data[si + 1], src.data[si + 2]);
++                                match first_seen {
++                                    None => first_seen = Some(c),
++                                    Some(f) => if f != c { src_many_colours = true; },
++                                }
++                            }
+                             if src.data[si + 3] < 255 {
+                                 src_has_alpha = true;
+-                                break 'scan;
+                             }
+                             if src.data[si] != src.data[si + 1] || src.data[si + 1] != src.data[si + 2] {
+                                 src_is_gray = false;
+@@ -2317,7 +2347,8 @@ impl Bitmap {
+                     }
+                 }
+             }
+-            if src_has_alpha || src_is_gray {
++            let alpha_is_mask = src_has_alpha && !src_many_colours;
++            if alpha_is_mask || (!src_has_alpha && src_is_gray) {
+                 for dy in min_dst_y..max_dst_y {
+                     if dy < 0 || dy >= self.height as i32 { continue; }
+                     for dx in min_dst_x..max_dst_x {
+@@ -2330,7 +2361,7 @@ impl Bitmap {
+                                 // in RGB (`extractAlpha()` output — the "Time remaining"
+                                 // / "Points" labels), and the reversed Mac #grayscale
+                                 // CLUT would invert it to an opaque white block.
+-                                self.data[(dy as usize) * dw + dx as usize] = if src_has_alpha {
++                                self.data[(dy as usize) * dw + dx as usize] = if alpha_is_mask {
+                                     src.data[si + 3]
+                                 } else {
+                                     src.data[si]
+@@ -2611,6 +2642,8 @@ impl Bitmap {
          // used to do this per pixel. (The early-return fast paths above each
          // clear it themselves before returning.)
          self.matte = None;
@@ -1708,7 +2016,35 @@ index 280387c..efb3338 100644
          for dst_y in draw_min_y..draw_max_y {
              for dst_x in draw_min_x..draw_max_x {
                  if dst_x < 0
-@@ -4159,6 +4183,10 @@ impl Bitmap {
+@@ -3302,6 +3335,27 @@ impl Bitmap {
+                         src_color = Self::apply_forecolor_tint(src_color, fg_color_resolved);
+                     }
+ 
++                    if self.bit_depth == 32 && self.use_alpha && src.use_alpha {
++                        let sa_f = src_alpha * alpha;
++                        if sa_f < 0.001 {
++                            continue;
++                        }
++                        let idx = (dst_y as usize * self.width as usize + dst_x as usize) * 4;
++                        if idx + 3 < self.data.len() {
++                            let da = self.data[idx + 3] as f32 / 255.0;
++                            let keep = da * (1.0 - sa_f);
++                            let out_a = sa_f + keep;
++                            let inv = 1.0 / out_a;
++                            let (cr, cg, cb) = src_color;
++                            self.data[idx] = ((cr as f32 * sa_f + self.data[idx] as f32 * keep) * inv).round().clamp(0.0, 255.0) as u8;
++                            self.data[idx + 1] = ((cg as f32 * sa_f + self.data[idx + 1] as f32 * keep) * inv).round().clamp(0.0, 255.0) as u8;
++                            self.data[idx + 2] = ((cb as f32 * sa_f + self.data[idx + 2] as f32 * keep) * inv).round().clamp(0.0, 255.0) as u8;
++                            self.data[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
++                        }
++                        self.matte = None;
++                        continue;
++                    }
++
+                     let dst_color =
+                         if !dst_palette_cache.is_empty() { self.get_pixel_color_fast(dst_palette_cache.table(), dst_x as u16, dst_y as u16) } else { self.get_pixel_color(palettes, dst_x as u16, dst_y as u16) };
+ 
+@@ -4159,6 +4213,10 @@ impl Bitmap {
          // never authored with (a black border around each shape).
          let thickness = (shape_info.line_thickness as i32) - 1;
  
@@ -1719,7 +2055,7 @@ index 280387c..efb3338 100644
          // Convert blend percentage to alpha (0.0-1.0)
          let alpha = (sprite.blend as f32 / 100.0).clamp(0.0, 1.0);
  
-@@ -4233,6 +4261,9 @@ impl Bitmap {
+@@ -4233,6 +4291,9 @@ impl Bitmap {
                  self.bit_depth, self.original_bit_depth, 0,
                  self.palette_ref.clone(),
              );
@@ -2098,7 +2434,7 @@ index 6134695..7736f2a 100644
                          result.push(script_rc.clone());
                      }
 diff --git a/vm-rust/src/player/cast_member.rs b/vm-rust/src/player/cast_member.rs
-index 5364456..84c7b29 100644
+index 5364456..97dd13b 100644
 --- a/vm-rust/src/player/cast_member.rs
 +++ b/vm-rust/src/player/cast_member.rs
 @@ -42,6 +42,8 @@ pub enum Media {
@@ -2235,7 +2571,7 @@ index 5364456..84c7b29 100644
          flash_info: Option<&crate::director::enums::FlashInfo>,
          swf_data: &[u8],
      ) -> (i16, i16) {
-@@ -4251,6 +4304,16 @@ impl CastMember {
+@@ -4251,6 +4304,66 @@ impl CastMember {
      }
  
      /// Create an empty W3D scene with a DefaultView camera, matching Director's behavior.
@@ -2245,13 +2581,109 @@ index 5364456..84c7b29 100644
 +            reg_point: (0, 0), default_rect: (0, 0, 320, 240),
 +            camera_position: None, camera_rotation: None, bg_color: None, ambient_color: None,
 +        };
-+        let scene = Some(std::rc::Rc::new(Self::create_empty_w3d_scene()));
++        let scene = Some(std::rc::Rc::new(Self::create_empty_3d_member_scene()));
 +        let runtime_state = Shockwave3dRuntimeState::from_info(&info, scene.as_deref());
 +        CastMemberType::Shockwave3d(Shockwave3dMember { info, w3d_data: Default::default(), source_scene: scene.clone(), parsed_scene: scene, runtime_state, converted_from_text: false, text3d_state: None, text3d_source: None })
 +    }
++    /// The scene of an empty Shockwave 3D cast member: Director's UIAmbient
++    /// (black) and UIDirectional (white) lights in place of the fallbacks.
++    pub(crate) fn create_empty_3d_member_scene() -> crate::director::chunks::w3d::types::W3dScene {
++        use crate::director::chunks::w3d::types::*;
++        let mut scene = Self::create_empty_w3d_scene();
++        let amb = Symbol::builtin(BuiltInSymbol::DefaultAmbient);
++        let dir = Symbol::builtin(BuiltInSymbol::DefaultDirectional);
++        scene.lights.retain(|l| l.name != amb && l.name != dir);
++        scene.nodes.retain(|n| !(n.node_type == W3dNodeType::Light && (n.name == amb || n.name == dir)));
++        scene.lights.insert(0, W3dLight {
++            name: Symbol::from_str("UIAmbient"),
++            light_type: W3dLightType::Ambient,
++            color: [0.0, 0.0, 0.0],
++            enabled: true,
++            spot_angle: 90.0,
++            attenuation: [1.0, 0.0, 0.0],
++            ..Default::default()
++        });
++        scene.nodes.push(W3dNode {
++            name: Symbol::from_str("UIAmbient"),
++            node_type: W3dNodeType::Light,
++            parent_name: Symbol::builtin(BuiltInSymbol::World),
++            resource_name: Symbol::from_str("UIAmbient"),
++            ..Default::default()
++        });
++        scene.lights.insert(1, W3dLight {
++            name: Symbol::from_str("UIDirectional"),
++            light_type: W3dLightType::Directional,
++            color: [1.0, 1.0, 1.0],
++            enabled: true,
++            spot_angle: 90.0,
++            attenuation: [1.0, 0.0, 0.0],
++            ..Default::default()
++        });
++        let mut t = [0.0f32; 16];
++        t[0] = 1.0; t[5] = 1.0;
++        t[8] = 0.8543; t[9] = -0.0015; t[10] = 0.5198;
++        t[12] = -397.3754; t[13] = 714.7632; t[14] = -538.8293;
++        t[15] = 1.0;
++        scene.nodes.push(W3dNode {
++            name: Symbol::from_str("UIDirectional"),
++            node_type: W3dNodeType::Light,
++            parent_name: Symbol::builtin(BuiltInSymbol::World),
++            resource_name: Symbol::from_str("UIDirectional"),
++            transform: t,
++            ..Default::default()
++        });
++        scene
++    }
++
      pub(crate) fn create_empty_w3d_scene() -> crate::director::chunks::w3d::types::W3dScene {
          use crate::director::chunks::w3d::types::*;
          let mut scene = W3dScene::default();
+@@ -4635,7 +4748,7 @@ impl CastMember {
+                 let w3d_data = xm.raw_data.clone();
+                 let parsed_scene = if !w3d_data.is_empty() {
+                     match crate::director::chunks::w3d::parse_w3d(&w3d_data) {
+-                        Ok(mut scene) => {
++                        Ok(mut scene) => { crate::player::native::ensure_default_view(&mut scene);
+                             debug!("W3D parsed: {} materials, {} nodes, {} meshes",
+                                 scene.materials.len(), scene.nodes.len(), scene.clod_meshes.len());
+                             // Ensure DefaultShader exists
+@@ -4649,11 +4762,11 @@ impl CastMember {
+                         }
+                         Err(e) => {
+                             warn!("W3D parse error: {}", e);
+-                            Some(std::rc::Rc::new(Self::create_empty_w3d_scene()))
++                            Some(std::rc::Rc::new(Self::create_empty_3d_member_scene()))
+                         }
+                     }
+                 } else {
+-                    Some(std::rc::Rc::new(Self::create_empty_w3d_scene()))
++                    Some(std::rc::Rc::new(Self::create_empty_3d_member_scene()))
+                 };
+                 let info = Shockwave3dInfo::from(&chunk.specific_data_raw)
+                     .unwrap_or(Shockwave3dInfo {
+@@ -5840,19 +5953,19 @@ impl CastMember {
+                     }
+                     let parsed_scene = if !w3d_data.is_empty() {
+                         match crate::director::chunks::w3d::parse_w3d(&w3d_data) {
+-                            Ok(scene) => {
++                            Ok(mut scene) => { crate::player::native::ensure_default_view(&mut scene);
+                                 debug!("W3D parsed: {} materials, {} nodes, {} meshes, {} motions",
+                                     scene.materials.len(), scene.nodes.len(), scene.clod_meshes.len(), scene.motions.len());
+                                 Some(std::rc::Rc::new(scene))
+                             }
+                             Err(e) => {
+                                 web_sys::console::error_1(&format!("W3D parse error: {}", e).into());
+-                                Some(std::rc::Rc::new(Self::create_empty_w3d_scene()))
++                                Some(std::rc::Rc::new(Self::create_empty_3d_member_scene()))
+                             }
+                         }
+                     } else {
+                         // Empty W3D data — create empty scene for Lingo-created content
+-                        Some(std::rc::Rc::new(Self::create_empty_w3d_scene()))
++                        Some(std::rc::Rc::new(Self::create_empty_3d_member_scene()))
+                     };
+                     let runtime_state = Shockwave3dRuntimeState::from_info(&info, parsed_scene.as_deref());
+                     return CastMember {
 diff --git a/vm-rust/src/player/commands.rs b/vm-rust/src/player/commands.rs
 index 5ade07b..a991c17 100644
 --- a/vm-rust/src/player/commands.rs
@@ -2615,7 +3047,7 @@ index 5acf223..da9c6ec 100644
              let Some(filmloop_score) = player
                  .movie
 diff --git a/vm-rust/src/player/handlers/datum_handlers/bitmap.rs b/vm-rust/src/player/handlers/datum_handlers/bitmap.rs
-index 5b2a85d..2c196c7 100644
+index 5b2a85d..d7cbe9d 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/bitmap.rs
 +++ b/vm-rust/src/player/handlers/datum_handlers/bitmap.rs
 @@ -35,6 +35,7 @@ impl BitmapDatumHandlers {
@@ -2737,6 +3169,21 @@ index 5b2a85d..2c196c7 100644
                      } else {
                          last_arg.to_map_tuple()?
                      }
+@@ -710,10 +705,10 @@ impl BitmapDatumHandlers {
+ 
+             if color_obj_or_int.is_int() {
+                 let int_value = color_obj_or_int.int_value()?;
+-                if bit_depth == 8 {
+-                    // 8-bit: treat as palette index → grayscale
+-                    let idx = int_value as u8;
+-                    bitmap.set_pixel(x, y, (idx, idx, idx), &palettes);
++                if matches!(bit_depth, 1 | 2 | 4 | 8) {
++                    // An indexed image: the number is the palette index.
++                    bitmap.matte = None;
++                    bitmap.set_pixel_index(x, y, int_value as u8);
+                 } else {
+                     // 16/32-bit: treat as packed RGB integer (r*65536 + g*256 + b)
+                     let r = ((int_value >> 16) & 0xFF) as u8;
 @@ -885,8 +880,11 @@ impl BitmapDatumHandlers {
              } else {
                  src_bitmap_ref.to_bitmap_ref()?
@@ -3570,7 +4017,7 @@ index aa77b74..d9c55ec 100644
          world_name: String::new(),
          world_scale: 0.0254,
 diff --git a/vm-rust/src/player/handlers/datum_handlers/cast_member/shockwave3d.rs b/vm-rust/src/player/handlers/datum_handlers/cast_member/shockwave3d.rs
-index c731d4d..ef9b591 100644
+index c731d4d..5e526f0 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/cast_member/shockwave3d.rs
 +++ b/vm-rust/src/player/handlers/datum_handlers/cast_member/shockwave3d.rs
 @@ -36,6 +36,35 @@ fn log(msg: &str) {
@@ -3591,7 +4038,7 @@ index c731d4d..ef9b591 100644
 +        let Some(Ok(bytes)) = player.net_manager.get_task_result(Some(id)) else { warn!("3D fileName: the file did not arrive"); continue };
 +        static LOADED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(7_000_000);
 +        let mut scene = match crate::director::chunks::w3d::parse_w3d(&bytes) {
-+            Ok(s) => s,
++            Ok(mut s) => { crate::player::native::ensure_default_view(&mut s); s },
 +            Err(e) => { warn!("3D fileName: not a 3D world: {e}"); continue }
 +        };
 +        let n = LOADED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3775,6 +4222,28 @@ index c731d4d..ef9b591 100644
                              script_instance,
                              begin_ms,
                              period_ms,
+@@ -1337,18 +1421,18 @@ impl Shockwave3dMemberHandlers {
+                             // (re-parse from original W3D data)
+                             if !w3d.w3d_data.is_empty() {
+                                 match crate::director::chunks::w3d::parse_w3d(&w3d.w3d_data) {
+-                                    Ok(scene) => {
++                                    Ok(mut scene) => { crate::player::native::ensure_default_view(&mut scene);
+                                         w3d.parsed_scene = Some(std::rc::Rc::new(scene));
+                                     }
+                                     Err(_) => {
+                                         w3d.parsed_scene = Some(std::rc::Rc::new(
+-                                            crate::player::cast_member::CastMember::create_empty_w3d_scene()
++                                            crate::player::cast_member::CastMember::create_empty_3d_member_scene()
+                                         ));
+                                     }
+                                 }
+                             } else {
+                                 w3d.parsed_scene = Some(std::rc::Rc::new(
+-                                    crate::player::cast_member::CastMember::create_empty_w3d_scene()
++                                    crate::player::cast_member::CastMember::create_empty_3d_member_scene()
+                                 ));
+                             }
+                             w3d.runtime_state = crate::player::cast_member::Shockwave3dRuntimeState::from_info(&w3d.info, w3d.parsed_scene.as_deref());
 @@ -1479,6 +1563,19 @@ impl Shockwave3dMemberHandlers {
                              (Symbol::empty(), identity, Symbol::empty(), Symbol::empty(), vec![], vec![])
                          };
@@ -3851,7 +4320,53 @@ index c731d4d..ef9b591 100644
                                              BuiltInSymbol::Motion => {
                                                  scene.motions.retain(|m| m.name != obj_sym);
                                              }
-@@ -2404,6 +2527,7 @@ impl Shockwave3dMemberHandlers {
+@@ -2368,9 +2491,30 @@ impl Shockwave3dMemberHandlers {
+                                                 }
+                                             };
+ 
++                                            // Director's starting sizes: box 50 a side, sphere radius 25,
++                                            // cylinder height 50 and radii 25. The shapes above are made at
++                                            // half a unit, so they scale by 50; a plane stays 1 x 1.
++                                            let positions: Vec<[f32; 3]> = match new_res_type.as_str() {
++                                                "box" | "sphere" | "cylinder" => positions.into_iter()
++                                                    .map(|v| [v[0] * 50.0, v[1] * 50.0, v[2] * 50.0]).collect(),
++                                                _ => positions,
++                                            };
++                                            let (dw, dl, dh, dr) = match new_res_type.as_str() {
++                                                "box" => (50.0, 50.0, 50.0, 1.0),
++                                                "sphere" => (1.0, 1.0, 1.0, 25.0),
++                                                "cylinder" => (1.0, 1.0, 50.0, 25.0),
++                                                _ => (1.0, 1.0, 1.0, 1.0),
++                                            };
+                                             // For non-plane types, build a single mesh from the returned geometry
++                                            // Texture coordinates in the 3D files' own form: u - 0.5 and
++                                            // 0.5 - v, which the renderer turns back. Made as 0..1 they came
++                                            // out shifted by half and upside down. A shape resized later is
++                                            // already made this way.
++                                            let tex_coords: Vec<Vec<[f32; 2]>> = if new_res_type == "particle" { tex_coords } else {
++                                                tex_coords.into_iter().map(|l| l.into_iter().map(|t| [t[0] - 0.5, 0.5 - t[1]]).collect()).collect()
++                                            };
+                                             if !positions.is_empty() && !faces.is_empty() {
+-                                                meshes.push(ClodDecodedMesh {
++                                                let one = ClodDecodedMesh {
+                                                     name: obj_sym,
+                                                     positions,
+                                                     normals,
+@@ -2380,7 +2524,12 @@ impl Shockwave3dMemberHandlers {
+                                                     specular_colors: vec![],
+                                                     bone_indices: vec![],
+                                                     bone_weights: vec![],
+-                                                });
++                                                };
++                                                if new_res_type == "box" {
++                                                    meshes.extend(crate::director::chunks::w3d::types::split_box_faces(one));
++                                                } else {
++                                                    meshes.push(one);
++                                                }
+                                             }
+ 
+                                             let total_faces: u32 = meshes.iter().map(|m| m.faces.len() as u32).sum();
+@@ -2404,6 +2553,7 @@ impl Shockwave3dMemberHandlers {
                                                  ..Default::default()
                                              });
                                              scene.shaders.push(W3dShader {
@@ -3859,7 +4374,24 @@ index c731d4d..ef9b591 100644
                                                  name: shader_name,
                                                  material_name,
                                                  ..Default::default()
-@@ -2571,7 +2695,7 @@ impl Shockwave3dMemberHandlers {
+@@ -2417,11 +2567,11 @@ impl Shockwave3dMemberHandlers {
+                                                     mesh_bindings: vec![Symbol::empty(); num_meshes],
+                                                 }],
+                                                 primitive_type: prim_type,
+-                                                primitive_width: 1.0,
+-                                                primitive_length: 1.0,
+-                                                primitive_height: 1.0,
+-                                                primitive_radius: 1.0,
+-                                                primitive_top_radius: 1.0,
++                                                primitive_width: dw,
++                                                primitive_length: dl,
++                                                primitive_height: dh,
++                                                primitive_radius: dr,
++                                                primitive_top_radius: dr,
+                                                 primitive_resolution: 0, // 0 → default tessellation
+                                                 primitive_start_angle: 0.0,
+                                                 primitive_end_angle: 360.0,
+@@ -2571,7 +2721,7 @@ impl Shockwave3dMemberHandlers {
                                                      tex_data.extend_from_slice(&(w as u32).to_le_bytes());
                                                      tex_data.extend_from_slice(&(h as u32).to_le_bytes());
                                                      tex_data.extend_from_slice(&rgba);
@@ -3868,7 +4400,7 @@ index c731d4d..ef9b591 100644
                                                      scene.texture_content_version += 1;
                                                      log(&format!(
                                                          "[W3D] newTexture(\"{}\", #fromCastMember): stored {}x{} RGBA",
-@@ -2594,8 +2718,9 @@ impl Shockwave3dMemberHandlers {
+@@ -2594,8 +2744,9 @@ impl Shockwave3dMemberHandlers {
                                                  + src_ref.cast_member.max(0);
                                              -(raw.min(30000)) as i16
                                          };
@@ -3880,7 +4412,7 @@ index c731d4d..ef9b591 100644
                                          // Transparent 1×1 placeholder so the plane isn't the default
                                          // checker (primitive fallback) until the first Flash frame lands.
                                          if let Some(member) = player.movie.cast_manager.find_mut_member_by_ref(&member_ref) {
-@@ -2606,7 +2731,7 @@ impl Shockwave3dMemberHandlers {
+@@ -2606,7 +2757,7 @@ impl Shockwave3dMemberHandlers {
                                                          ph.extend_from_slice(&1u32.to_le_bytes());
                                                          ph.extend_from_slice(&1u32.to_le_bytes());
                                                          ph.extend_from_slice(&[0u8, 0, 0, 0]);
@@ -3889,7 +4421,7 @@ index c731d4d..ef9b591 100644
                                                          scene.texture_content_version += 1;
                                                      }
                                                  }
-@@ -2675,7 +2800,7 @@ impl Shockwave3dMemberHandlers {
+@@ -2675,7 +2826,7 @@ impl Shockwave3dMemberHandlers {
                                                      tex_data.extend_from_slice(&(w as u32).to_le_bytes());
                                                      tex_data.extend_from_slice(&(h as u32).to_le_bytes());
                                                      tex_data.extend_from_slice(&rgba);
@@ -3898,7 +4430,7 @@ index c731d4d..ef9b591 100644
                                                      scene.texture_content_version += 1;
                                                      // Log pixel stats
                                                      let total = rgba.len() / 4;
-@@ -2796,7 +2921,7 @@ impl Shockwave3dMemberHandlers {
+@@ -2796,7 +2947,7 @@ impl Shockwave3dMemberHandlers {
                              skeletons: Vec::new(), motions: Vec::new(), model_resources: HashMap::new(),
                              clod_meshes: HashMap::new(), clod_decoders: HashMap::new(), raw_meshes: Vec::new(),
                              mesh_content_version: 0,
@@ -3907,7 +4439,7 @@ index c731d4d..ef9b591 100644
                              model_root_com: HashMap::new(),
                          };
                          empty_scene.nodes.push(W3dNode {
-@@ -2982,6 +3107,7 @@ impl Shockwave3dMemberHandlers {
+@@ -2982,6 +3133,7 @@ impl Shockwave3dMemberHandlers {
                          }
                      } else {
                          if args.len() > 2 { max_models = player.get_datum(&args[2]).int_value().unwrap_or(100); }
@@ -3915,7 +4447,7 @@ index c731d4d..ef9b591 100644
                          if args.len() > 3 { detailed = player.get_datum(&args[3]).string_value().unwrap_or_default().eq_ignore_ascii_case("detailed"); }
                          // Optional positional #modelList at args[4].
                          if args.len() > 4 {
-@@ -3034,7 +3160,7 @@ impl Shockwave3dMemberHandlers {
+@@ -3034,7 +3186,7 @@ impl Shockwave3dMemberHandlers {
                                              excluded.insert(node.name);
                                              break;
                                          }
@@ -3924,7 +4456,7 @@ index c731d4d..ef9b591 100644
                                              parent = &pn.parent_name;
                                          } else { break; }
                                      }
-@@ -3046,6 +3172,8 @@ impl Shockwave3dMemberHandlers {
+@@ -3046,6 +3198,8 @@ impl Shockwave3dMemberHandlers {
                          }
                      };
  
@@ -3933,7 +4465,7 @@ index c731d4d..ef9b591 100644
                      let mut results = Vec::new();
                      if let Some(scene) = scene {
                          use crate::director::chunks::w3d::raycast::{Ray, raycast_scene_multi};
-@@ -3174,7 +3302,7 @@ impl Shockwave3dMemberHandlers {
+@@ -3174,7 +3328,7 @@ impl Shockwave3dMemberHandlers {
          match collection.as_lower_str() {
              "model" => scene.nodes.iter().filter(|n| n.node_type == W3dNodeType::Model).count() as i32,
              "modelresource" => scene.model_resources.len() as i32,
@@ -3942,7 +4474,7 @@ index c731d4d..ef9b591 100644
              "texture" => scene.texture_images.len() as i32,
              "light" => scene.lights.len() as i32,
              "camera" => scene.nodes.iter().filter(|n| n.node_type == W3dNodeType::View).count() as i32,
-@@ -3192,7 +3320,7 @@ impl Shockwave3dMemberHandlers {
+@@ -3192,7 +3346,7 @@ impl Shockwave3dMemberHandlers {
          match collection.into_builtin() {
              Some(BuiltInSymbol::Model) => scene.nodes.iter().filter(|n| n.node_type == W3dNodeType::Model).nth(idx).map(|n| n.name),
              Some(BuiltInSymbol::ModelResource) => scene.model_resources.keys().nth(idx).copied(),
@@ -3951,7 +4483,7 @@ index c731d4d..ef9b591 100644
              Some(BuiltInSymbol::Texture) => scene.texture_images.keys().nth(idx).copied(),
              Some(BuiltInSymbol::Light) => scene.lights.get(idx).map(|l| l.name),
              Some(BuiltInSymbol::Camera) => {
-@@ -3241,68 +3369,5 @@ fn render_3d_to_rgba(
+@@ -3241,68 +3395,5 @@ fn render_3d_to_rgba(
      width: u32,
      height: u32,
  ) -> Vec<u8> {
@@ -4089,7 +4621,7 @@ index 6690f30..0424a37 100644
                  "Cannot set VectorShape prop {}", prop
              ))),
 diff --git a/vm-rust/src/player/handlers/datum_handlers/cast_member_ref.rs b/vm-rust/src/player/handlers/datum_handlers/cast_member_ref.rs
-index 5e11dde..bc47604 100644
+index 5e11dde..617642b 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/cast_member_ref.rs
 +++ b/vm-rust/src/player/handlers/datum_handlers/cast_member_ref.rs
 @@ -235,6 +235,7 @@ impl CastMemberRefHandlers {
@@ -4134,7 +4666,7 @@ index 5e11dde..bc47604 100644
                  }
              };
  
-@@ -788,10 +792,13 @@ impl CastMemberRefHandlers {
+@@ -788,17 +792,17 @@ impl CastMemberRefHandlers {
              // took the else branch and used the invalid (-1,-1) ref instead of
              // creating the member (g349 cave-door `drawframes`).
              Some(BuiltInSymbol::Type) => Ok(Datum::Symbol(Symbol::builtin(BuiltInSymbol::Empty))),
@@ -4149,7 +4681,15 @@ index 5e11dde..bc47604 100644
              Some(BuiltInSymbol::Width | BuiltInSymbol::Height | BuiltInSymbol::Rect | BuiltInSymbol::Duration) => Ok(Datum::Void),
              Some(BuiltInSymbol::Image) => Ok(Datum::Void),
              Some(BuiltInSymbol::RegPoint) => Ok(Datum::Point([0.0, 0.0], 0)),
-@@ -917,6 +924,7 @@ impl CastMemberRefHandlers {
+-            _ => Err(ScriptError::new(format!(
+-                "Cannot get prop {} of invalid cast member ({}, {})",
+-                prop, member_ref.cast_lib, member_ref.cast_member
+-            ))),
++            _ => { log::debug!("prop {} of a missing member ({}, {}) is VOID", prop, member_ref.cast_lib, member_ref.cast_member); Ok(Datum::Void) },
+         }
+     }
+ 
+@@ -917,6 +921,7 @@ impl CastMemberRefHandlers {
                          Ok(Datum::Symbol(Symbol::from_str(symbol)))
                      }
                      Some(BuiltInSymbol::Ilk) => Ok(Datum::Symbol(Symbol::from_str("script"))),
@@ -4157,7 +4697,7 @@ index 5e11dde..bc47604 100644
                      _ => Err(ScriptError::new(format!("Script members don't support property {}", prop))),
                  }
              }
-@@ -1111,6 +1119,7 @@ impl CastMemberRefHandlers {
+@@ -1111,6 +1116,7 @@ impl CastMemberRefHandlers {
                          // makes bogey_nights' #hiding `sprite.frame =
                          // member.frameCount` pin the SWF root at frame 0 and
                          // stall the grab state machine into a stuck #retreat).
@@ -4165,7 +4705,7 @@ index 5e11dde..bc47604 100644
                          Some(BuiltInSymbol::FrameCount) => Ok(Datum::Int(
                              crate::player::cast_member::CastMember::parse_swf_frame_count(&flash.data)
                                  .map(|n| n as i32)
-@@ -1238,6 +1247,9 @@ impl CastMemberRefHandlers {
+@@ -1238,6 +1244,9 @@ impl CastMemberRefHandlers {
          // compile Lingo, but movies (freeT) use it as scratch storage, so
          // round-trip the string keyed by member ref (read back by the getter).
          if prop.eq_ignore_ascii_case("scriptText") {
@@ -4175,7 +4715,7 @@ index 5e11dde..bc47604 100644
              return reserve_player_mut(|player| {
                  player
                      .script_text_overrides
-@@ -1276,7 +1288,10 @@ impl CastMemberRefHandlers {
+@@ -1276,7 +1285,10 @@ impl CastMemberRefHandlers {
          // props fall through to the wildcard arm (e.g. implicit bitmap conversion).
          if member_type == CastMemberTypeId::Script {
              match prop.into_builtin() {
@@ -4187,7 +4727,7 @@ index 5e11dde..bc47604 100644
                  Some(BuiltInSymbol::ScriptType) => {
                      let type_str = value.string_value()?;
                      let script_type = match type_str.to_lowercase().as_str() {
-@@ -1328,6 +1343,16 @@ impl CastMemberRefHandlers {
+@@ -1328,6 +1340,16 @@ impl CastMemberRefHandlers {
              }),
              CastMemberTypeId::Bitmap => BitmapMemberHandlers::set_prop(member_ref, prop, value),
              CastMemberTypeId::Sound => SoundMemberHandlers::set_prop(member_ref, prop, value),
@@ -4204,7 +4744,7 @@ index 5e11dde..bc47604 100644
              CastMemberTypeId::Palette => reserve_player_mut(|player| {
                  PaletteMemberHandlers::set_prop(player, member_ref, prop, value)
              }),
-@@ -1568,6 +1593,15 @@ impl CastMemberRefHandlers {
+@@ -1568,6 +1590,15 @@ impl CastMemberRefHandlers {
                          player.cdp_check_modes.insert(member_ref.clone(), mode);
                          Ok(())
                      })
@@ -4220,7 +4760,7 @@ index 5e11dde..bc47604 100644
                  } else {
                      Err(ScriptError::new(format!(
                          "Cannot set castMember prop {} for member of type {:?}",
-@@ -1587,6 +1621,9 @@ impl CastMemberRefHandlers {
+@@ -1587,6 +1618,9 @@ impl CastMemberRefHandlers {
          if is_invalid {
              return Self::get_invalid_member_prop(player, cast_member_ref, prop);
          }
@@ -4230,7 +4770,7 @@ index 5e11dde..bc47604 100644
          let cast_member = player
              .movie
              .cast_manager
-@@ -1637,7 +1674,11 @@ impl CastMemberRefHandlers {
+@@ -1637,7 +1671,11 @@ impl CastMemberRefHandlers {
              Some(BuiltInSymbol::Comments) => Ok(Datum::String(comments)),
              Some(BuiltInSymbol::Ilk) => Ok(Datum::Symbol(Symbol::from_str("member"))),
              Some(BuiltInSymbol::Member) => Ok(Datum::CastMember(cast_member_ref.clone())),
@@ -4589,7 +5129,7 @@ index 48b0543..1c7feb3 100644
              list_vec.insert(clamped, item_ref);
              player.note_actor_list_mutation(datum);
 diff --git a/vm-rust/src/player/handlers/datum_handlers/mod.rs b/vm-rust/src/player/handlers/datum_handlers/mod.rs
-index f0e7ac1..75cfaff 100644
+index f0e7ac1..336142f 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/mod.rs
 +++ b/vm-rust/src/player/handlers/datum_handlers/mod.rs
 @@ -66,6 +66,7 @@ pub async fn player_call_datum_handler(
@@ -4612,7 +5152,37 @@ index f0e7ac1..75cfaff 100644
              }
          }
          DatumType::XtraInstance => {
-@@ -442,6 +440,9 @@ pub async fn player_call_datum_handler(
+@@ -227,13 +225,7 @@ pub async fn player_call_datum_handler(
+                         // opens with `_movie.markerList.count`, which previously raised
+                         // "Cannot get movie prop markerlist" even though markerList was
+                         // implemented — it just wasn't reachable from _movie.
+-                        let prop_datum = match player.movie.get_prop(prop_name) {
+-                            Ok(d) => d,
+-                            Err(_) => {
+-                                let r = player.get_movie_prop(prop_name)?;
+-                                player.get_datum(&r).clone()
+-                            }
+-                        };
++                        let prop_datum = { let r = player.get_movie_prop(prop_name)?; player.get_datum(&r).clone() };
+                         let count = match &prop_datum {
+                             Datum::List(_, items, _) => items.len() as i32,
+                             Datum::PropList(items, _) => items.len() as i32,
+@@ -278,13 +270,7 @@ pub async fn player_call_datum_handler(
+                         // opens with `_movie.markerList.count`, which previously raised
+                         // "Cannot get movie prop markerlist" even though markerList was
+                         // implemented — it just wasn't reachable from _movie.
+-                        let prop_datum = match player.movie.get_prop(prop_name) {
+-                            Ok(d) => d,
+-                            Err(_) => {
+-                                let r = player.get_movie_prop(prop_name)?;
+-                                player.get_datum(&r).clone()
+-                            }
+-                        };
++                        let prop_datum = { let r = player.get_movie_prop(prop_name)?; player.get_datum(&r).clone() };
+                         let prop_ref = player.alloc_datum(prop_datum);
+                         if args.len() > 1 {
+                             let list_datum = player.get_datum(&prop_ref).clone();
+@@ -442,6 +428,9 @@ pub async fn player_call_datum_handler(
              if handler_name == BuiltInSymbol::GetAt {
                  return Ok(obj_ref.clone());
              }
@@ -4773,10 +5343,25 @@ index dfbbfd7..3df24d5 100644
              "top" => Ok(Datum::inline_component_to_datum(top, Datum::inline_is_float(flags, 1))),
              "right" => Ok(Datum::inline_component_to_datum(right, Datum::inline_is_float(flags, 2))),
 diff --git a/vm-rust/src/player/handlers/datum_handlers/script.rs b/vm-rust/src/player/handlers/datum_handlers/script.rs
-index b1d701a..236193f 100644
+index b1d701a..3ad903f 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/script.rs
 +++ b/vm-rust/src/player/handlers/datum_handlers/script.rs
-@@ -29,6 +29,7 @@ impl ScriptDatumHandlers {
+@@ -8,6 +8,14 @@ use crate::{
+ };
+ pub struct ScriptDatumHandlers {}
+ 
++/// The arguments of `script.handler(a, b)`: the script itself, then a, b.
++fn on_object_args(obj_ref: &DatumRef, args: &Vec<DatumRef>) -> Vec<DatumRef> {
++    let mut v = Vec::with_capacity(args.len() + 1);
++    v.push(obj_ref.clone());
++    v.extend_from_slice(args);
++    v
++}
++
+ impl ScriptDatumHandlers {
+     pub fn has_async_handler(obj_ref: &DatumRef, name: Symbol) -> bool {
+         match name.as_lower_str() {
+@@ -29,6 +37,7 @@ impl ScriptDatumHandlers {
                          if crate::player::virtual_scripts::VirtualScriptRegistry::has_script_handler(player, script_ref, name) {
                              return true;
                          }
@@ -4784,17 +5369,30 @@ index b1d701a..236193f 100644
                      }
                      false
                  })
-@@ -82,6 +83,9 @@ impl ScriptDatumHandlers {
+@@ -82,14 +91,20 @@ impl ScriptDatumHandlers {
                          Ok(None) => {}
                      }
  
 +                    if let Some(up) = reserve_player_ref(|p| crate::player::native::in_ancestor(p, &handler_ref.0, handler_name)) {
-+                        return Ok(player_call_script_handler(None, (up, handler_name), args).await?.return_value);
++                        let with_self = on_object_args(obj_ref, args);
++                        return Ok(crate::player::player_call_script_handler_raw_args(None, (up, handler_name), &with_self, true).await?.return_value);
 +                    }
                      return Err(ScriptError::new_code(
                          ScriptErrorCode::HandlerNotFound,
                          format!("No handler {} for script datum", handler_name),
-@@ -102,6 +106,10 @@ impl ScriptDatumHandlers {
+                     ));
+                 }
+ 
+-                // Call with no receiver (None) - the script itself becomes "me"
+-                let result = player_call_script_handler(None, handler_ref, args).await?;
++                // A call on the script object: the script is the handler's first
++                // parameter, whatever it is named (me, so, this ...).
++                let with_self = on_object_args(obj_ref, args);
++                let result = crate::player::player_call_script_handler_raw_args(None, handler_ref, &with_self, true).await?;
+                 Ok(result.return_value)
+             }
+         }
+@@ -102,6 +117,10 @@ impl ScriptDatumHandlers {
      ) -> Result<DatumRef, ScriptError> {
          match handler_name.as_lower_str() {
              "rawnew" => Self::raw_new(datum),
@@ -4832,7 +5430,7 @@ index b825850..3e66d35 100644
              Some(BuiltInSymbol::SetAt) => Self::set_at(datum, args),
              Some(BuiltInSymbol::Handler) => Self::handler(datum, args),
 diff --git a/vm-rust/src/player/handlers/datum_handlers/shockwave3d_object.rs b/vm-rust/src/player/handlers/datum_handlers/shockwave3d_object.rs
-index 02ac512..ae8bb53 100644
+index 02ac512..0551067 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/shockwave3d_object.rs
 +++ b/vm-rust/src/player/handlers/datum_handlers/shockwave3d_object.rs
 @@ -55,6 +55,9 @@ impl Shockwave3dObjectDatumHandlers {
@@ -4969,6 +5567,30 @@ index 02ac512..ae8bb53 100644
                                          scene.texture_content_version += 1;
                                      }
                                  }
+@@ -2082,20 +2092,20 @@ impl Shockwave3dObjectDatumHandlers {
+                                                         [1.0,0.0,0.0],[1.0,0.0,0.0],[1.0,0.0,0.0],[1.0,0.0,0.0],
+                                                         [-1.0,0.0,0.0],[-1.0,0.0,0.0],[-1.0,0.0,0.0],[-1.0,0.0,0.0],
+                                                     ];
+-                                                    let uv_face = vec![[0.0,1.0_f32],[1.0,1.0],[1.0,0.0],[0.0,0.0]];
++                                                    let uv_face = vec![[-0.5,-0.5_f32],[0.5,-0.5],[0.5,0.5],[-0.5,0.5]];
+                                                     let mut uv = Vec::with_capacity(24);
+                                                     for _ in 0..6 { uv.extend_from_slice(&uv_face); }
+                                                     let f = vec![
+                                                         [0u32,1,2],[0,2,3],[4,5,6],[4,6,7],[8,9,10],[8,10,11],
+                                                         [12,13,14],[12,14,15],[16,17,18],[16,18,19],[20,21,22],[20,22,23],
+                                                     ];
+-                                                    vec![ClodDecodedMesh {
++                                                    crate::director::chunks::w3d::types::split_box_faces(ClodDecodedMesh {
+                                                         name: s3d_ref.name.clone(),
+                                                         positions: p, normals: n,
+                                                         tex_coords: vec![uv], faces: f,
+                                                         diffuse_colors: vec![], specular_colors: vec![],
+                                                         bone_indices: vec![], bone_weights: vec![],
+-                                                    }]
++                                                    })
+                                                 },
+                                                 "sphere" => {
+                                                     // Exact match to Director's #sphere, verified by dumping pacModel
 @@ -2516,7 +2526,7 @@ impl Shockwave3dObjectDatumHandlers {
                                  let tc_idx = if _layer_idx == 0 { 0 } else { 1 };
                                  if let Some(ref key) = clod_key {
@@ -5544,7 +6166,7 @@ index 02ac512..ae8bb53 100644
      let nf = 1.0 / (near - far);
      [
 diff --git a/vm-rust/src/player/handlers/datum_handlers/sound_channel.rs b/vm-rust/src/player/handlers/datum_handlers/sound_channel.rs
-index 9ae62c7..73b32d2 100644
+index 9ae62c7..6740645 100644
 --- a/vm-rust/src/player/handlers/datum_handlers/sound_channel.rs
 +++ b/vm-rust/src/player/handlers/datum_handlers/sound_channel.rs
 @@ -7,10 +7,7 @@ use crate::{
@@ -5723,7 +6345,7 @@ index 9ae62c7..73b32d2 100644
  
      fn resolve_sound_member(player: &DirPlayer, datum: &Datum) -> Option<SoundMember> {
          // Case 1: Direct CastMember reference
-@@ -1728,7 +1617,8 @@ impl SoundChannel {
+@@ -1728,13 +1617,23 @@ impl SoundChannel {
          }
  
          // Case 2: String member name lookup
@@ -5733,7 +6355,22 @@ index 9ae62c7..73b32d2 100644
              // Find member by name
              if let Some(member_ref) = player.movie.cast_manager.find_member_ref_by_name(&member_name) {
                  let cast_member = player.movie.cast_manager.find_member_by_ref(&member_ref)?;
-@@ -1829,7 +1719,7 @@ impl SoundChannel {
+                 match &cast_member.member_type {
+                     CastMemberType::Sound(sound_member) => return Some(sound_member.clone()),
+                     _ => {
++                        for cast in &player.movie.cast_manager.casts {
++                            for m in cast.members.values() {
++                                if let CastMemberType::Sound(sound_member) = &m.member_type {
++                                    if m.name.eq_ignore_ascii_case(&member_name) {
++                                        return Some(sound_member.clone());
++                                    }
++                                }
++                            }
++                        }
+                         warn!("⚠️ Member '{}' is not a sound", member_name);
+                         return None;
+                     }
+@@ -1829,7 +1728,7 @@ impl SoundChannel {
                  let state = ctx.state();
                  debug!("🎵 AudioContext state: {:?}", state);
  
@@ -5742,7 +6379,7 @@ index 9ae62c7..73b32d2 100644
                      let resume_result = ctx.resume();
                      debug!("🎵 AudioContext resume result: {:?}", resume_result);
                  }
-@@ -1978,7 +1868,7 @@ impl SoundChannel {
+@@ -1978,7 +1877,7 @@ impl SoundChannel {
                  return;
              }
  
@@ -5751,7 +6388,7 @@ index 9ae62c7..73b32d2 100644
              let target_sample_rate = audio_context.sample_rate();
              let num_channels = audio_data.num_channels;
  
-@@ -2168,7 +2058,7 @@ impl SoundChannel {
+@@ -2168,7 +2067,7 @@ impl SoundChannel {
                  // stale-callback segment skip).
                  let self_rc_clone2 = self_rc_clone.clone();
                  let ended_generation = my_generation;
@@ -5760,7 +6397,7 @@ index 9ae62c7..73b32d2 100644
                      let current_gen = {
                          let ch = self_rc_clone2.borrow();
                          *ch.decode_generation.borrow()
-@@ -2193,8 +2083,8 @@ impl SoundChannel {
+@@ -2193,8 +2092,8 @@ impl SoundChannel {
                      ch.start_next_segment();
                  });
  
@@ -5771,7 +6408,22 @@ index 9ae62c7..73b32d2 100644
  
                  // Start playback (ONLY ONCE)
                  let _ = source.start();
-@@ -2233,46 +2123,7 @@ impl SoundChannel {
+@@ -2210,10 +2109,14 @@ impl SoundChannel {
+         } else {
+             let mut this = self_rc.borrow_mut();
+             this.status = SoundStatus::Idle;
++            if matches!(&datum, Datum::CastMember(m) if m.cast_member <= 0) {
++                debug!("start_sound: member 0 - channel stopped");
++            } else {
+             error!(
+                 "❌ start_sound failed - couldn't get sound member (datum type: {})",
+                 datum.type_str()
+             );
++            }
+         }
+     }
+ 
+@@ -2233,46 +2136,7 @@ impl SoundChannel {
  
          debug!("🔄 Resampling {} Hz → {} Hz", current_rate, target_rate);
  
@@ -5819,7 +6471,7 @@ index 9ae62c7..73b32d2 100644
      }
  
      /// Updated MP3 async playback with better validation
-@@ -2338,10 +2189,7 @@ impl SoundChannel {
+@@ -2338,10 +2202,7 @@ impl SoundChannel {
          }
  
          // Create ArrayBuffer from cleaned MP3 data
@@ -5830,7 +6482,7 @@ index 9ae62c7..73b32d2 100644
          let (ctx, channel_num) = {
              let ch = self_rc.borrow();
              (ch.audio_context.clone().unwrap(), ch.channel_num)
-@@ -2354,8 +2202,7 @@ impl SoundChannel {
+@@ -2354,8 +2215,7 @@ impl SoundChannel {
              );
  
          // Decode audio data
@@ -5840,7 +6492,7 @@ index 9ae62c7..73b32d2 100644
              Ok(v) => v,
              Err(e) => {
                  // NEW: Better error reporting
-@@ -2371,7 +2218,7 @@ impl SoundChannel {
+@@ -2371,7 +2231,7 @@ impl SoundChannel {
              }
          };
  
@@ -5849,7 +6501,7 @@ index 9ae62c7..73b32d2 100644
          debug!(
                  "✅ MP3 decoded: {} channels, {} samples, {} Hz",
                  audio_buffer.number_of_channels(),
-@@ -2529,7 +2376,7 @@ impl SoundChannel {
+@@ -2529,7 +2389,7 @@ impl SoundChannel {
          // an erroneous `start_next_segment` mid-playback (the
          // JunkbotUndercover playlist-advancement bug).
          let ended_generation = my_generation;
@@ -5858,7 +6510,7 @@ index 9ae62c7..73b32d2 100644
              let current_gen = {
                  let ch = self_rc_clone.borrow();
                  *ch.decode_generation.borrow()
-@@ -2555,8 +2402,8 @@ impl SoundChannel {
+@@ -2555,8 +2415,8 @@ impl SoundChannel {
              ch.start_next_segment();
          });
  
@@ -5869,7 +6521,7 @@ index 9ae62c7..73b32d2 100644
  
          // Start playback. For a one-shot SWA/MP3 with a declared length, play
          // only that grain duration so the padded MP3 tail is never heard; for a
-@@ -3237,166 +3084,8 @@ impl SoundChannel {
+@@ -3237,166 +3097,8 @@ impl SoundChannel {
          AudioData::from_wav_bytes(&wav_bytes)
      }
  
@@ -5970,10 +6622,10 @@ index 9ae62c7..73b32d2 100644
 -    /// Integrated MP3 playback in your sound channel
 -    pub async fn play_mp3_via_web_audio(&mut self, mp3_bytes: &[u8]) -> Result<(), JsValue> {
 -        debug!("🎵 Starting MP3 playback via Web Audio");
- 
+-
 -        // Step 1: Decode MP3 to AudioBuffer
 -        let audio_buffer = Self::decode_mp3_to_wav(self.audio_context(), mp3_bytes).await?;
- 
+-
 -        // Step 3: Stop any existing playback
 -        if let Some(ref source) = self.source_node {
 -            let _ = source.stop_with_when(0.0);
@@ -6008,11 +6660,11 @@ index 9ae62c7..73b32d2 100644
 -
 -        let pan_value = self.pan;
 -        pan.pan().set_value((pan_value / 100.0) as f32);
--
+ 
 -        let _ = source.connect_with_audio_node(&pan);
 -        let _ = pan.connect_with_audio_node(&gain);
 -        let _ = gain.connect_with_audio_node(&self.audio_context().destination());
--
+ 
 -        // Step 6: Set up on-ended callback
 -        let channel_index = self.channel_num;
 -        let closure = Closure::<dyn FnMut()>::new(move || {
@@ -6036,7 +6688,7 @@ index 9ae62c7..73b32d2 100644
  
      pub fn load_director_sound(data: &[u8]) -> Result<AudioData, String> {
          debug!(
-@@ -3928,6 +3617,7 @@ impl SoundChannel {
+@@ -3928,6 +3630,7 @@ impl SoundChannel {
                  let idx = frame * audio_data.num_channels as usize + channel as usize;
                  channel_data[frame] = audio_data.samples[idx];
              }
@@ -6044,7 +6696,7 @@ index 9ae62c7..73b32d2 100644
          }
  
          let source = self
-@@ -3965,12 +3655,12 @@ impl SoundChannel {
+@@ -3965,12 +3668,12 @@ impl SoundChannel {
  
          // Set up the onended callback to handle sound completion
          let channel_index = self.channel_num;
@@ -6060,7 +6712,7 @@ index 9ae62c7..73b32d2 100644
  
          source
              .start()
-@@ -4053,132 +3743,7 @@ impl SoundChannel {
+@@ -4053,132 +3756,7 @@ impl SoundChannel {
          false
      }
  
@@ -6096,7 +6748,7 @@ index 9ae62c7..73b32d2 100644
 -        if num_frames == 0 {
 -            return Ok(());
 -        }
--
+ 
 -        let buffer = context.create_buffer(num_channels, num_frames as u32, sample_rate as f32)?;
 -        for channel in 0..num_channels {
 -            let mut channel_data = vec![0.0f32; num_frames];
@@ -6166,7 +6818,7 @@ index 9ae62c7..73b32d2 100644
 -        debug!("🎵 play_sound() called");
 -
 -        let context = self.audio_context();
- 
+-
 -        // 🔊 If MP3 → decode & play via <audio>
 -        if let Some(ref compressed) = audio_data.compressed_data {
 -            debug!("MP3 stream detected → playing via Blob URL");
@@ -6193,7 +6845,7 @@ index 9ae62c7..73b32d2 100644
  
      pub fn stop_sound(&mut self) {
          if let Some(ref source) = self.source_node {
-@@ -4469,11 +4034,11 @@ impl SoundChannel {
+@@ -4469,11 +4047,11 @@ impl SoundChannel {
  
          // Set up ended callback
          let channel_num = self.channel_num;
@@ -6208,7 +6860,7 @@ index 9ae62c7..73b32d2 100644
  
          let _ = source.start();
  
-@@ -4505,81 +4070,6 @@ impl SoundChannel {
+@@ -4505,81 +4083,6 @@ impl SoundChannel {
          });
      }
  
@@ -7231,7 +7883,7 @@ index eb8b16f..55fbd45 100644
              // Build a single-byte string directly from raw bytes (Latin-1 1:1)
              let result_string = byte_val.to_string();
 diff --git a/vm-rust/src/player/handlers/types.rs b/vm-rust/src/player/handlers/types.rs
-index ad5a8a0..0c5c204 100644
+index ad5a8a0..35e5521 100644
 --- a/vm-rust/src/player/handlers/types.rs
 +++ b/vm-rust/src/player/handlers/types.rs
 @@ -134,6 +134,9 @@ impl TypeUtils {
@@ -7295,7 +7947,19 @@ index ad5a8a0..0c5c204 100644
                  } else {
                      Err(ScriptError::new("Invalid argument for cursor".to_string()))
                  }
-@@ -1051,15 +1055,8 @@ impl TypeHandlers {
+@@ -1020,6 +1024,11 @@ impl TypeHandlers {
+                     Ok(player.alloc_datum(Datum::XtraInstance(xtra_name, result_id)))
+                 })
+             }
++            DatumType::Void if args.len() == 2
++                && reserve_player_ref(|p| matches!(p.get_datum(&args[1]), Datum::String(_))) =>
++            {
++                Ok(DatumRef::Void)
++            }
+             _ => Err(ScriptError::new(format!(
+                 "Unsupported new call with subject type: {}",
+                 obj_type.type_str()
+@@ -1051,15 +1060,8 @@ impl TypeHandlers {
              } else {
                  let first_arg = player.get_datum(&args[0]);
                  if first_arg.is_string() {
@@ -7313,7 +7977,7 @@ index ad5a8a0..0c5c204 100644
                  } else {
                      Err(ScriptError::new(
                          "Invalid number of arguments for rgb".to_string(),
-@@ -1281,7 +1278,7 @@ impl TypeHandlers {
+@@ -1281,7 +1283,7 @@ impl TypeHandlers {
                      DatumType::Symbol => {
                          palette_ref = match arg3 {
                              Datum::Symbol(s) => {
@@ -7322,7 +7986,7 @@ index ad5a8a0..0c5c204 100644
                              }
                              _ => {
                                  return Err(ScriptError::new(format!(
-@@ -1324,6 +1321,14 @@ impl TypeHandlers {
+@@ -1324,6 +1326,14 @@ impl TypeHandlers {
                  }
              }
  
@@ -7337,7 +8001,7 @@ index ad5a8a0..0c5c204 100644
              // Director's 24-bit images are stored internally as 32-bit RGBA (alpha=0xFF).
              // Both bit_depth and original_bit_depth are set to 32 so all rendering
              // paths (matte, ink, colorize) treat this as a standard 32-bit bitmap.
-@@ -1696,6 +1701,11 @@ impl TypeHandlers {
+@@ -1696,6 +1706,11 @@ impl TypeHandlers {
              DatumType::List => {
                  ListDatumHandlers::get_at(datum_ref, &vec![args.get(1).unwrap().clone()])
              }
@@ -7349,7 +8013,7 @@ index ad5a8a0..0c5c204 100644
              _ => Err(ScriptError::new(format!(
                  "Cannot getaProp prop of type: {} (value: {})",
                  datum_type.type_str(),
-@@ -2345,6 +2355,9 @@ impl TypeHandlers {
+@@ -2345,6 +2360,9 @@ impl TypeHandlers {
              if args.is_empty() {
                  return Err(ScriptError::new("soundBusy requires a channel number".to_string()));
              }
@@ -7360,10 +8024,20 @@ index ad5a8a0..0c5c204 100644
              let channel_num_ref = &args[0];
              let channel_num = player.get_datum(channel_num_ref).int_value()?;
 diff --git a/vm-rust/src/player/js_lingo/builtins.rs b/vm-rust/src/player/js_lingo/builtins.rs
-index 10791a8..29190e5 100644
+index 10791a8..47ac02a 100644
 --- a/vm-rust/src/player/js_lingo/builtins.rs
 +++ b/vm-rust/src/player/js_lingo/builtins.rs
-@@ -209,13 +209,11 @@ fn install_object_object(rt: &JsRuntime) {
+@@ -190,6 +190,9 @@ fn install_string_object(rt: &JsRuntime) {
+             Ok(JsValue::String(Rc::new(out)))
+         }));
+     }
++    let proto = Rc::new(RefCell::new(JsObject::new()));
++    s.borrow_mut().set_own("prototype", JsValue::Object(proto.clone()));
++    super::interpreter::STRING_PROTO.with(|p| *p.borrow_mut() = Some(proto));
+     rt.global.borrow_mut().set_own("String", JsValue::Object(s));
+ }
+ 
+@@ -209,13 +212,11 @@ fn install_object_object(rt: &JsRuntime) {
  }
  
  fn install_date(rt: &JsRuntime) {
@@ -7463,7 +8137,7 @@ index f583b3f..1783535 100644
      rt.call_function(&Rc::new(f), Vec::new(), JsValue::Undefined)
  }
 diff --git a/vm-rust/src/player/js_lingo/interpreter.rs b/vm-rust/src/player/js_lingo/interpreter.rs
-index 99dcf9e..0ae8cf9 100644
+index 99dcf9e..6878814 100644
 --- a/vm-rust/src/player/js_lingo/interpreter.rs
 +++ b/vm-rust/src/player/js_lingo/interpreter.rs
 @@ -80,17 +80,17 @@ pub struct JsRuntime {
@@ -7522,7 +8196,20 @@ index 99dcf9e..0ae8cf9 100644
          };
          // Built-in constructors: NAME "Array"/"Object" needs to resolve to
          // something at script load. The values themselves don't need to be
-@@ -188,16 +204,6 @@ impl JsRuntime {
+@@ -181,23 +197,18 @@ impl JsRuntime {
+         });
+         let b = bridge.clone();
+         self.define_native("sprite", move |args| {
+-            let channel = args.get(0).map(|v| v.to_int32()).unwrap_or(0);
++            let channel = match args.get(0) {
++                Some(JsValue::String(name)) => crate::player::reserve_player_ref(|player| {
++                    player.movie.score.find_sprite_number_by_name(name).map(|n| n as i32)
++                }).unwrap_or(0),
++                v => v.map(|v| v.to_int32()).unwrap_or(0),
++            };
+             Ok(b.borrow_mut().sprite(channel))
+         });
+         let b = bridge.clone();
          self.define_native("member", move |args| {
              Ok(b.borrow_mut().member(args))
          });
@@ -7539,7 +8226,7 @@ index 99dcf9e..0ae8cf9 100644
      }
  
      /// Run the top-level program of an IR. `function`-declared atoms get
-@@ -224,8 +230,9 @@ impl JsRuntime {
+@@ -224,8 +235,9 @@ impl JsRuntime {
      }
  
      fn reset_invocation_budget(&self) {
@@ -7551,7 +8238,7 @@ index 99dcf9e..0ae8cf9 100644
      }
  
      fn build_program_frame(&self, ir: &Rc<JsScriptIR>) -> JsFrame {
-@@ -243,6 +250,7 @@ impl JsRuntime {
+@@ -243,6 +255,7 @@ impl JsRuntime {
                      let f = JsValue::Function(Rc::new(JsFunction {
                          atom: Rc::new((**fa).clone()),
                          captured_scope: None,
@@ -7559,7 +8246,7 @@ index 99dcf9e..0ae8cf9 100644
                      }));
                      self.global.borrow_mut().set_own(name, f);
                  }
-@@ -290,6 +298,9 @@ impl JsRuntime {
+@@ -290,6 +303,9 @@ impl JsRuntime {
                  )));
              }
              self.instruction_budget.set(remaining - 1);
@@ -7569,7 +8256,30 @@ index 99dcf9e..0ae8cf9 100644
  
              let pc = frame.pc;
              if pc >= frame.bytecode.len() {
-@@ -605,7 +616,7 @@ impl JsRuntime {
+@@ -508,14 +524,14 @@ impl JsRuntime {
+             }
+ 
+             // ===== Comparison =====
+-            JsOp::Eq => cmpop(frame, |o| matches!(o, std::cmp::Ordering::Equal)),
+-            JsOp::Ne => cmpop(frame, |o| !matches!(o, std::cmp::Ordering::Equal)),
+-            JsOp::Lt => cmpop(frame, |o| matches!(o, std::cmp::Ordering::Less)),
+-            JsOp::Le => cmpop(frame, |o| !matches!(o, std::cmp::Ordering::Greater)),
+-            JsOp::Gt => cmpop(frame, |o| matches!(o, std::cmp::Ordering::Greater)),
+-            JsOp::Ge => cmpop(frame, |o| !matches!(o, std::cmp::Ordering::Less)),
+-            JsOp::NewEq => cmpop(frame, |o| matches!(o, std::cmp::Ordering::Equal)),
+-            JsOp::NewNe => cmpop(frame, |o| !matches!(o, std::cmp::Ordering::Equal)),
++            JsOp::Eq => eqop(frame, |a, b| loose_equal(a, b)),
++            JsOp::Ne => eqop(frame, |a, b| !loose_equal(a, b)),
++            JsOp::Lt => relop(frame, |o| matches!(o, std::cmp::Ordering::Less)),
++            JsOp::Le => relop(frame, |o| !matches!(o, std::cmp::Ordering::Greater)),
++            JsOp::Gt => relop(frame, |o| matches!(o, std::cmp::Ordering::Greater)),
++            JsOp::Ge => relop(frame, |o| !matches!(o, std::cmp::Ordering::Less)),
++            JsOp::NewEq => eqop(frame, |a, b| strict_equal(a, b)),
++            JsOp::NewNe => eqop(frame, |a, b| !strict_equal(a, b)),
+ 
+             // ===== Control flow =====
+             JsOp::Goto => {
+@@ -605,7 +621,7 @@ impl JsRuntime {
              JsOp::Name => {
                  let idx = read_u16_operand(operand).map_err(JsError::new)? as usize;
                  let name = atom_string(&frame.atoms, idx)?;
@@ -7578,7 +8288,7 @@ index 99dcf9e..0ae8cf9 100644
                      Some(v) => v,
                      None => {
                          // Fallback: unknown name. Director's Lingo runtime has
-@@ -617,13 +628,12 @@ impl JsRuntime {
+@@ -617,13 +633,12 @@ impl JsRuntime {
                          // without calling it (rare), the value is callable but
                          // not callable as anything else; we surface that as
                          // `undefined: <name>` only on actual non-call use later.
@@ -7593,7 +8303,7 @@ index 99dcf9e..0ae8cf9 100644
                              }),
                          };
                          JsValue::Native(Rc::new(native))
-@@ -681,6 +691,7 @@ impl JsRuntime {
+@@ -681,6 +696,7 @@ impl JsRuntime {
                          let f = JsValue::Function(Rc::new(JsFunction {
                              atom: Rc::new((*fa).clone()),
                              captured_scope: Some(frame.scope.clone()),
@@ -7601,7 +8311,7 @@ index 99dcf9e..0ae8cf9 100644
                          }));
                          self.global.borrow_mut().set_own(&name, f);
                      }
-@@ -702,6 +713,28 @@ impl JsRuntime {
+@@ -702,6 +718,28 @@ impl JsRuntime {
                  let idx = read_u16_operand(operand).map_err(JsError::new)? as usize;
                  let name = atom_string(&frame.atoms, idx)?;
                  let obj = pop(frame)?;
@@ -7630,7 +8340,7 @@ index 99dcf9e..0ae8cf9 100644
                  let v = get_property(&obj, &name);
                  frame.stack.push(v);
                  Ok(StepOutcome::Continue)
-@@ -811,7 +844,13 @@ impl JsRuntime {
+@@ -811,7 +849,13 @@ impl JsRuntime {
                  args.reverse();
                  let _ignored_this = pop(frame)?; // NEW also has a `this` slot in the call window, but it's unused
                  let ctor = pop(frame)?;
@@ -7645,7 +8355,7 @@ index 99dcf9e..0ae8cf9 100644
                  let ret = self.invoke(&ctor, args, new_this.clone())?;
                  match ret {
                      JsValue::Object(_) | JsValue::Array(_) => frame.stack.push(ret),
-@@ -873,8 +912,19 @@ impl JsRuntime {
+@@ -873,8 +917,19 @@ impl JsRuntime {
                  Ok(StepOutcome::Continue)
              }
              JsOp::Instanceof => {
@@ -7667,7 +8377,7 @@ index 99dcf9e..0ae8cf9 100644
                  // SpiderMonkey 1.5 walks the prototype chain. Lacking real
                  // ctors right now we always say false; correctness when the
                  // movie actually needs `instanceof` lands with the prototype
-@@ -1151,6 +1201,7 @@ impl JsRuntime {
+@@ -1151,6 +1206,7 @@ impl JsRuntime {
                  let f = JsValue::Function(Rc::new(JsFunction {
                      atom: Rc::new((*fa).clone()),
                      captured_scope: Some(frame.scope.clone()),
@@ -7675,7 +8385,7 @@ index 99dcf9e..0ae8cf9 100644
                  }));
                  if op == JsOp::Closure {
                      // CLOSURE additionally installs the function on the current
-@@ -1174,6 +1225,7 @@ impl JsRuntime {
+@@ -1174,6 +1230,7 @@ impl JsRuntime {
                      let f = JsValue::Function(Rc::new(JsFunction {
                          atom: Rc::new((*fa).clone()),
                          captured_scope: Some(frame.scope.clone()),
@@ -7683,7 +8393,7 @@ index 99dcf9e..0ae8cf9 100644
                      }));
                      if slot < frame.locals.len() { frame.locals[slot] = f; }
                  }
-@@ -1355,7 +1407,9 @@ impl JsRuntime {
+@@ -1355,7 +1412,9 @@ impl JsRuntime {
                      JsAtom::Function(fa) => JsValue::Function(Rc::new(JsFunction {
                          atom: Rc::new((*fa).clone()),
                          captured_scope: Some(frame.scope.clone()),
@@ -7693,7 +8403,7 @@ index 99dcf9e..0ae8cf9 100644
                      _ => JsValue::Object(Rc::new(RefCell::new(JsObject::new()))),
                  };
                  frame.stack.push(v);
-@@ -1396,6 +1450,7 @@ impl JsRuntime {
+@@ -1396,6 +1455,7 @@ impl JsRuntime {
          args: Vec<JsValue>,
          this_value: JsValue,
      ) -> Result<JsValue, JsError> {
@@ -7701,7 +8411,7 @@ index 99dcf9e..0ae8cf9 100644
          let depth = self.call_depth.get();
          if depth >= MAX_CALL_DEPTH {
              return Err(JsError::new(format!(
-@@ -1656,7 +1711,8 @@ fn resolve_name(frame: &JsFrame, name: &str) -> Option<JsValue> {
+@@ -1656,7 +1716,8 @@ fn resolve_name(frame: &JsFrame, name: &str) -> Option<JsValue> {
              current = borrowed.proto.clone();
          }
      }
@@ -7711,7 +8421,7 @@ index 99dcf9e..0ae8cf9 100644
  }
  
  fn store_name(frame: &mut JsFrame, name: &str, value: JsValue, global: &JsObjectRef) {
-@@ -1695,7 +1751,8 @@ fn store_name(frame: &mut JsFrame, name: &str, value: JsValue, global: &JsObject
+@@ -1695,7 +1756,8 @@ fn store_name(frame: &mut JsFrame, name: &str, value: JsValue, global: &JsObject
          current = next;
      }
      // Fall through: implicit global assignment.
@@ -7721,7 +8431,60 @@ index 99dcf9e..0ae8cf9 100644
  }
  
  fn binop_num(frame: &mut JsFrame, f: fn(f64, f64) -> f64) -> Result<StepOutcome, JsError> {
-@@ -1749,6 +1806,11 @@ pub fn get_property_pub(obj: &JsValue, name: &str) -> JsValue { get_property(obj
+@@ -1717,25 +1779,38 @@ fn binop_int(frame: &mut JsFrame, f: fn(i32, i32) -> i32) -> Result<StepOutcome,
+     Ok(StepOutcome::Continue)
+ }
+ 
+-fn cmpop(frame: &mut JsFrame, pred: fn(std::cmp::Ordering) -> bool) -> Result<StepOutcome, JsError> {
++fn eqop(frame: &mut JsFrame, pred: fn(&JsValue, &JsValue) -> bool) -> Result<StepOutcome, JsError> {
+     let b = pop(frame)?;
+     let a = pop(frame)?;
+-    let order = compare(&a, &b);
+-    frame.stack.push(JsValue::Bool(pred(order)));
++    frame.stack.push(JsValue::Bool(pred(&a, &b)));
+     Ok(StepOutcome::Continue)
+ }
+ 
+-fn compare(a: &JsValue, b: &JsValue) -> std::cmp::Ordering {
+-    // String/string lexicographic, otherwise numeric.
+-    if let (JsValue::String(sa), JsValue::String(sb)) = (a, b) {
+-        return (**sa).cmp(&**sb);
+-    }
+-    let na = a.to_number();
+-    let nb = b.to_number();
+-    if na.is_nan() || nb.is_nan() {
+-        std::cmp::Ordering::Less // matches JS "all comparisons with NaN return false"
+-    } else {
+-        na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
++/// < <= > >=: false whenever either side is NaN (ECMA-262 11.8.5).
++fn relop(frame: &mut JsFrame, pred: fn(std::cmp::Ordering) -> bool) -> Result<StepOutcome, JsError> {
++    let b = pop(frame)?;
++    let a = pop(frame)?;
++    let r = match (&a, &b) {
++        (JsValue::String(sa), JsValue::String(sb)) => pred((**sa).cmp(&**sb)),
++        _ => match a.to_number().partial_cmp(&b.to_number()) {
++            Some(o) => pred(o),
++            None => false,
++        },
++    };
++    frame.stack.push(JsValue::Bool(r));
++    Ok(StepOutcome::Continue)
++}
++
++fn strict_equal(a: &JsValue, b: &JsValue) -> bool {
++    use JsValue::*;
++    match (a, b) {
++        (Undefined, Undefined) | (Null, Null) => true,
++        (Int(_) | Number(_), Int(_) | Number(_)) => a.to_number() == b.to_number(),
++        (Undefined | Null | Int(_) | Number(_) | Bool(_) | String(_), _)
++        | (_, Undefined | Null | Int(_) | Number(_) | Bool(_)) => {
++            std::mem::discriminant(a) == std::mem::discriminant(b) && loose_equal(a, b)
++        }
++        _ => loose_equal(a, b),
+     }
+ }
+ 
+@@ -1749,6 +1824,11 @@ pub fn get_property_pub(obj: &JsValue, name: &str) -> JsValue { get_property(obj
  /// throwing -- matches what `sprite(N).noSuchProp` does in real Director.
  fn director_ref_get_property(kind: &super::value::DirectorRefKind, name: &str) -> JsValue {
      use super::value::DirectorRefKind;
@@ -7733,7 +8496,7 @@ index 99dcf9e..0ae8cf9 100644
      crate::player::reserve_player_mut(|player| {
          let datum_opt = match kind {
              DirectorRefKind::Sprite(channel) => {
-@@ -1762,6 +1824,7 @@ fn director_ref_get_property(kind: &super::value::DirectorRefKind, name: &str) -
+@@ -1762,6 +1842,7 @@ fn director_ref_get_property(kind: &super::value::DirectorRefKind, name: &str) -
                  use crate::player::handlers::datum_handlers::cast_member_ref::CastMemberRefHandlers;
                  CastMemberRefHandlers::get_prop(player, &mref, Symbol::from_str(name)).ok()
              }
@@ -7741,7 +8504,7 @@ index 99dcf9e..0ae8cf9 100644
          };
          match datum_opt {
              Some(d) => {
-@@ -1782,6 +1845,14 @@ fn director_ref_set_property(
+@@ -1782,6 +1863,14 @@ fn director_ref_set_property(
      value: JsValue,
  ) -> Result<(), JsError> {
      use super::value::DirectorRefKind;
@@ -7756,7 +8519,7 @@ index 99dcf9e..0ae8cf9 100644
      let datum = crate::player::reserve_player_mut(|player| {
          let dref = super::super::js_lingo_loader::js_value_to_datum_ref(player, &value);
          player.get_datum(&dref).clone()
-@@ -1804,6 +1875,7 @@ fn director_ref_set_property(
+@@ -1804,6 +1893,7 @@ fn director_ref_set_property(
                  ))
              })
          }
@@ -7764,9 +8527,20 @@ index 99dcf9e..0ae8cf9 100644
      }
  }
  
-@@ -1817,9 +1889,22 @@ fn get_property(obj: &JsValue, name: &str) -> JsValue {
+@@ -1816,10 +1906,33 @@ fn get_property(obj: &JsValue, name: &str) -> JsValue {
+     if let JsValue::DirectorRef(kind) = obj {
          return director_ref_get_property(kind, name);
      }
++    if let JsValue::Native(n) = obj {
++        let props = native_props(n);
++        let v = props.borrow().get_own(name).cloned();
++        if let (None, "prototype") = (&v, name) {
++            let p = JsValue::Object(Rc::new(RefCell::new(JsObject::new())));
++            props.borrow_mut().set_own(name, p.clone());
++            return p;
++        }
++        return v.unwrap_or(JsValue::Undefined);
++    }
      match obj {
 +        JsValue::Function(f) => {
 +            let v = f.props.borrow().get_own(name).cloned();
@@ -7787,7 +8561,7 @@ index 99dcf9e..0ae8cf9 100644
              if let Some(p) = b.proto.clone() {
                  drop(b);
                  return get_property(&JsValue::Object(p), name);
-@@ -1834,7 +1919,7 @@ fn get_property(obj: &JsValue, name: &str) -> JsValue {
+@@ -1834,7 +1947,7 @@ fn get_property(obj: &JsValue, name: &str) -> JsValue {
              }
              drop(b);
              // Array.prototype.* methods, dispatched as bound natives.
@@ -7796,7 +8570,17 @@ index 99dcf9e..0ae8cf9 100644
                  return m;
              }
              JsValue::Undefined
-@@ -1975,6 +2060,10 @@ fn array_method(arr: super::value::JsArrayRef, name: &str) -> Option<JsValue> {
+@@ -1850,6 +1963,9 @@ fn get_property(obj: &JsValue, name: &str) -> JsValue {
+             if let Some(m) = string_method(s.clone(), name) {
+                 return m;
+             }
++            if let Some(v) = STRING_PROTO.with(|p| p.borrow().as_ref().and_then(|p| p.borrow().get_own(name).cloned())) {
++                return v;
++            }
+             JsValue::Undefined
+         }
+         _ => JsValue::Undefined,
+@@ -1975,6 +2091,10 @@ fn array_method(arr: super::value::JsArrayRef, name: &str) -> Option<JsValue> {
  }
  
  fn string_method(s: Rc<String>, name: &str) -> Option<JsValue> {
@@ -7807,7 +8591,30 @@ index 99dcf9e..0ae8cf9 100644
      use super::value::NativeFn;
      macro_rules! bind {
          ($n:expr, $f:expr) => {
-@@ -2108,6 +2197,7 @@ fn set_property(obj: &JsValue, name: &str, value: JsValue) -> Result<(), JsError
+@@ -2102,12 +2222,30 @@ fn loose_equal_pub(a: &JsValue, b: &JsValue) -> bool {
+     loose_equal(a, b)
+ }
+ 
++thread_local! {
++    static NATIVE_PROPS: RefCell<std::collections::HashMap<&'static str, Rc<RefCell<JsObject>>>> =
++        RefCell::new(std::collections::HashMap::new());
++}
++
++fn native_props(n: &super::value::NativeFn) -> Rc<RefCell<JsObject>> {
++    NATIVE_PROPS.with(|m| m.borrow_mut().entry(n.name).or_insert_with(|| Rc::new(RefCell::new(JsObject::new()))).clone())
++}
++
++thread_local! {
++    pub static STRING_PROTO: RefCell<Option<JsObjectRef>> = RefCell::new(None);
++}
++
+ fn set_property(obj: &JsValue, name: &str, value: JsValue) -> Result<(), JsError> {
++    if let JsValue::Native(n) = obj {
++        native_props(n).borrow_mut().set_own(name, value);
++        return Ok(());
++    }
+     if let JsValue::DirectorRef(kind) = obj {
+         return director_ref_set_property(kind, name, value);
      }
      match obj {
          JsValue::Object(o) => { o.borrow_mut().set_own(name, value); Ok(()) }
@@ -7815,7 +8622,7 @@ index 99dcf9e..0ae8cf9 100644
          JsValue::Array(a) => {
              if name == "length" {
                  let n = value.to_int32().max(0) as usize;
-@@ -2249,6 +2339,16 @@ fn loose_equal(a: &JsValue, b: &JsValue) -> bool {
+@@ -2249,6 +2387,16 @@ fn loose_equal(a: &JsValue, b: &JsValue) -> bool {
          (Array(x), Array(y)) => Rc::ptr_eq(x, y),
          (Function(x), Function(y)) => Rc::ptr_eq(x, y),
          (Native(x), Native(y)) => Rc::ptr_eq(x, y),
@@ -7832,7 +8639,7 @@ index 99dcf9e..0ae8cf9 100644
          _ => false,
      }
  }
-@@ -2265,7 +2365,9 @@ fn atom_to_value(atoms: &[JsAtom], idx: usize) -> Result<JsValue, JsError> {
+@@ -2265,7 +2413,9 @@ fn atom_to_value(atoms: &[JsAtom], idx: usize) -> Result<JsValue, JsError> {
          JsAtom::Function(fa) => JsValue::Function(Rc::new(JsFunction {
              atom: Rc::new((**fa).clone()),
              captured_scope: None,
@@ -7842,6 +8649,33 @@ index 99dcf9e..0ae8cf9 100644
          JsAtom::Unsupported(_) => JsValue::Undefined,
      })
  }
+@@ -2307,6 +2457,7 @@ fn build_function_frame(
+         let mut var_slot = 0usize;
+         let mut s = scope_ref.borrow_mut();
+         for b in &atom.bindings {
++            if b.short_id >= 0 && b.kind == JsBindingKind::Argument { arg_slot = jsval_slot(b.short_id); }
+             match b.kind {
+                 JsBindingKind::Argument => {
+                     let v = args.get(arg_slot).cloned().unwrap_or(JsValue::Undefined);
+@@ -2388,6 +2539,10 @@ fn build_function_frame(
+ /// slot index. The actual arg/var slot is the binding's POSITION among
+ /// same-kind bindings (the order spvec[] was filled by the SpiderMonkey
+ /// encoder, which is the order the bytecode's getarg/getvar operands use).
++fn jsval_slot(id: i32) -> usize {
++    if id & 1 == 1 { (id >> 1) as usize } else { id as usize }
++}
++
+ fn build_atom_slot_map(atoms: &[JsAtom], bindings: &[JsFunctionBinding]) -> Vec<Option<(JsBindingKind, usize)>> {
+     let mut map = vec![None; atoms.len()];
+     let mut arg_slot = 0usize;
+@@ -2397,6 +2552,7 @@ fn build_atom_slot_map(atoms: &[JsAtom], bindings: &[JsFunctionBinding]) -> Vec<
+             JsBindingKind::Argument => { let s = arg_slot; arg_slot += 1; s }
+             JsBindingKind::Variable | JsBindingKind::Constant => { let s = var_slot; var_slot += 1; s }
+         };
++        let slot = if b.short_id >= 0 { jsval_slot(b.short_id) } else { slot };
+         for (i, a) in atoms.iter().enumerate() {
+             if let JsAtom::String(s) = a {
+                 if s == &b.name {
 diff --git a/vm-rust/src/player/js_lingo/mod.rs b/vm-rust/src/player/js_lingo/mod.rs
 index d940296..0ce24c8 100644
 --- a/vm-rust/src/player/js_lingo/mod.rs
@@ -8157,13 +8991,27 @@ index c05ca93..ffcf9a2 100644
                  DirectorRefKind::Member { cast_lib, cast_member } => {
                      Datum::CastMember(crate::player::cast_lib::CastMemberRef {
 diff --git a/vm-rust/src/player/mcp.rs b/vm-rust/src/player/mcp.rs
-index 321a141..51d245d 100644
+index 321a141..2c00bb8 100644
 --- a/vm-rust/src/player/mcp.rs
 +++ b/vm-rust/src/player/mcp.rs
-@@ -995,3 +995,20 @@ pub fn mcp_format_eval_result(
+@@ -995,3 +995,43 @@ pub fn mcp_format_eval_result(
          }
      }
  }
++
++fn js_dump(ir: &crate::player::js_lingo::JsScriptIR, name: &str, bindings: &[crate::player::js_lingo::xdr::JsFunctionBinding], out: &mut String) {
++    use crate::player::js_lingo::xdr::JsAtom;
++    let d = crate::player::js_lingo::decompiler::decompile(ir, bindings);
++    *out += &format!("function {} {{\n", name);
++    for l in &d.lines { *out += &format!("{}{}\n", "  ".repeat(l.indent as usize + 1), l.text); }
++    *out += "}\n";
++    for atom in &ir.atoms {
++        if let JsAtom::Function(fa) = atom {
++            let n = format!("{}.{}", name, fa.name.clone().unwrap_or_else(|| "(anonymous)".into()));
++            js_dump(&fa.script, &n, &fa.bindings, out);
++        }
++    }
++}
 +
 +pub fn every_script(player: &DirPlayer) -> String {
 +    let mut out = String::new();
@@ -8171,6 +9019,15 @@ index 321a141..51d245d 100644
 +        for s in cast.scripts.values() {
 +            let Ok(c) = get_script_context(player, &s.member_ref) else { continue };
 +            out += &format!("\n===== {}:{} {}\n", s.member_ref.cast_lib, s.member_ref.cast_member, s.name);
++            if let Some(js) = s.chunk.literals.iter().find_map(|l| match l {
++                crate::director::lingo::datum::Datum::JavaScript(b) => Some(b.as_slice()),
++                _ => None,
++            }) {
++                if let Ok(ir) = crate::player::js_lingo::decode_script(js) {
++                    js_dump(&ir, "(toplevel)", &[], &mut out);
++                }
++                continue;
++            }
 +            for h in s.handlers.values() {
 +                let d = decompile_handler(h, &s.chunk, c.lctx, cast.dir_version, c.multiplier);
 +                out += &format!("on {} {}\n", d.name, d.arguments.join(", "));
@@ -8182,7 +9039,7 @@ index 321a141..51d245d 100644
 +    out
 +}
 diff --git a/vm-rust/src/player/mod.rs b/vm-rust/src/player/mod.rs
-index 8fef74e..3d9541d 100644
+index 8fef74e..d33e9db 100644
 --- a/vm-rust/src/player/mod.rs
 +++ b/vm-rust/src/player/mod.rs
 @@ -54,6 +54,12 @@ pub mod console;
@@ -8495,7 +9352,41 @@ index 8fef74e..3d9541d 100644
      ) {
          match js_result {
              Ok(return_value) => return Ok(FrameSetup::Early(ScopeResult { return_value, passed: false })),
-@@ -4813,13 +4898,12 @@ pub async fn player_call_script_handler_raw_args(
+@@ -4599,10 +4684,31 @@ fn setup_handler_frame(
+ 
+     let (scope_ref, handler_ptr, script_ptr, names_ptr, variable_multiplier) = reserve_player_mut(|player| {
+         let (script_ptr, handler_ptr, handler_name_id, script_type, names_ptr) = {
+-            let script_rc = player.movie.cast_manager.get_script_by_ref(&script_member_ref).unwrap();
++            let live_has = player.movie.cast_manager.get_script_by_ref(&script_member_ref)
++                .map_or(false, |s| s.get_own_handler(handler_name).is_some());
++            let mut retired: Option<(Rc<Script>, *const Vec<Symbol>)> = None;
++            if !live_has && script_member_ref.cast_lib >= 1 {
++                for casts in player.retired_cast_libs.iter().rev() {
++                    if let Some(cast) = casts.get(script_member_ref.cast_lib as usize - 1) {
++                        if let Some(s) = cast.get_script_for_member(script_member_ref.cast_member as u32) {
++                            if s.get_own_handler(handler_name).is_some() {
++                                retired = Some((s.clone(), &cast.name_symbols as *const Vec<Symbol>));
++                                break;
++                            }
++                        }
++                    }
++                }
++            }
++            let (script_rc, names_ptr) = match retired {
++                Some((s, n)) => (s, n),
++                None => {
++                    let s = player.movie.cast_manager.get_script_by_ref(&script_member_ref).unwrap().clone();
++                    let n = &player.movie.cast_manager.get_cast(s.member_ref.cast_lib as u32).unwrap().name_symbols as *const Vec<Symbol>;
++                    (s, n)
++                }
++            };
+             let script = script_rc.as_ref();
+             let script_ptr = script as *const Script;
+-            let names_ptr = &player.movie.cast_manager.get_cast(script.member_ref.cast_lib as u32).unwrap().name_symbols as *const Vec<Symbol>;
+             let handler = script.get_own_handler(handler_name);
+             if let Some(handler_rc) = handler {
+                 let handler_name_id = handler_rc.name_id;
+@@ -4813,13 +4919,12 @@ pub async fn player_call_script_handler_raw_args(
      // On each BACKWARD jump (a loop iteration) we check elapsed time and, past a
      // frame's worth, yield a real macrotask so queued input events fire, then
      // resume. Time-budgeted so ordinary fast compute loops are unaffected.
@@ -8510,7 +9401,7 @@ index 8fef74e..3d9541d 100644
      // Watchdog counter — every backward jump, not just polling ones. 2^22 is far
      // beyond any real Lingo loop but reached within a second or so when spinning.
      const RUNAWAY_LOOP_REPORT_AT: u32 = 4_194_304;
-@@ -4876,13 +4960,23 @@ pub async fn player_call_script_handler_raw_args(
+@@ -4876,13 +4981,23 @@ pub async fn player_call_script_handler_raw_args(
                  // snapshot caught the instructions screen instead of the logo.
                  Ok(crate::player::compiled::IrExit::BackJump) => {
                      total_backjumps = total_backjumps.wrapping_add(1);
@@ -8538,7 +9429,7 @@ index 8fef74e..3d9541d 100644
                                  last_yield_ms = now;
                                  let _ = timeout(
                                      Duration::from_millis(1),
-@@ -5143,6 +5237,18 @@ pub async fn player_call_script_handler_raw_args(
+@@ -5143,6 +5258,18 @@ pub async fn player_call_script_handler_raw_args(
                  // instead of presenting as a dead browser tab. Reporting only — the
                  // loop is not aborted, since a long-but-finite loop is legal.
                  total_backjumps = total_backjumps.wrapping_add(1);
@@ -8557,7 +9448,7 @@ index 8fef74e..3d9541d 100644
                  if total_backjumps == RUNAWAY_LOOP_REPORT_AT {
                      let state = reserve_player_ref(|player| {
                          // `scopes` is a pre-allocated POOL — the live frame is at
-@@ -5184,11 +5290,9 @@ pub async fn player_call_script_handler_raw_args(
+@@ -5184,11 +5311,9 @@ pub async fn player_call_script_handler_raw_args(
  
                  let polled = reserve_player_mut(|player| std::mem::take(&mut player.input_polled));
                  if polled {
@@ -8571,7 +9462,7 @@ index 8fef74e..3d9541d 100644
                              last_yield_ms = now;
                              let _ = timeout(
                                  Duration::from_millis(1),
-@@ -5431,7 +5535,8 @@ async fn eval_startup_payload(code: Option<String>, flag: &str) {
+@@ -5431,7 +5556,8 @@ async fn eval_startup_payload(code: Option<String>, flag: &str) {
  /// Run the movie initialization sequence: prepareMovie, beginSprite, behavior init,
  /// stepFrame, prepareFrame, startMovie, enterFrame, exitFrame.
  /// Shared by `play()` and `transition_to_net_movie`.
@@ -8581,7 +9472,7 @@ index 8fef74e..3d9541d 100644
      // Animated GIF members were decoded while the cast was built, before the
      // player could be borrowed; hand them over now so the frame loop can run
      // them. See player::gif.
-@@ -5449,7 +5554,6 @@ async fn run_movie_init_sequence() {
+@@ -5449,7 +5575,6 @@ async fn run_movie_init_sequence() {
          if err.code != ScriptErrorCode::Abort {
              reserve_player_mut(|player| player.on_script_error(&err));
          }
@@ -8589,7 +9480,17 @@ index 8fef74e..3d9541d 100644
      }
      debug!(">>> prepareMovie completed successfully");
  
-@@ -5705,12 +5809,8 @@ async fn run_movie_init_sequence() {
+@@ -5465,9 +5590,6 @@ async fn run_movie_init_sequence() {
+ 
+     player_wait_available().await;
+ 
+-    // Dispatch streamStatus for any resources already loaded by the time prepareMovie
+-    // enables the handler (movie file, external casts, etc.)
+-    stream_status::dispatch_pending_stream_status().await;
+ 
+     // Initialize sprites
+     reserve_player_mut(|player| {
+@@ -5705,12 +5827,8 @@ async fn run_movie_init_sequence() {
  
      player_wait_available().await;
  
@@ -8604,7 +9505,7 @@ index 8fef74e..3d9541d 100644
      reserve_player_mut(|player| {
          player.is_in_frame_update = false;
      });
-@@ -5810,8 +5910,9 @@ pub(crate) async fn mount_net_movie(task_id: u32, target: MovieFrameTarget, eage
+@@ -5810,8 +5928,9 @@ pub(crate) async fn mount_net_movie(task_id: u32, target: MovieFrameTarget, eage
      // 3. Load the new movie data (preserving globals and allocator)
      reserve_player_mut(|player| {
          player.is_dispatching_events = prev_dispatching;
@@ -8615,7 +9516,7 @@ index 8fef74e..3d9541d 100644
          player.movie.frame_script_instance = None;
          player.movie.frame_script_member = None;
          player.movie.current_frame = 1;
-@@ -5914,8 +6015,9 @@ async fn restart_current_movie() {
+@@ -5914,8 +6033,9 @@ async fn restart_current_movie() {
  
      // Rebuild from frame 1, preserving globals + the allocator (like a transition).
      reserve_player_mut(|player| {
@@ -8626,7 +9527,7 @@ index 8fef74e..3d9541d 100644
          player.movie.frame_script_instance = None;
          player.movie.frame_script_member = None;
          player.movie.current_frame = 1;
-@@ -5948,34 +6050,13 @@ async fn restart_current_movie() {
+@@ -5948,34 +6068,13 @@ async fn restart_current_movie() {
  
  // JS bridge name uses the `dirplayer_` prefix so this fork's globals don't
  // collide with stock Ruffle / other libraries on the same page.
@@ -8668,7 +9569,7 @@ index 8fef74e..3d9541d 100644
  /// Execute one complete frame cycle: run frame scripts, then advance to the next frame.
  /// Returns (is_playing, is_script_paused) so callers can check if the movie is still running.
  ///
-@@ -6081,7 +6162,8 @@ pub async fn run_single_frame() -> (bool, bool) {
+@@ -6081,7 +6180,8 @@ pub async fn run_single_frame() -> (bool, bool) {
          player_wait_available().await;
  
          let skip_frame = reserve_player_ref(|player| player.command_handler_yielding || player.in_mouse_command);
@@ -8678,7 +9579,7 @@ index 8fef74e..3d9541d 100644
              let update_result = MovieHandlers::execute_frame_update().await;
  
              reserve_player_mut(|player| {
-@@ -6140,6 +6222,7 @@ pub async fn run_single_frame() -> (bool, bool) {
+@@ -6140,6 +6240,7 @@ pub async fn run_single_frame() -> (bool, bool) {
  
      // Check if delay() is in effect
      let is_delayed = reserve_player_mut(|player| {
@@ -8686,7 +9587,7 @@ index 8fef74e..3d9541d 100644
          if let Some(until) = player.delay_until {
              if chrono::Local::now() < until {
                  true
-@@ -6251,6 +6334,8 @@ pub async fn run_single_frame() -> (bool, bool) {
+@@ -6251,6 +6352,8 @@ pub async fn run_single_frame() -> (bool, bool) {
              // pinning the playhead to the previously-go'd frame even though
              // the script wanted to fall through.
              reserve_player_mut(|player| {
@@ -8695,7 +9596,7 @@ index 8fef74e..3d9541d 100644
                  player.go_same_frame = false;
                  player.next_frame = None;
              });
-@@ -8141,3 +8226,173 @@ mod handler_gap_tests {
+@@ -8141,3 +8244,173 @@ mod handler_gap_tests {
          });
      }
  }
@@ -9583,7 +10484,7 @@ index b9291d1..7e1c2b8 100644
              // Manual node traversal methods
              "count" => {
 diff --git a/vm-rust/src/rendering.rs b/vm-rust/src/rendering.rs
-index 0a7e9d6..75ae924 100644
+index 0a7e9d6..c5b5dc3 100644
 --- a/vm-rust/src/rendering.rs
 +++ b/vm-rust/src/rendering.rs
 @@ -830,7 +830,7 @@ pub fn compute_filmloop_initial_rect_with_members(
@@ -9854,7 +10755,18 @@ index 0a7e9d6..75ae924 100644
                  if let Some(ref font) = font_opt {
                      debug!(
                          "Using font: name='{}', size={}, style={}",
-@@ -2873,7 +2839,11 @@ pub fn render_score_to_bitmap_with_offset(
+@@ -2821,7 +2787,9 @@ pub fn render_score_to_bitmap_with_offset(
+                     // palette-index color — matches Director semantics and Coke Studios'
+                     // `new(#text)` + `myMember.color = rgb(...)` pattern where the authored
+                     // RGB must render even when Lingo also sets `sprite.color = paletteIndex(255)`.
+-                    let text_color = if matches!(member.color, ColorRef::Rgb(..)) {
++                    let black_on_tinted = matches!(member.color, ColorRef::Rgb(0, 0, 0))
++                        && !matches!(sprite.color, ColorRef::Rgb(0, 0, 0) | ColorRef::PaletteIndex(255));
++                    let text_color = if matches!(member.color, ColorRef::Rgb(..)) && !black_on_tinted {
+                         member.color.clone()
+                     } else {
+                         sprite.color.clone()
+@@ -2873,7 +2841,11 @@ pub fn render_score_to_bitmap_with_offset(
                              let mut style = span.style.clone();
  
                              // ALWAYS use text_member's font if set (movie may have changed it)
@@ -9867,7 +10779,7 @@ index 0a7e9d6..75ae924 100644
                                  style.font_face = Some(text_member.font.clone());
                              } else if style.font_face.as_ref().map_or(true, |f| f.is_empty()) {
                                  style.font_face = Some("Arial".to_string());
-@@ -2903,7 +2873,7 @@ pub fn render_score_to_bitmap_with_offset(
+@@ -2903,7 +2875,7 @@ pub fn render_score_to_bitmap_with_offset(
                              }
  
                              // ALWAYS apply text_member's fontStyle (movie may have changed it)
@@ -9876,7 +10788,7 @@ index 0a7e9d6..75ae924 100644
                                  style.bold = text_member.font_style.iter().any(|s| *s == BuiltInSymbol::Bold);
                                  style.italic = text_member.font_style.iter().any(|s| *s == BuiltInSymbol::Italic);
                                  style.underline = text_member.font_style.iter().any(|s| *s == BuiltInSymbol::Underline);
-@@ -2941,9 +2911,13 @@ pub fn render_score_to_bitmap_with_offset(
+@@ -2941,9 +2913,13 @@ pub fn render_score_to_bitmap_with_offset(
                          let sel_lo = text_member.sel_start.min(text_member.sel_end).max(0);
                          let sel_hi = text_member.sel_start.max(text_member.sel_end).max(0);
                          let has_selection = is_focused && sel_lo != sel_hi;
@@ -9890,7 +10802,7 @@ index 0a7e9d6..75ae924 100644
                          if has_selection {
                              draw_text_selection_rects(
                                  bitmap,
-@@ -2951,8 +2925,8 @@ pub fn render_score_to_bitmap_with_offset(
+@@ -2951,8 +2927,8 @@ pub fn render_score_to_bitmap_with_offset(
                                  &font,
                                  draw_x,
                                  draw_y,
@@ -9901,7 +10813,7 @@ index 0a7e9d6..75ae924 100644
                                  line_h,
                                  text_member.top_spacing,
                                  sel_lo,
-@@ -2961,12 +2935,14 @@ pub fn render_score_to_bitmap_with_offset(
+@@ -2961,12 +2937,14 @@ pub fn render_score_to_bitmap_with_offset(
                              );
                          }
  
@@ -9917,7 +10829,7 @@ index 0a7e9d6..75ae924 100644
                              params,
                              &palettes,
                              text_member.fixed_line_space,
-@@ -2977,8 +2953,8 @@ pub fn render_score_to_bitmap_with_offset(
+@@ -2977,8 +2955,8 @@ pub fn render_score_to_bitmap_with_offset(
                              let (dx, dy) = Bitmap::caret_index_to_xy(
                                  &text_member.text,
                                  &font,
@@ -9928,7 +10840,7 @@ index 0a7e9d6..75ae924 100644
                                  line_h,
                                  text_member.sel_end,
                              );
-@@ -2999,7 +2975,11 @@ pub fn render_score_to_bitmap_with_offset(
+@@ -2999,7 +2977,11 @@ pub fn render_score_to_bitmap_with_offset(
              }
              CastMemberType::FilmLoop(film_loop) => {
                  // ---- 1. Snapshot sprite data ----
@@ -9941,7 +10853,7 @@ index 0a7e9d6..75ae924 100644
  
                  let (
                      sprite_rect,
-@@ -3174,7 +3154,7 @@ pub fn render_score_to_bitmap_with_offset(
+@@ -3174,7 +3156,7 @@ pub fn render_score_to_bitmap_with_offset(
  
                          let params = CopyPixelsParams {
                              blend: sprite.effective_blend(),
@@ -9950,7 +10862,7 @@ index 0a7e9d6..75ae924 100644
                              color: sprite.color.clone(),
                              bg_color: sprite.bg_color.clone(),
                              mask_image: None,
-@@ -3470,7 +3450,8 @@ impl PlayerCanvasRenderer {
+@@ -3470,7 +3452,8 @@ impl PlayerCanvasRenderer {
          // A score/puppet transition just started: snapshot the CURRENT stage (the
          // pre-transition image) before render_stage_to_bitmap overwrites it with the
          // new frame. Play it out below over the transition's duration.
@@ -9960,7 +10872,7 @@ index 0a7e9d6..75ae924 100644
              self.active_transition = Some(TransitionPlayback {
                  old_bitmap: self.bitmap.clone(),
                  info,
-@@ -3500,6 +3481,13 @@ impl PlayerCanvasRenderer {
+@@ -3500,6 +3483,13 @@ impl PlayerCanvasRenderer {
                          None,
                      );
                  }
@@ -9974,7 +10886,7 @@ index 0a7e9d6..75ae924 100644
              }
          }
  
-@@ -4285,3 +4273,293 @@ pub fn has_swf_signature(data: &[u8]) -> bool {
+@@ -4285,3 +4275,293 @@ pub fn has_swf_signature(data: &[u8]) -> bool {
      let sig = &data[0..3];
      sig == b"FWS" || sig == b"CWS" || sig == b"ZWS"
  }

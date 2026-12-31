@@ -683,6 +683,15 @@ pub fn fonts() -> super::DatumRef {
     reserve_player_mut(|p| { let l = ["Arial", "Courier New", "Times New Roman", "Verdana"].map(|n| p.alloc_datum(Datum::String(n.to_owned()))); p.alloc_datum(Datum::List(DatumType::List, l.into(), false)) })
 }
 
+/// Every Director 3D world has a camera called DefaultView, even when the file
+/// stores none. A world read from a file without one gets the same camera an
+/// empty world starts with, so camera(1) and camera.count answer as in Director.
+pub fn ensure_default_view(scene: &mut crate::director::chunks::w3d::types::W3dScene) {
+    use crate::director::chunks::w3d::types::W3dNodeType::View;
+    if scene.nodes.iter().any(|n| n.node_type == View) { return; }
+    if let Some(n) = super::cast_member::CastMember::create_empty_w3d_scene().nodes.into_iter().find(|n| n.node_type == View) { scene.nodes.push(n); }
+}
+
 /// A list as "put" writes it.
 pub fn written(d: &crate::director::lingo::datum::Datum) -> String {
     super::reserve_player_ref(|p| super::datum_formatting::format_concrete_datum(d, p))
